@@ -5,7 +5,10 @@ use super::*;
 impl AppState {
     /// Synthetic demo data for headless snapshots. Not product data.
     pub fn load_demo(&mut self) {
-        self.bots = vec![demo_bot("bot-1", "Araştırmacı", true), demo_bot("bot-2", "Yazıcı", false)];
+        self.bots = vec![
+            demo_bot("bot-1", "Araştırmacı", true),
+            demo_bot("bot-2", "Yazıcı", false),
+        ];
         self.selected_bot = Some("bot-1".to_string());
         self.sync_appearance_draft();
         self.sync_bot_edit();
@@ -19,9 +22,11 @@ impl AppState {
                 id: "m1".to_string(),
                 bot_id: "bot-1".to_string(),
                 role: MessageRole::User,
-                text: "ĞŞİı test mesajı: özet tablo ve kod bloğu içeren bir cevap hazırla.".to_string(),
+                text: "ĞŞİı test mesajı: özet tablo ve kod bloğu içeren bir cevap hazırla."
+                    .to_string(),
                 segments: vec![MsgSegment::Text(
-                    "ĞŞİı test mesajı: özet tablo ve kod bloğu içeren bir cevap hazırla.".to_string(),
+                    "ĞŞİı test mesajı: özet tablo ve kod bloğu içeren bir cevap hazırla."
+                        .to_string(),
                 )],
                 streaming: false,
                 turn_id: None,
@@ -232,6 +237,7 @@ impl AppState {
                 latest_cli_version: None,
                 update_available: false,
                 update_command: None,
+                uninstall_command: None,
                 install_state: ProviderInstallState::NotRequired,
             }
         };
@@ -246,12 +252,10 @@ impl AppState {
             ProviderSetupStep::InstallCli,
         );
         antigravity.install_kind = Some(ProviderInstallKind::Automatic);
-        antigravity.install_command = Some(
-            "curl -fsSL https://antigravity.google/cli/install.sh | bash".to_string(),
-        );
+        antigravity.install_command =
+            Some("curl -fsSL https://antigravity.google/cli/install.sh | bash".to_string());
         antigravity.install_state = ProviderInstallState::Missing;
-        antigravity.status_detail =
-            Some("Antigravity CLI bu makinede bulunamadı.".to_string());
+        antigravity.status_detail = Some("Antigravity CLI bu makinede bulunamadı.".to_string());
         antigravity.default_model = Some("gemini-demo".to_string());
         // 2 · Installing: a live job view over a missing CLI.
         let mut installing = demo_entry(
@@ -405,7 +409,8 @@ impl AppState {
             ProviderSetupStep::InstallCli,
         );
         manual_demo.install_kind = Some(ProviderInstallKind::ManualOnly);
-        manual_demo.install_command = Some("curl -fsSL https://example.com/install.sh | bash".to_string());
+        manual_demo.install_command =
+            Some("curl -fsSL https://example.com/install.sh | bash".to_string());
         manual_demo.install_state = ProviderInstallState::Missing;
         manual_demo.status_detail = Some("Bu CLI elle kurulur.".to_string());
         manual_demo.default_model = Some("elle/model".to_string());
@@ -434,7 +439,17 @@ impl AppState {
                 error: None,
             },
         );
-        self.providers = vec![antigravity, installing, copilot, opencode, compat, harbor, vault_demo, manual_demo, paste_demo];
+        self.providers = vec![
+            antigravity,
+            installing,
+            copilot,
+            opencode,
+            compat,
+            harbor,
+            vault_demo,
+            manual_demo,
+            paste_demo,
+        ];
         self.providers_loaded = true;
         self.providers_loading = false;
         self.providers_error = None;
@@ -521,7 +536,8 @@ impl AppState {
                 supports_reasoning: i % 3 == 0,
             })
             .collect();
-        self.provider_models.insert("open_ai_compat".to_string(), models);
+        self.provider_models
+            .insert("open_ai_compat".to_string(), models);
         self.header_pinned_models.clear();
         self.header_recents.clear();
         self.header_model_query.clear();
@@ -539,15 +555,8 @@ impl AppState {
         let theme = crate::theme::UiTheme::new(false);
         let kit = theme.kit();
         let started = Instant::now();
-        let _overlay = crate::chat::model_menu_overlay(
-            self,
-            &kit,
-            &theme,
-            1280.0,
-            800.0,
-            0.0,
-            1280.0,
-        );
+        let _overlay =
+            crate::chat::model_menu_overlay(self, &kit, &theme, 1280.0, 800.0, 0.0, 1280.0);
         let overlay = started.elapsed();
         self.bench_note = Some(format!(
             "modelbench: 1000 models +synthetic current, projection {projected:?}, cached {cached:?} (same={same_proj}), overlay {overlay:?}, flat rows {}",

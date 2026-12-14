@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use kumo_luau::LuauChannelMessage;
-use kumo_proto::EventEnvelope;
+use kumo_proto::{ComputerMode, EventEnvelope};
 use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
 
@@ -48,6 +48,59 @@ impl kumo_server::QuotaRefresher for ManagerQuotaRefresher {
         Box::pin(async move { manager.probe_all_rails().await })
     }
 }
+
+/// Bridges `kumo_agent::ComputerSessionLifecycle` to `kumo_server`'s
+/// per-bot computer session manager so turns auto-activate warm sessions
+/// and stand them down on turn end.
+struct ServerComputerLifecycle {
+    state: AppState,
+}
+
+impl kumo_agent::ComputerSessionLifecycle for ServerComputerLifecycle {
+    fn activate_computer_session<'a>(
+        &'a self,
+        bot_id: &'a str,
+        mode: ComputerMode,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            if let Err(err) =
+                kumo_server::activate_computer_session_for_bot(&self.state, bot_id, mode).await
+            {
+                warn!(bot_id = %bot_id, error = %err, "auto-start computer session failed");
+                return Err(err);
+            }
+            Ok(())
+        })
+    }
+
+    fn finish_computer_turn<'a>(
+        &'a self,
+        bot_id: &'a str,
+        mode: ComputerMode,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            kumo_server::finish_computer_turn(&self.state, bot_id, mode).await;
+        })
+    }
+}
+/// Loopback API base (`http://host:port`) handed to the spawned
+/// computer-overlay process. An unspecified bind host (`0.0.0.0` /
+/// `::`) normalizes to `127.0.0.1` — the overlay runs on this machine
+/// even when the daemon binds every interface — and a bare IPv6
+/// literal gets brackets so the authority parses.
+fn overlay_api_base(opts: &DaemonOptions) -> String {
+    let host = match opts.host.as_str() {
+        "0.0.0.0" | "::" | "[::]" => "127.0.0.1".to_string(),
+        host => host.to_string(),
+    };
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    format!("http://{host}:{}", opts.port)
+}
+
 /// Initialize SQLite, Vault, ApprovalGate, PluginManager, MemoryEngine, BotManager, McpManager,
 /// and AgentLoop without binding a TCP listener yet.
 pub async fn bootstrap_state(
@@ -119,6 +172,8 @@ pub async fn bootstrap_state(
         &opts.workspace_dir,
         db.clone(),
     )
+    // Roots isolated ACP profiles at <data_dir>/profiles/<bot>/<preset>/.
+    .with_data_dir(opts.data_dir.clone())
     .with_mcp_manager(Arc::new(mcp_manager.clone()));
 
     let agent_config = opts.agent_config();
@@ -186,6 +241,40 @@ pub async fn bootstrap_state(
     let mut server_limits = opts.server_limits();
     server_limits.allowed_origins = opts.allowed_origins();
 
+    // Computer control: ONE lock instance shared by the server state, the
+    // session manager, and the agent gate's adapter (contract §4.2 — two
+    // instances would make park/epoch meaningless).
+    let computer_control = Arc::new(kumo_security::ComputerControl::new());
+    let computer_sessions =
+        kumo_server::ComputerSessionManager::new(Some(computer_control.clone()));
+    let shared_computer_control = Arc::new(kumo_agent::computer_gate::SharedComputerControl::new(
+        computer_control.clone(),
+    ));
+    computer_sessions.set_shared_control(Arc::clone(&shared_computer_control));
+    // The overlay child process polls/posts over HTTP, so the manager
+    // needs the daemon's loopback base at session-start spawn time.
+    // Built from the bind host/port opts (the listener binds these
+    // same values in `start_daemon`); unspecified binds normalize to
+    // loopback because the overlay always runs on this machine.
+    computer_sessions.set_overlay_api_base(overlay_api_base(opts));
+    agent_loop.set_computer_control(shared_computer_control);
+    {
+        let cc_for_mcp = Arc::clone(&computer_control);
+        mcp_manager.set_computer_holder_guard(Arc::new(move |bot_id, tool_name| {
+            if cc_for_mcp.holder(bot_id) != kumo_proto::ComputerControlHolder::Bot {
+                Some(format!(
+                    "tool '{tool_name}' was not executed: user took control of this computer (takeover)"
+                ))
+            } else {
+                None
+            }
+        }));
+        let sessions_for_mcp = Arc::new(computer_sessions.clone());
+        mcp_manager.set_computer_caption_sink(Arc::new(move |bot_id, caption| {
+            sessions_for_mcp.note_caption(bot_id, caption);
+        }));
+    }
+
     let state = AppState {
         db,
         vault: vault.clone(),
@@ -204,12 +293,78 @@ pub async fn bootstrap_state(
         event_tx,
         started_at: Instant::now(),
         server_limits,
+        computer_control: Some(computer_control),
+        computer_sessions,
     };
+    state
+        .agent_loop
+        .set_computer_lifecycle(Arc::new(ServerComputerLifecycle {
+            state: state.clone(),
+        }));
 
     let swept = kumo_server::cleanup_unbound_uploads(&state).await;
     if swept > 0 {
         tracing::info!(count = swept, "swept unbound uploads at startup");
     }
+
+    // Restart reconciliation: the MCP manager is process-local, so after a
+    // restart every per-bot browser clone is unregistered while the persisted
+    // allowlist still names it — the bot would keep a stale entry and start
+    // with zero browser tools. Register them again in the background: the
+    // listener must not wait on a roster of 30 s handshakes, and any failure
+    // inside the sweep is a WARN that can never take the daemon down (the
+    // returned state is already complete and independent of this task).
+    // Computer boot sweep (contract §1.6): resets in-memory sessions to
+    // Off and warns about orphan daemons. It starts/stops no process while
+    // the O-6 gate is closed, so it is safe to run in the background too.
+    let computer_sweep_state = state.clone();
+    tokio::spawn(async move {
+        let report = kumo_server::sweep_computer_sessions(computer_sweep_state).await;
+        if report.sessions_reset > 0 || report.orphans_warned > 0 {
+            info!(
+                sessions_reset = report.sessions_reset,
+                orphans_warned = report.orphans_warned,
+                orphan_stop_attempted = report.orphan_stop_attempted,
+                "computer session boot sweep finished"
+            );
+        }
+    });
+
+    let sweep_state = state.clone();
+    tokio::spawn(async move {
+        let report = kumo_server::sweep_browser_clones(sweep_state).await;
+        if report.targeted > 0 {
+            info!(
+                targeted = report.targeted,
+                ensured = report.ensured,
+                failed = report.failed,
+                skipped_no_home = report.skipped_no_home,
+                skipped_missing_cli = report.skipped_missing_cli,
+                "browser clone restart sweep finished"
+            );
+        }
+    });
+
+    // Computer clone restart sweep (the browser sweep's twin): the MCP
+    // registry is process-local, so after a restart a `Computer`/`Vm`
+    // bot's persisted allowlist named a clone that no longer existed and
+    // the bot reported `driver=ready` with zero computer tools.
+    // Registering every Computer/Vm clone again in the background
+    // restores the tools without starting a session (no silent
+    // auto-start); failures are per-bot WARNs inside the sweep and can
+    // never take the daemon down.
+    let computer_clone_sweep_state = state.clone();
+    tokio::spawn(async move {
+        let report = kumo_server::sweep_computer_clones(computer_clone_sweep_state).await;
+        if report.targeted > 0 {
+            info!(
+                targeted = report.targeted,
+                ensured = report.ensured,
+                failed = report.failed,
+                "computer clone restart sweep finished"
+            );
+        }
+    });
 
     Ok((state, channel_rx))
 }
@@ -265,5 +420,22 @@ mod tests {
 
         daemon.shutdown().await.expect("graceful shutdown");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overlay_api_base_normalizes_unspecified_binds_to_loopback() {
+        let base = |host: &str, port: u16| {
+            overlay_api_base(&DaemonOptions {
+                host: host.to_string(),
+                port,
+                ..DaemonOptions::default()
+            })
+        };
+        assert_eq!(base("127.0.0.1", 8787), "http://127.0.0.1:8787");
+        assert_eq!(base("0.0.0.0", 8787), "http://127.0.0.1:8787");
+        assert_eq!(base("::", 8787), "http://127.0.0.1:8787");
+        assert_eq!(base("::1", 8787), "http://[::1]:8787");
+        assert_eq!(base("[::1]", 8787), "http://[::1]:8787");
+        assert_eq!(base("localhost", 9000), "http://localhost:9000");
     }
 }

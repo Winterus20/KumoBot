@@ -16,7 +16,6 @@ mod api;
 mod manifest;
 mod sandbox;
 
-
 struct RecordedApproval {
     approval_id: String,
     decision: ApprovalDecision,

@@ -414,6 +414,7 @@ fn job_busy_label(job: &ProviderInstallJobView) -> &'static str {
     match job.action {
         ProviderInstallAction::Install => "Kurulum sürüyor…",
         ProviderInstallAction::Update => "Güncelleme sürüyor…",
+        ProviderInstallAction::Uninstall => "Kaldırma sürüyor…",
     }
 }
 

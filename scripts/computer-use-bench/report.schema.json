@@ -1,0 +1,447 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kumobot.local/schema/kumo-computer-bench-v1.json",
+  "title": "KumoBot computer-use benchmark report v1",
+  "description": "Fixed report shape written by scripts/computer-use-bench.ps1. Every field is required unless marked optional; null means 'honestly not measured', never zero.",
+  "type": "object",
+  "required": [
+    "format",
+    "generated_at",
+    "mode",
+    "dry_run",
+    "evidence",
+    "runner",
+    "host",
+    "source",
+    "summary",
+    "runs"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "format": { "const": "kumo-computer-bench/v1" },
+    "generated_at": {
+      "type": "string",
+      "description": "RFC3339 instant with offset, e.g. 2026-12-13T20:00:00+03:00"
+    },
+    "mode": { "enum": ["dry-run", "live"] },
+    "dry_run": { "type": "boolean" },
+    "evidence": { "$ref": "#/$defs/evidence" },
+    "runner": { "$ref": "#/$defs/runner" },
+    "host": { "$ref": "#/$defs/host" },
+    "source": { "$ref": "#/$defs/source" },
+    "summary": { "$ref": "#/$defs/summary" },
+    "runs": { "type": "array", "items": { "$ref": "#/$defs/run" } },
+    "compare": { "$ref": "#/$defs/compare" },
+    "aborted": { "$ref": "#/$defs/aborted" }
+  },
+  "$defs": {
+    "evidence": {
+      "type": "object",
+      "required": [
+        "live_model_call",
+        "kumod_requested",
+        "kumod_base",
+        "bot_id",
+        "health_status",
+        "computer_session",
+        "success_rule"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "live_model_call": { "type": "boolean" },
+        "kumod_requested": { "type": "boolean" },
+        "kumod_base": { "type": ["string", "null"] },
+        "bot_id": { "type": ["string", "null"] },
+        "health_status": { "type": ["string", "null"] },
+        "computer_session": {
+          "type": ["object", "null"],
+          "properties": {
+            "state": { "type": "string" },
+            "mode": { "type": "string" },
+            "driver_available": { "type": "boolean" },
+            "driver_detail": { "type": ["string", "null"] },
+            "holder": { "type": ["string", "null"] }
+          }
+        },
+        "success_rule": { "type": "string" }
+      }
+    },
+    "runner": {
+      "type": "object",
+      "required": ["script", "repeat", "compare_path", "request_timeout_sec"],
+      "additionalProperties": false,
+      "properties": {
+        "script": { "type": "string" },
+        "repeat": { "type": "integer", "minimum": 1 },
+        "compare_path": { "type": ["string", "null"] },
+        "request_timeout_sec": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "host": {
+      "type": "object",
+      "required": [
+        "hostname",
+        "user",
+        "os",
+        "os_version",
+        "powershell",
+        "powershell_edition",
+        "powershell_path",
+        "cwd",
+        "monitor",
+        "git"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "hostname": { "type": "string" },
+        "user": { "type": "string" },
+        "os": { "type": ["string", "null"] },
+        "os_version": { "type": ["string", "null"] },
+        "powershell": { "type": "string" },
+        "powershell_edition": { "type": ["string", "null"] },
+        "powershell_path": { "type": ["string", "null"] },
+        "cwd": { "type": "string" },
+        "monitor": { "$ref": "#/$defs/monitor" },
+        "git": { "$ref": "#/$defs/git" }
+      }
+    },
+    "monitor": {
+      "type": "object",
+      "required": ["count", "source", "screens"],
+      "additionalProperties": false,
+      "properties": {
+        "count": { "type": ["integer", "null"] },
+        "source": { "type": "string" },
+        "screens": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["device", "bounds", "primary"],
+            "additionalProperties": false,
+            "properties": {
+              "device": { "type": "string" },
+              "bounds": { "type": "string" },
+              "primary": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    "git": {
+      "type": "object",
+      "required": ["head", "branch", "dirty"],
+      "additionalProperties": false,
+      "properties": {
+        "head": { "type": ["string", "null"] },
+        "branch": { "type": ["string", "null"] },
+        "dirty": { "type": ["boolean", "null"] }
+      }
+    },
+    "source": {
+      "type": "object",
+      "required": [
+        "task_file",
+        "task_format",
+        "task_version",
+        "short_tasks",
+        "long_tasks",
+        "step_budget_short",
+        "step_budget_long",
+        "wall_budget_ms_short",
+        "wall_budget_ms_long"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "task_file": { "type": "string" },
+        "task_format": { "const": "kumo-computer-tasks/v1" },
+        "task_version": { "type": "integer" },
+        "short_tasks": { "type": "integer", "minimum": 8 },
+        "long_tasks": { "type": "integer", "minimum": 4 },
+        "step_budget_short": { "const": 15 },
+        "step_budget_long": { "const": 50 },
+        "wall_budget_ms_short": { "type": "integer" },
+        "wall_budget_ms_long": { "type": "integer" }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "tasks",
+        "runs",
+        "success",
+        "partial",
+        "fail",
+        "success_rate",
+        "steps_mean",
+        "steps_max",
+        "wall_ms_total",
+        "wall_ms_mean",
+        "wall_ms_max",
+        "tool_calls_total",
+        "tokens",
+        "errors",
+        "by_class"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "tasks": { "type": "integer" },
+        "runs": { "type": "integer" },
+        "success": { "type": "integer" },
+        "partial": { "type": "integer" },
+        "fail": { "type": "integer" },
+        "success_rate": { "type": "number" },
+        "steps_mean": { "type": ["number", "null"] },
+        "steps_max": { "type": ["integer", "null"] },
+        "wall_ms_total": { "type": "integer" },
+        "wall_ms_mean": { "type": ["number", "null"] },
+        "wall_ms_max": { "type": ["integer", "null"] },
+        "tool_calls_total": { "type": "integer" },
+        "tokens": { "$ref": "#/$defs/tokenSummary" },
+        "errors": { "type": "object", "additionalProperties": { "type": "integer" } },
+        "by_class": {
+          "type": "object",
+          "required": ["short", "long"],
+          "additionalProperties": false,
+          "properties": {
+            "short": { "$ref": "#/$defs/classSummary" },
+            "long": { "$ref": "#/$defs/classSummary" }
+          }
+        }
+      }
+    },
+    "classSummary": {
+      "type": "object",
+      "required": [
+        "tasks",
+        "runs",
+        "success",
+        "success_rate",
+        "steps_mean",
+        "steps_budget",
+        "wall_ms_mean",
+        "wall_ms_budget"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "tasks": { "type": "integer" },
+        "runs": { "type": "integer" },
+        "success": { "type": "integer" },
+        "success_rate": { "type": ["number", "null"] },
+        "steps_mean": { "type": ["number", "null"] },
+        "steps_budget": { "enum": [15, 50] },
+        "wall_ms_mean": { "type": ["number", "null"] },
+        "wall_ms_budget": { "type": ["integer", "null"] }
+      }
+    },
+    "tokenSummary": {
+      "type": "object",
+      "required": ["uncached_input", "cache_read", "cache_write", "output", "estimated_runs"],
+      "additionalProperties": false,
+      "properties": {
+        "uncached_input": { "type": "integer", "minimum": 0 },
+        "cache_read": { "type": "integer", "minimum": 0 },
+        "cache_write": { "type": "integer", "minimum": 0 },
+        "output": { "type": "integer", "minimum": 0 },
+        "estimated_runs": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "tokenUsage": {
+      "description": "Mirrors kumo_proto TurnUsageDto field names; cache buckets stay null when the runtime reported none.",
+      "type": "object",
+      "required": ["uncached_input", "cache_read", "cache_write", "output", "estimated"],
+      "additionalProperties": false,
+      "properties": {
+        "uncached_input": { "type": "integer", "minimum": 0 },
+        "cache_read": { "type": ["integer", "null"] },
+        "cache_write": { "type": ["integer", "null"] },
+        "output": { "type": "integer", "minimum": 0 },
+        "estimated": { "type": "boolean" }
+      }
+    },
+    "checkpoint": {
+      "type": "object",
+      "required": ["id", "label", "ok"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string" },
+        "label": { "type": "string" },
+        "ok": {
+          "type": ["boolean", "null"],
+          "description": "null means 'not graded yet' (live runs are graded by a human against manual_verify)"
+        }
+      }
+    },
+    "run": {
+      "type": "object",
+      "required": [
+        "task_id",
+        "title",
+        "class",
+        "repeat",
+        "run_index",
+        "seed",
+        "step_budget",
+        "wall_budget_ms",
+        "success",
+        "verdict",
+        "success_source",
+        "steps",
+        "tool_calls",
+        "turns",
+        "wall_ms",
+        "tokens",
+        "error",
+        "note",
+        "manual_verify",
+        "checkpoints",
+        "poll_errors"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "task_id": { "type": "string", "minLength": 1 },
+        "title": { "type": "string" },
+        "class": { "enum": ["short", "long"] },
+        "repeat": { "type": "integer", "minimum": 1 },
+        "run_index": { "type": "integer", "minimum": 0 },
+        "seed": { "type": "string" },
+        "step_budget": { "enum": [15, 50] },
+        "wall_budget_ms": { "type": "integer", "minimum": 30000 },
+        "success": { "type": "boolean" },
+        "verdict": { "enum": ["pass", "partial", "fail"] },
+        "success_source": { "enum": ["dry_run_synthetic", "turn_completed_within_budget"] },
+        "steps": { "type": "integer", "minimum": 0 },
+        "tool_calls": { "type": "integer", "minimum": 0 },
+        "turns": { "type": "integer", "minimum": 0 },
+        "wall_ms": { "type": "integer", "minimum": 0 },
+        "tokens": { "$ref": "#/$defs/tokenUsage" },
+        "error": {
+          "type": ["object", "null"],
+          "properties": {
+            "type": { "type": "string", "minLength": 1 },
+            "detail": { "type": ["string", "null"] },
+            "status": { "type": ["integer", "null"] }
+          },
+          "required": ["type"],
+          "additionalProperties": true
+        },
+        "note": { "type": ["string", "null"] },
+        "manual_verify": { "type": "string" },
+        "checkpoints": { "type": "array", "items": { "$ref": "#/$defs/checkpoint" } },
+        "poll_errors": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "compare": {
+      "type": "object",
+      "required": [
+        "baseline_path",
+        "baseline_format",
+        "baseline_generated_at",
+        "baseline_mode",
+        "summary",
+        "tasks",
+        "dropped_tasks"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "baseline_path": { "type": "string" },
+        "baseline_format": { "const": "kumo-computer-bench/v1" },
+        "baseline_generated_at": { "type": "string" },
+        "baseline_mode": { "type": "string" },
+        "summary": {
+          "type": "object",
+          "required": [
+            "old_success_rate",
+            "new_success_rate",
+            "delta_success_rate",
+            "old_steps_mean",
+            "new_steps_mean",
+            "delta_steps_mean",
+            "old_wall_ms_mean",
+            "new_wall_ms_mean",
+            "delta_wall_ms_mean"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "old_success_rate": { "type": ["number", "null"] },
+            "new_success_rate": { "type": ["number", "null"] },
+            "delta_success_rate": { "type": ["number", "null"] },
+            "old_steps_mean": { "type": ["number", "null"] },
+            "new_steps_mean": { "type": ["number", "null"] },
+            "delta_steps_mean": { "type": ["number", "null"] },
+            "old_wall_ms_mean": { "type": ["number", "null"] },
+            "new_wall_ms_mean": { "type": ["number", "null"] },
+            "delta_wall_ms_mean": { "type": ["number", "null"] }
+          }
+        },
+        "tasks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "task_id",
+              "class",
+              "old_success_rate",
+              "new_success_rate",
+              "delta_success_rate",
+              "old_steps_mean",
+              "new_steps_mean",
+              "delta_steps_mean",
+              "old_wall_ms_mean",
+              "new_wall_ms_mean",
+              "delta_wall_ms_mean",
+              "status"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "task_id": { "type": "string" },
+              "class": { "enum": ["short", "long"] },
+              "old_success_rate": { "type": ["number", "null"] },
+              "new_success_rate": { "type": ["number", "null"] },
+              "delta_success_rate": { "type": ["number", "null"] },
+              "old_steps_mean": { "type": ["number", "null"] },
+              "new_steps_mean": { "type": ["number", "null"] },
+              "delta_steps_mean": { "type": ["number", "null"] },
+              "old_wall_ms_mean": { "type": ["number", "null"] },
+              "new_wall_ms_mean": { "type": ["number", "null"] },
+              "delta_wall_ms_mean": { "type": ["number", "null"] },
+              "status": { "enum": ["compared", "baseline-missing"] }
+            }
+          }
+        },
+        "dropped_tasks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["task_id", "class", "old_success_rate", "old_steps_mean", "old_wall_ms_mean"],
+            "additionalProperties": false,
+            "properties": {
+              "task_id": { "type": "string" },
+              "class": { "enum": ["short", "long"] },
+              "old_success_rate": { "type": ["number", "null"] },
+              "old_steps_mean": { "type": ["number", "null"] },
+              "old_wall_ms_mean": { "type": ["number", "null"] }
+            }
+          }
+        }
+      }
+    },
+    "aborted": {
+      "type": "object",
+      "required": ["stage", "error"],
+      "additionalProperties": false,
+      "properties": {
+        "stage": { "enum": ["config", "health", "bot", "computer_session", "computer_driver"] },
+        "error": {
+          "type": "object",
+          "required": ["type", "detail"],
+          "additionalProperties": true,
+          "properties": {
+            "type": { "type": "string", "minLength": 1 },
+            "detail": { "type": "string", "minLength": 1 },
+            "status": { "type": ["integer", "null"] }
+          }
+        }
+      }
+    }
+  }
+}

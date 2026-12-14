@@ -214,6 +214,109 @@ pub fn build_acp_command_with(
     })
 }
 
+/// Environment keys an ACP child legitimately inherits from the daemon.
+/// Mirrors the Codex app-server allowlist (`codex_appserver/client.rs`),
+/// which already runs an npm `.cmd` shim under exactly this regime, plus
+/// the `XDG_*` prefix, CLI home/dir redirect variables, and two
+/// non-secret extras (`SystemDrive`, `NODE_EXTRA_CA_CERTS`) that cmd.exe
+/// shims and Node-based CLIs may read. Everything else in the daemon
+/// environment — Vault material, master keys, other providers' secrets —
+/// never reaches the child; sanctioned values arrive through the overlay
+/// instead (see `build_child_env`). Compared case-insensitively.
+const ACP_CHILD_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "SystemRoot",
+    "WINDIR",
+    "SystemDrive",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LANGUAGE",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "SHELL",
+    "COMSPEC",
+    "USERNAME",
+    "USER",
+    "OS",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "CODEX_HOME",
+    "GROK_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "CURSOR_CONFIG_DIR",
+    "CLINE_DIR",
+    "CLINE_DATA_DIR",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+];
+
+/// Whether a daemon environment variable may pass through to an ACP
+/// child process. Pure decision function: the allowlist above plus any
+/// `XDG_*` variable (config/data/cache/state dirs live there by
+/// convention). Overlay keys are never judged here — the caller applies
+/// them last, so an overlay value always wins over a daemon one.
+pub(crate) fn is_allowlisted_child_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    if upper.starts_with("XDG_") && upper.len() > "XDG_".len() {
+        return true;
+    }
+    ACP_CHILD_ENV_ALLOWLIST
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case(key))
+}
+
+/// Build the environment for an ACP child: allowlisted daemon variables
+/// first, then the overlay verbatim (vault injections such as
+/// `OPENCODE_API_KEY`, isolated-profile redirects). The overlay wins on
+/// key collisions; matching here is exact-string, and the spawn layer
+/// applies every entry after `env_clear`, so profile values always
+/// replace the daemon's own `XDG_*`/`CODEX_HOME`/etc.
+pub(crate) fn build_child_env<I>(
+    daemon_vars: I,
+    overlay: &BTreeMap<String, String>,
+) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    let mut env = BTreeMap::new();
+    for (key, value) in daemon_vars {
+        if is_allowlisted_child_env_key(&key) {
+            env.insert(key, value);
+        }
+    }
+    for (key, value) in overlay {
+        env.insert(key.clone(), value.clone());
+    }
+    env
+}
+
+/// Clear the inherited environment on `cmd` and apply `build_child_env`
+/// over the daemon's real variables. Non-Unicode values are lossy —
+/// Windows environment values are UTF-16 in practice, and every
+/// allowlisted key carries a path or a short OS token.
+pub(crate) fn apply_allowlisted_env(cmd: &mut Command, overlay: &BTreeMap<String, String>) {
+    cmd.env_clear();
+    let daemon_vars = std::env::vars_os().map(|(key, value)| {
+        (
+            key.to_string_lossy().into_owned(),
+            value.to_string_lossy().into_owned(),
+        )
+    });
+    for (key, value) in build_child_env(daemon_vars, overlay) {
+        cmd.env(key, value);
+    }
+}
+
 /// Spawn a subprocess safely across Windows (`.cmd`/`.bat` via `cmd.exe /C`) and Unix.
 pub fn spawn_acp_child(
     binary: &Path,
@@ -222,8 +325,11 @@ pub fn spawn_acp_child(
     env: &BTreeMap<String, String>,
 ) -> std::io::Result<Child> {
     let mut cmd = build_os_command(binary, args);
-    cmd.envs(env)
-        .stdin(Stdio::piped())
+    // Cleared, allowlisted environment (Codex client.rs pattern): the
+    // child must not inherit daemon secrets; `env` is the sanctioned
+    // overlay (vault injections + isolated-profile redirects).
+    apply_allowlisted_env(&mut cmd, env);
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -286,4 +392,120 @@ pub(crate) fn normalize_absolute_cwd(cwd: &Path) -> PathBuf {
     }
 
     resolved
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
+        items
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn allowlist_keeps_os_home_and_xdg_and_drops_daemon_secrets() {
+        let overlay = BTreeMap::from([
+            ("OPENCODE_API_KEY".to_string(), "vault-key".to_string()),
+            ("XDG_CONFIG_HOME".to_string(), "/profile/config".to_string()),
+        ]);
+        let env = build_child_env(
+            pairs(&[
+                ("PATH", "C:\\bin"),
+                ("AppData", "C:\\Users\\u\\AppData\\Roaming"),
+                ("SystemRoot", "C:\\Windows"),
+                ("PATHEXT", ".CMD;.EXE"),
+                ("XDG_DATA_HOME", "/daemon/data"),
+                ("XDG_CONFIG_HOME", "/daemon/config"),
+                ("CODEX_HOME", "/daemon/.codex"),
+                ("GROK_HOME", "/daemon/.grok"),
+                ("KUMO_MASTER_KEY", "must-not-leak"),
+                ("ANTHROPIC_API_KEY", "must-not-leak"),
+                ("GH_TOKEN", "must-not-leak"),
+            ]),
+            &overlay,
+        );
+
+        // Allowlisted daemon values pass through (case-insensitive match).
+        assert_eq!(env.get("PATH").map(String::as_str), Some("C:\\bin"));
+        assert_eq!(
+            env.get("AppData").map(String::as_str),
+            Some("C:\\Users\\u\\AppData\\Roaming")
+        );
+        assert_eq!(
+            env.get("XDG_DATA_HOME").map(String::as_str),
+            Some("/daemon/data")
+        );
+        assert_eq!(
+            env.get("CODEX_HOME").map(String::as_str),
+            Some("/daemon/.codex")
+        );
+        assert_eq!(
+            env.get("GROK_HOME").map(String::as_str),
+            Some("/daemon/.grok")
+        );
+
+        // Daemon secrets never reach the child.
+        assert!(!env.contains_key("KUMO_MASTER_KEY"));
+        assert!(!env.contains_key("ANTHROPIC_API_KEY"));
+        assert!(!env.contains_key("GH_TOKEN"));
+
+        // Overlay applies verbatim even for non-allowlisted keys, and wins
+        // over the daemon value for allowlisted ones (profile override).
+        assert_eq!(
+            env.get("OPENCODE_API_KEY").map(String::as_str),
+            Some("vault-key")
+        );
+        assert_eq!(
+            env.get("XDG_CONFIG_HOME").map(String::as_str),
+            Some("/profile/config")
+        );
+    }
+
+    #[test]
+    fn allowlist_key_matching_covers_case_and_xdg_prefix() {
+        for key in [
+            "path",
+            "Path",
+            "USERPROFILE",
+            "userprofile",
+            "appdata",
+            "LOCALAPPDATA",
+            "SystemRoot",
+            "windir",
+            "TEMP",
+            "SystemDrive",
+            "COMSPEC",
+            "PATHEXT",
+            "USERNAME",
+            "XDG_CONFIG_HOME",
+            "xdg_cache_home",
+            "XDG_STATE_HOME",
+            "CODEX_HOME",
+        ] {
+            assert!(is_allowlisted_child_env_key(key), "{key} must pass");
+        }
+        for key in [
+            "KUMO_MASTER_KEY",
+            "OPENCODE_API_KEY",
+            "COMMAND_CODE_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "XDG",
+            "XDG_",
+            "PATHS",
+        ] {
+            assert!(!is_allowlisted_child_env_key(key), "{key} must not pass");
+        }
+    }
+
+    #[test]
+    fn build_child_env_with_empty_overlay_keeps_only_allowlisted() {
+        let env = build_child_env(
+            pairs(&[("PATH", "p"), ("SECRET_TOKEN", "s")]),
+            &BTreeMap::new(),
+        );
+        assert_eq!(env, BTreeMap::from([("PATH".to_string(), "p".to_string())]));
+    }
 }

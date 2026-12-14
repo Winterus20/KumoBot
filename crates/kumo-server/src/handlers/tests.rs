@@ -8,8 +8,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json};
 use kumo_proto::{
-    ApprovalStatus, CreateBotRequest, DecideApprovalRequest, EventEnvelope, McpServerConfig,
-    ProviderKind, ProviderTestRequest, SendMessageRequest, SetVaultKeyRequest, UpdateBotRequest,
+    ApprovalStatus, ComputerConfig, ComputerMode, ComputerTakeoverAction, ComputerTakeoverRequest,
+    CreateBotRequest, DecideApprovalRequest, EventEnvelope, McpServerConfig, ProviderKind,
+    ProviderTestRequest, SendMessageRequest, SetVaultKeyRequest, UpdateBotRequest,
     UpdateMemoryPinRequest,
 };
 use serde_json::json;
@@ -74,6 +75,7 @@ async fn setup_state() -> TestState {
     let bot_manager = BotManager::new(db.clone(), event_tx.clone());
     let primary = bot_manager
         .create_bot(CreateBotRequest {
+            computer: None,
             name: "Kumo Prime".to_string(),
             role: Some(BotRole::Primary),
             provider: ProviderKind::OpenAiCompat,
@@ -112,6 +114,7 @@ async fn setup_state() -> TestState {
         )])),
     );
 
+    let computer_control = Arc::new(kumo_security::ComputerControl::new());
     let state = AppState {
         db,
         vault: vault.clone(),
@@ -128,12 +131,15 @@ async fn setup_state() -> TestState {
         event_tx,
         started_at: Instant::now(),
         server_limits: ServerLimits::default(),
+        computer_control: Some(computer_control.clone()),
+        computer_sessions: crate::computer::ComputerSessionManager::new(Some(computer_control)),
     };
     TestState { state, temp_dir }
 }
 
 fn test_create_bot_request(name: &str) -> CreateBotRequest {
     CreateBotRequest {
+        computer: None,
         name: name.into(),
         role: Some(BotRole::Worker),
         provider: ProviderKind::OpenAiCompat,
@@ -240,24 +246,23 @@ async fn telemetry_breaks_down_usage_by_rail_with_windows_wallet_and_today() {
         .record_usage(usage("TokenHarbor", false, true))
         .await
         .unwrap();
-    let obs = |provider: &str,
-               window: &str,
-               remaining: Option<f64>,
-               wallet: Option<f64>,
-               at: &str| QuotaObservation {
-        bot_id: String::new(),
-        provider: provider.to_string(),
-        source: "probe".to_string(),
-        window_label: window.to_string(),
-        wallet_usd: wallet,
-        remaining_percentage: remaining,
-        used: None,
-        size: None,
-        reset_at: None,
-        is_unlimited: false,
-        raw_json: "{}".to_string(),
-        observed_at: at.to_string(),
-    };
+    let obs =
+        |provider: &str, window: &str, remaining: Option<f64>, wallet: Option<f64>, at: &str| {
+            QuotaObservation {
+                bot_id: String::new(),
+                provider: provider.to_string(),
+                source: "probe".to_string(),
+                window_label: window.to_string(),
+                wallet_usd: wallet,
+                remaining_percentage: remaining,
+                used: None,
+                size: None,
+                reset_at: None,
+                is_unlimited: false,
+                raw_json: "{}".to_string(),
+                observed_at: at.to_string(),
+            }
+        };
     h.state
         .db
         .record_quota_observation(obs(
@@ -314,11 +319,10 @@ async fn telemetry_breaks_down_usage_by_rail_with_windows_wallet_and_today() {
 #[tokio::test]
 async fn create_bot_rejects_blank_name_with_400() {
     let h = setup_state().await;
-    let err =
-        match create_bot(State(h.state.clone()), Json(test_create_bot_request("   "))).await {
-            Ok(_) => panic!("blank bot name must be rejected"),
-            Err(err) => err,
-        };
+    let err = match create_bot(State(h.state.clone()), Json(test_create_bot_request("   "))).await {
+        Ok(_) => panic!("blank bot name must be rejected"),
+        Err(err) => err,
+    };
     assert_eq!(err.status, StatusCode::BAD_REQUEST);
     assert!(
         err.message.contains("bot name cannot be empty"),
@@ -584,8 +588,7 @@ async fn bot_chat_clear_flushes_archives_resets_and_memory_pin_roundtrip() {
     };
     assert_eq!(err.status, StatusCode::NOT_FOUND);
 
-    let err = match list_bot_memories(State(h.state.clone()), Path("missing-bot".into())).await
-    {
+    let err = match list_bot_memories(State(h.state.clone()), Path("missing-bot".into())).await {
         Ok(_) => panic!("memories of a missing bot must fail"),
         Err(err) => err,
     };
@@ -645,14 +648,10 @@ async fn upload_then_send_binds_attachment_and_writes_file() {
 
     let mut headers = HeaderMap::new();
     headers.insert("x-upload-filename", "rapor.pdf".parse().unwrap());
-    let uploaded = upload_attachment(
-        State(h.state.clone()),
-        headers,
-        Body::from("PDF-BYTES"),
-    )
-    .await
-    .unwrap()
-    .0;
+    let uploaded = upload_attachment(State(h.state.clone()), headers, Body::from("PDF-BYTES"))
+        .await
+        .unwrap()
+        .0;
     assert_eq!(uploaded.filename, "rapor.pdf");
     assert_eq!(uploaded.size_bytes, 9);
     assert!(uploaded.message_id.is_none());
@@ -672,7 +671,10 @@ async fn upload_then_send_binds_attachment_and_writes_file() {
     .unwrap()
     .0;
     let msgs = h.state.db.list_active_messages(&bot_id).await.unwrap();
-    let user = msgs.iter().find(|m| m.id == ack.user_message_id).expect("user msg");
+    let user = msgs
+        .iter()
+        .find(|m| m.id == ack.user_message_id)
+        .expect("user msg");
     assert_eq!(user.attachments.len(), 1);
     assert_eq!(
         user.attachments[0].message_id.as_deref(),
@@ -680,14 +682,22 @@ async fn upload_then_send_binds_attachment_and_writes_file() {
     );
 
     // The model context carries the manifest with the workspace path.
-    let ctx = h.state.memory.build_context(&bot_id, "", &[]).await.unwrap();
+    let ctx = h
+        .state
+        .memory
+        .build_context(&bot_id, "", &[])
+        .await
+        .unwrap();
     let joined = ctx
         .messages
         .iter()
         .map(|m| m.content.clone())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(joined.contains(&uploaded.rel_path), "manifest missing: {joined}");
+    assert!(
+        joined.contains(&uploaded.rel_path),
+        "manifest missing: {joined}"
+    );
 
     // Traversal in the supplied name collapses to the base name.
     let mut headers = HeaderMap::new();
@@ -723,7 +733,8 @@ async fn send_message_rejects_empty_content_with_400() {
     };
     assert_eq!(err.status, StatusCode::BAD_REQUEST);
     assert!(
-        err.message.contains("message content cannot be empty without attachments"),
+        err.message
+            .contains("message content cannot be empty without attachments"),
         "{}",
         err.message
     );
@@ -772,10 +783,9 @@ async fn vault_key_empty_secret_400_and_set_list_delete_roundtrip() {
     assert_eq!(keys.len(), 1);
     assert_eq!(keys[0].key_name, "handler_test_key");
 
-    let Json(deleted) =
-        delete_vault_key(State(h.state.clone()), Path("handler_test_key".into()))
-            .await
-            .unwrap();
+    let Json(deleted) = delete_vault_key(State(h.state.clone()), Path("handler_test_key".into()))
+        .await
+        .unwrap();
     assert_eq!(deleted.key_name, "handler_test_key");
     assert!(deleted.deleted);
 
@@ -849,6 +859,7 @@ async fn decide_approval_unknown_id_is_404() {
             decision: ApprovalDecision::Approve,
             decided_by: "handler-test".into(),
             reason: None,
+            always: false,
         }),
     )
     .await
@@ -974,4 +985,247 @@ async fn provider_install_and_login_reject_unsupported_rails() {
         "{}",
         err.message
     );
+}
+
+// ---------------------------------------------------------------------------
+// Computer allowlist write + takeover validation (contract §10.2)
+// ---------------------------------------------------------------------------
+
+fn computer_deps(state: &AppState) -> crate::computer::session::SessionDeps<'_> {
+    crate::computer::session::SessionDeps {
+        db: &state.db,
+        event_tx: &state.event_tx,
+        mcp: &state.mcp_manager,
+        bot_manager: &state.bot_manager,
+        agent: &state.agent_loop,
+    }
+}
+
+/// Helper unit test (honest scope): drives `write_computer_allowlist_id`
+/// directly and pins its idempotence. It does NOT drive `start` — the
+/// manager calls this helper mid-start, but reaching that point needs a
+/// fake cua-driver direct shim (clone registration + readiness probe),
+/// which no test fixture provides; the HTTP-level start paths that are
+/// reachable without one are covered in `server::tests`
+/// (`start_without_driver_is_409_and_get_reports_reason`,
+/// `start_with_mode_off_is_409`). Honest scope (#4): `start` Phase B/C,
+/// the generation-discard commit, the ≈100 s concurrent-start poll
+/// timeout and `stop`'s unlocked clone teardown are likewise outside
+/// every test's reach for the same fixture reason.
+#[tokio::test]
+async fn allowlist_helper_writes_id_once_unit() {
+    let h = setup_state().await;
+    let bot = h
+        .state
+        .bot_manager
+        .create_bot(CreateBotRequest {
+            computer: Some(ComputerConfig {
+                mode: ComputerMode::Computer,
+                ..Default::default()
+            }),
+            ..test_create_bot_request("Allowlist Bot")
+        })
+        .await
+        .unwrap();
+    let server_id = kumo_mcp::computer_registration::computer_server_id(&bot.id);
+    let deps = computer_deps(&h.state);
+
+    // First write appends; the second write (a repeated `start`) is a no-op.
+    crate::computer::session::write_computer_allowlist_id(&deps, &bot.id, &server_id)
+        .await
+        .unwrap();
+    crate::computer::session::write_computer_allowlist_id(&deps, &bot.id, &server_id)
+        .await
+        .unwrap();
+
+    let stored = h.state.bot_manager.get_bot(&bot.id).await.unwrap().unwrap();
+    assert_eq!(
+        stored.computer.mcp_servers,
+        vec![server_id],
+        "exactly one allowlist entry after two writes"
+    );
+}
+
+/// Helper unit test (honest scope): an unwritable allowlist (bot vanished)
+/// fails the helper with the contract message. The manager maps exactly
+/// this error to the start 409 `could not allowlist the driver server`
+/// (see `ComputerSessionManager::start`); that HTTP mapping is NOT
+/// exercised here because it needs a fake direct shim to reach the
+/// allowlist step — no such fixture exists, so this test claims only the
+/// helper error, not a 409.
+#[tokio::test]
+async fn allowlist_helper_missing_bot_errors_unit() {
+    let h = setup_state().await;
+    let deps = computer_deps(&h.state);
+    let err = crate::computer::session::write_computer_allowlist_id(
+        &deps,
+        "no_such_bot",
+        "computer-12345678",
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("could not allowlist"), "{err}");
+    assert!(err.contains("bot not found"), "{err}");
+}
+
+#[tokio::test]
+async fn allowlist_helper_is_fail_closed_in_browser_mode() {
+    // Browser mode has no computer driver surface: the helper must error
+    // (fail-closed), never silently succeed without writing.
+    let h = setup_state().await;
+    let bot = h
+        .state
+        .bot_manager
+        .create_bot(CreateBotRequest {
+            computer: Some(ComputerConfig {
+                mode: ComputerMode::Browser,
+                ..Default::default()
+            }),
+            ..test_create_bot_request("Browser Allowlist Bot")
+        })
+        .await
+        .unwrap();
+    let deps = computer_deps(&h.state);
+    let err =
+        crate::computer::session::write_computer_allowlist_id(&deps, &bot.id, "computer-12345678")
+            .await
+            .unwrap_err();
+    assert!(err.contains("browser"), "{err}");
+    let stored = h.state.bot_manager.get_bot(&bot.id).await.unwrap().unwrap();
+    assert!(
+        stored.computer.mcp_servers.is_empty(),
+        "nothing was allowlisted in Browser mode"
+    );
+}
+
+#[tokio::test]
+async fn allowlist_helper_is_fail_closed_in_off_mode() {
+    // #7: `Off` has no computer driver surface either — the helper must
+    // fail closed there too, not only in `Browser` mode.
+    let h = setup_state().await;
+    let bot = h
+        .state
+        .bot_manager
+        .create_bot(CreateBotRequest {
+            computer: Some(ComputerConfig {
+                mode: ComputerMode::Off,
+                ..Default::default()
+            }),
+            ..test_create_bot_request("Off Allowlist Bot")
+        })
+        .await
+        .unwrap();
+    let deps = computer_deps(&h.state);
+    let err =
+        crate::computer::session::write_computer_allowlist_id(&deps, &bot.id, "computer-12345678")
+            .await
+            .unwrap_err();
+    assert!(err.contains("off"), "{err}");
+    let stored = h.state.bot_manager.get_bot(&bot.id).await.unwrap().unwrap();
+    assert!(
+        stored.computer.mcp_servers.is_empty(),
+        "nothing was allowlisted in Off mode"
+    );
+}
+
+#[tokio::test]
+async fn takeover_with_blank_request_id_is_400() {
+    let h = setup_state().await;
+    let bot = h
+        .state
+        .bot_manager
+        .create_bot(CreateBotRequest {
+            computer: Some(ComputerConfig {
+                mode: ComputerMode::Computer,
+                ..Default::default()
+            }),
+            ..test_create_bot_request("Takeover Bot")
+        })
+        .await
+        .unwrap();
+
+    let err = computer_takeover(
+        State(h.state.clone()),
+        Path(bot.id.clone()),
+        Json(ComputerTakeoverRequest {
+            action: ComputerTakeoverAction::Take,
+            request_id: "  ".into(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    assert!(err.message.contains("request_id"), "{}", err.message);
+}
+
+#[tokio::test]
+async fn computer_session_of_fresh_bot_is_off_not_live() {
+    let h = setup_state().await;
+    let bot = h
+        .state
+        .bot_manager
+        .create_bot(CreateBotRequest {
+            computer: Some(ComputerConfig {
+                mode: ComputerMode::Computer,
+                ..Default::default()
+            }),
+            ..test_create_bot_request("Fresh Bot")
+        })
+        .await
+        .unwrap();
+
+    let Json(dto) = get_computer_session(State(h.state.clone()), Path(bot.id.clone()))
+        .await
+        .unwrap();
+    assert_eq!(dto.state, kumo_proto::ComputerSessionState::Off);
+    assert!(dto.frame.is_none(), "no frame without a session");
+    assert_eq!(dto.holder, Some(kumo_proto::ComputerControlHolder::Bot));
+}
+
+#[tokio::test]
+async fn gate_observation_binds_target_in_session_snapshot() {
+    // End-to-end blocker chain at HTTP level: the agent gate's successful
+    // read lands only in the shared lock (`note_observation`) plus its
+    // ledger kind (from `list_apps`). A plain GET must then report the
+    // bound target with its kind — previously the DTO never read the
+    // observation, so `target` stayed `None` for the whole agent flow.
+    let h = setup_state().await;
+    let bot = h
+        .state
+        .bot_manager
+        .create_bot(CreateBotRequest {
+            computer: Some(ComputerConfig {
+                mode: ComputerMode::Computer,
+                ..Default::default()
+            }),
+            ..test_create_bot_request("Observed Bot")
+        })
+        .await
+        .unwrap();
+
+    let control = h
+        .state
+        .computer_control
+        .clone()
+        .expect("setup wires the shared computer control");
+    let shared = std::sync::Arc::new(kumo_agent::computer_gate::SharedComputerControl::new(
+        control.clone(),
+    ));
+    h.state.computer_sessions.set_shared_control(shared.clone());
+    // #2: the window-less gate ledger kind is trusted only for the
+    // already-bound window, so bind (42, 7) first (this also feeds the
+    // ledger via the manager); the observation below is that same
+    // window.
+    h.state
+        .computer_sessions
+        .note_observation_target(&bot.id, 42, 7, kumo_proto::ComputerAppKind::Desktop)
+        .await;
+    control.note_observation(&bot.id, kumo_security::Observation::now(42, 7, 3));
+
+    let Json(dto) = get_computer_session(State(h.state.clone()), Path(bot.id.clone()))
+        .await
+        .unwrap();
+    let target = dto.target.expect("snapshot target bound from observation");
+    assert_eq!((target.pid, target.window_id), (42, 7));
+    assert_eq!(target.app_kind, kumo_proto::ComputerAppKind::Desktop);
 }

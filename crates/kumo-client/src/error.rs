@@ -96,16 +96,16 @@ mod tests {
 
     #[test]
     fn plain_text_body_used_verbatim() {
-        assert_eq!(extract_error_message(500, "Internal Server Error", "boom"), "boom");
+        assert_eq!(
+            extract_error_message(500, "Internal Server Error", "boom"),
+            "boom"
+        );
     }
 
     #[test]
     fn json_without_error_fields_falls_back_to_raw_body() {
         let body = r#"{"code":42}"#;
-        assert_eq!(
-            extract_error_message(400, "Bad Request", body),
-            body
-        );
+        assert_eq!(extract_error_message(400, "Bad Request", body), body);
     }
 
     #[test]

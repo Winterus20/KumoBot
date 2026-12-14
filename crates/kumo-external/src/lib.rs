@@ -2,9 +2,11 @@
 //! and official Rust `copilot-sdk` runner.
 
 pub mod acp;
+pub(crate) mod audit;
 pub mod codex_appserver;
 pub mod copilot;
 pub mod manager;
+pub(crate) mod mcp_scope;
 pub mod quota_probe;
 
 pub use acp::{
@@ -208,6 +210,10 @@ pub enum ExternalAgentEvent {
     ApprovalNeeded {
         summary: String,
         payload: serde_json::Value,
+    },
+    ApprovalDeclined {
+        summary: String,
+        reason: Option<String>,
     },
     Completed {
         summary: String,

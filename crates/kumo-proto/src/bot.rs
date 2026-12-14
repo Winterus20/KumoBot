@@ -71,6 +71,13 @@ pub struct ProviderConfig {
     pub acp_effort: Option<String>,
     #[serde(default)]
     pub acp_sandbox: Option<bool>,
+    /// Bot-scoped CLI profile isolation for ACP/external agents.
+    /// `None` or `Some(false)` = the shared machine-wide profile (today's
+    /// behaviour); `Some(true)` = a per-bot config directory under the
+    /// daemon data dir, so the bot does not see the user's global CLI
+    /// settings or history. Ignored by agents without a profile redirect.
+    #[serde(default)]
+    pub acp_isolated_profile: Option<bool>,
     #[serde(default)]
     pub working_dir: Option<String>,
 }
@@ -142,6 +149,8 @@ pub enum ProviderInstallAction {
     Install,
     /// Update an installed CLI to the newest upstream release.
     Update,
+    /// Remove an installed CLI from this host.
+    Uninstall,
 }
 
 /// Whether a provider CLI that can be installed is present on this host.
@@ -213,6 +222,11 @@ pub struct ProviderCatalogEntry {
     /// Human-readable update command, shown verbatim in the UI.
     #[serde(default)]
     pub update_command: Option<String>,
+    /// Human-readable uninstall command, shown verbatim in the UI;
+    /// `None` when the CLI is not installed or the daemon has no
+    /// unattended removal path for it (manual-only rails).
+    #[serde(default)]
+    pub uninstall_command: Option<String>,
     /// Whether this rail's CLI dependency is installed, missing, or none
     /// is required (see [`ProviderInstallState`]).
     #[serde(default)]
@@ -485,6 +499,173 @@ pub const APPEARANCE_BODY_IDS: &[&str] = &[
 /// Maximum accepted length of `image_data_url` (≈512 KiB of payload).
 pub const APPEARANCE_IMAGE_MAX_CHARS: usize = 512 * 1024;
 
+/// Whether a bot may act through a browser, the host computer, or a VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ComputerMode {
+    #[default]
+    Off,
+    Browser,
+    Computer,
+    Vm,
+}
+
+/// How readily a bot must ask before a computer action.
+///
+/// Three modes by owner decision:
+///
+/// - `AskAll` (HerŞeyiSor): every changing computer action asks first,
+///   while reads pass without a prompt (the read partition is the
+///   `// Reading.` section of [`crate::COMPUTER_TOOL_ALLOWLIST`] plus the
+///   synthetic read tools);
+/// - `Automatic` (Otomatik): the model states the risk in the tool's own
+///   `risk` argument (`"low"` / `"high"`), so no extra model round trip is
+///   needed; the hard-class baseline overrides that claim;
+/// - `Open` (Açık): nothing asks; every decision is still recorded in the
+///   durable computer-action audit log.
+///
+/// Legacy wire values stay readable and fold into the mode they behaved as:
+/// `rahat` → [`Self::Open`] (the never-asking level), `sor` and `siki` →
+/// [`Self::AskAll`] (they shared one asking branch). New writes should use
+/// the three mode names.
+///
+/// The fold picks the mode correctly, but it is **not** claimed to be
+/// behaviour-identical, and the one difference is deliberate: a stored
+/// `sor`/`siki` row now passes read-only computer calls without a prompt
+/// (the read exemption of [`Self::AskAll`] — the `// Reading.` partition of
+/// [`crate::COMPUTER_TOOL_ALLOWLIST`] plus the synthetic reads), where the
+/// asking branch those rows were written against had no read exemption and
+/// prompted for every call. No data migration rewrites those rows: the
+/// exemption is the intended rule for the mode, and the alias only chooses
+/// the mode, never the prompt rules inside it. A reader comparing an old
+/// `sor` audit trail with a new one must therefore expect read rows where the
+/// old trail shows prompts — no mode asks for a read today.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ComputerPermissionLevel {
+    /// HerŞeyiSor: changing actions ask, reads pass.
+    #[serde(alias = "sor", alias = "siki")]
+    AskAll,
+    /// Otomatik: the model declares the risk in the tool's `risk` argument;
+    /// the hard-class baseline still asks regardless of that claim.
+    Automatic,
+    /// Açık: never asks, always audits.
+    ///
+    /// The sert sınıf (send / delete / pay / share / publish / identity, and
+    /// the `shell` class) does **not** ask here either: this mode is the user
+    /// saying "do not interrupt me", so content injected into a page or a
+    /// window can drive those actions too — a send, a delete or a payment
+    /// included. The mitigation is the record, not the prompt: every decision
+    /// (with its reason, the model's `risk` claim and the class) is written to
+    /// the durable computer-action audit row, so "Açık did it" stays provable
+    /// afterwards. The default level being Açık is a deliberate user decision
+    /// (see [`ComputerConfig`]); a bot that wants the prompts picks
+    /// [`Self::AskAll`] or [`Self::Automatic`].
+    #[default]
+    #[serde(alias = "rahat")]
+    Open,
+}
+
+/// Which browser profile computer use drives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum BrowserProfileKind {
+    #[default]
+    Isolated,
+    Real,
+}
+
+/// What to do when a captcha blocks computer use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum CaptchaPolicy {
+    #[default]
+    Try,
+    Handback,
+    Never,
+}
+
+/// Where a computer-use VM runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum VmPlacement {
+    #[default]
+    Local,
+    Vps,
+    Cloud,
+}
+
+/// Serde default for a missing `mode`: deliberately `Computer`, unlike
+/// [`ComputerMode::default`] (`Off`), so a bare deserialize matches
+/// [`ComputerConfig::default`].
+fn default_computer_mode() -> ComputerMode {
+    ComputerMode::Computer
+}
+
+/// Computer-use configuration stored on a bot profile.
+///
+/// Every field defaults individually, so `{}` (rows written before this
+/// config existed) deserializes to the all-default configuration.
+/// The default mode is `Computer` with permission [`ComputerPermissionLevel::Open`]
+/// (the legacy `rahat` level, folded) by user decision: new bots and bots
+/// with no stored computer config start with computer use on and no
+/// approval prompts — every such action is still written to the durable
+/// audit log. A stored `"off"` always wins — the default never silently
+/// rewrites an explicit user choice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ComputerConfig {
+    #[serde(default = "default_computer_mode")]
+    pub mode: ComputerMode,
+    #[serde(default)]
+    pub permission_level: ComputerPermissionLevel,
+    #[serde(default)]
+    pub browser_profile: BrowserProfileKind,
+    #[serde(default)]
+    pub captcha_policy: CaptchaPolicy,
+    #[serde(default)]
+    pub vm_placement: VmPlacement,
+    #[serde(default)]
+    pub mcp_servers: Vec<String>,
+    /// Faz D görsel girdi opt-in'i (O-D5): açıkken okuma araçlarının ve
+    /// doğrulanamayan mutasyonların ekran görüntüsü modele görsel blok
+    /// olarak gider — ancak modelin vision yeteneği `Some(true)` ise
+    /// (fail-closed yetenek kapısı ayrıca uygulanır). Varsayılan kapalı:
+    /// görsel girdi yalnız bu bayrak açıkken ve yalnız araç çıktısı
+    /// görsel taşıdığında çalışır; her adımda sistematik ekran görüntüsü
+    /// eklenmez.
+    #[serde(default)]
+    pub visual_input: bool,
+    /// How long a `ComputerAction` approval (`AskAll`/`Automatic`) may
+    /// wait for the user's decision before it is denied automatically (O4).
+    /// `None` (the default) waits indefinitely — until the user decides
+    /// or the turn is cancelled. A finite value is in seconds; the
+    /// store accepts `5..=3600`. Applies only to computer-action
+    /// approvals; other kinds keep the loop-wide wait timeout.
+    #[serde(default)]
+    pub approval_timeout_secs: Option<u64>,
+}
+
+impl Default for ComputerConfig {
+    fn default() -> Self {
+        Self {
+            mode: ComputerMode::Computer,
+            permission_level: ComputerPermissionLevel::Open,
+            browser_profile: BrowserProfileKind::Isolated,
+            captcha_policy: CaptchaPolicy::Try,
+            vm_placement: VmPlacement::Local,
+            mcp_servers: Vec::new(),
+            visual_input: false,
+            approval_timeout_secs: None,
+        }
+    }
+}
+
 /// Persisted bot profile configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -503,6 +684,8 @@ pub struct BotProfile {
     pub max_delegation_depth: u32,
     #[serde(default)]
     pub appearance: BotAppearance,
+    #[serde(default)]
+    pub computer: ComputerConfig,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -524,6 +707,8 @@ pub struct CreateBotRequest {
     pub max_delegation_depth: Option<u32>,
     #[serde(default)]
     pub appearance: Option<BotAppearance>,
+    #[serde(default)]
+    pub computer: Option<ComputerConfig>,
 }
 
 /// Payload for partially updating an existing bot profile.
@@ -543,6 +728,8 @@ pub struct UpdateBotRequest {
     pub max_delegation_depth: Option<u32>,
     #[serde(default)]
     pub appearance: Option<BotAppearance>,
+    #[serde(default)]
+    pub computer: Option<ComputerConfig>,
 }
 
 /// How a bot is deleted: archived (soft-delete, messages kept) or complete (hard delete).
@@ -574,4 +761,93 @@ pub struct ArchivedBotSummary {
     pub name: String,
     pub deleted_at: String,
     pub archived_messages: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computer_config_missing_mode_defaults_to_computer_explicit_off_wins() {
+        // Bare PATCH-style payload: no `mode` field reaches serde, so it
+        // must land on `Computer` — matching `ComputerConfig::default()`.
+        let missing: ComputerConfig =
+            serde_json::from_str(r#"{"permission_level":"ask_all"}"#).unwrap();
+        assert_eq!(missing.mode, ComputerMode::Computer);
+        assert_eq!(
+            missing.permission_level,
+            ComputerPermissionLevel::AskAll
+        );
+
+        // Explicit `"off"` always wins over the serde default.
+        let off: ComputerConfig = serde_json::from_str(r#"{"mode":"off"}"#).unwrap();
+        assert_eq!(off.mode, ComputerMode::Off);
+        // `permission_level` serde default already rides the enum's
+        // `#[default] Open`, so no dedicated default fn is needed there.
+        assert_eq!(off.permission_level, ComputerPermissionLevel::Open);
+    }
+
+    #[test]
+    fn permission_level_reads_the_three_modes_and_folds_legacy_values() {
+        // The three mode names are the canonical wire values.
+        let cases = [
+            ("ask_all", ComputerPermissionLevel::AskAll),
+            ("automatic", ComputerPermissionLevel::Automatic),
+            ("open", ComputerPermissionLevel::Open),
+        ];
+        for (wire, expected) in cases {
+            let parsed: ComputerPermissionLevel =
+                serde_json::from_str(&format!("\"{wire}\"")).unwrap();
+            assert_eq!(parsed, expected, "{wire} must decode to its mode");
+            // The mode name round-trips on the way out (additive wire rule:
+            // the new values are what a fresh write emits).
+            assert_eq!(
+                serde_json::to_string(&expected).unwrap(),
+                format!("\"{wire}\"")
+            );
+        }
+
+        // Legacy values keep decoding: `rahat` behaved as no-asking (now
+        // `Open`), and `sor`/`siki` shared one asking branch (now
+        // `AskAll`), so no stored row changes behaviour on upgrade.
+        for (legacy, expected) in [
+            ("rahat", ComputerPermissionLevel::Open),
+            ("sor", ComputerPermissionLevel::AskAll),
+            ("siki", ComputerPermissionLevel::AskAll),
+        ] {
+            let parsed: ComputerPermissionLevel =
+                serde_json::from_str(&format!("\"{legacy}\"")).unwrap();
+            assert_eq!(parsed, expected, "legacy {legacy} must fold");
+        }
+
+        // `sor` and `siki` still land on one identical level: the old
+        // two-level asking split is gone, not duplicated.
+        let sor: ComputerConfig = serde_json::from_str(r#"{"permission_level":"sor"}"#).unwrap();
+        let siki: ComputerConfig = serde_json::from_str(r#"{"permission_level":"siki"}"#).unwrap();
+        assert_eq!(sor.permission_level, siki.permission_level);
+
+        // Anything else stays a decode error: an unknown level is never
+        // silently granted one of the modes.
+        assert!(serde_json::from_str::<ComputerPermissionLevel>("\"medium\"").is_err());
+    }
+
+    #[test]
+    fn computer_config_missing_approval_timeout_defaults_to_none() {
+        // Rows written before this field existed carry no
+        // `approval_timeout_secs`: the wait must stay indefinite
+        // (`None`), matching `ComputerConfig::default()`.
+        let bare: ComputerConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(bare.approval_timeout_secs, None);
+        assert_eq!(bare, ComputerConfig::default());
+
+        // Explicit `null` is the same indefinite wait.
+        let explicit_null: ComputerConfig =
+            serde_json::from_str(r#"{"approval_timeout_secs":null}"#).unwrap();
+        assert_eq!(explicit_null.approval_timeout_secs, None);
+
+        // A finite value round-trips as seconds.
+        let finite: ComputerConfig =
+            serde_json::from_str(r#"{"approval_timeout_secs":60}"#).unwrap();
+        assert_eq!(finite.approval_timeout_secs, Some(60));
+    }
 }

@@ -31,7 +31,7 @@ use crate::avatar::definition::{hash_string, hue_to_rgb, resolve_body, AvatarMoo
 use crate::avatar::motion::{compute_pose, AvatarState, Pose, PoseInput};
 use crate::mot;
 use crate::state::AppState;
-use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, UiTheme};
+use crate::theme::{hit, radius, ts, with_alpha, UiTheme, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH};
 
 mod preview;
 
@@ -44,15 +44,17 @@ use preview::{
 };
 
 pub fn render_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
-    let mut root = col()
-        .key("appearance-section")
-        .w_full()
-        .gap(16.0);
+    let mut root = col().key("appearance-section").w_full().gap(16.0);
 
     if let Some(err) = &s.appearance_error {
         root = root.child(text(err.clone()).font(ts::BODY).color(theme.danger).wrap());
     } else if let Some(note) = &s.appearance_saved_note {
-        root = root.child(text(note.clone()).font(ts::BODY).color(theme.success).wrap());
+        root = root.child(
+            text(note.clone())
+                .font(ts::BODY)
+                .color(theme.success)
+                .wrap(),
+        );
     }
 
     if s.selected_bot_profile().is_none() {
@@ -118,31 +120,32 @@ pub fn render_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             ))
             .child(body_picker(s, theme))
             .child(
-                row()
-                    .key("appearance-shuffle-row")
-                    .gap(8.0)
-                    .child(
-                        Button::new("Karıştır")
-                            .variant(ButtonVariant::Outline)
-                            .on_press(move |st: &mut AppState| {
-                                let pick = shuffle_pick(&selected_bot_id, st.last_poll_secs);
-                                st.appearance_body_id = pick.body_id;
-                                st.appearance_hue = pick.hue;
-                                st.appearance_mood = pick.mood;
-                                st.appearance_custom_edit.text.clear();
-                                st.appearance_custom_edit.anchor = 0;
-                                st.appearance_custom_edit.focus = 0;
-                                st.commit_appearance_now();
-                            })
-                            .build(kit),
-                    ),
+                row().key("appearance-shuffle-row").gap(8.0).child(
+                    Button::new("Karıştır")
+                        .variant(ButtonVariant::Outline)
+                        .on_press(move |st: &mut AppState| {
+                            let pick = shuffle_pick(&selected_bot_id, st.last_poll_secs);
+                            st.appearance_body_id = pick.body_id;
+                            st.appearance_hue = pick.hue;
+                            st.appearance_mood = pick.mood;
+                            st.appearance_custom_edit.text.clear();
+                            st.appearance_custom_edit.anchor = 0;
+                            st.appearance_custom_edit.focus = 0;
+                            st.commit_appearance_now();
+                        })
+                        .build(kit),
+                ),
             ),
     );
 
     body = body.child(
         col()
             .gap(6.0)
-            .child(section_title(theme, "Renk tonu", "Otomatik, bot kimliğinden veya galeri renginden gelir."))
+            .child(section_title(
+                theme,
+                "Renk tonu",
+                "Otomatik, bot kimliğinden veya galeri renginden gelir.",
+            ))
             .child(hue_picker(s, theme)),
     );
 
@@ -242,8 +245,7 @@ pub fn render_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             .key("appearance-image-actions")
             .gap(8.0)
             .child(
-                el()
-                    .key("appearance-image-pick")
+                el().key("appearance-image-pick")
                     .role("button")
                     .label("Fotoğraf seç")
                     .help("Fotoğraf seç")
@@ -266,7 +268,11 @@ pub fn render_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                             }
                         });
                     })
-                    .child(text("Fotoğraf seç").font(ts::LABEL).color(theme.text_secondary)),
+                    .child(
+                        text("Fotoğraf seç")
+                            .font(ts::LABEL)
+                            .color(theme.text_secondary),
+                    ),
             )
             .child(
                 Button::new("Fotoğrafı kaldır")
@@ -282,15 +288,16 @@ pub fn render_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     );
     body = body.child(photo);
     body = body.child(
-        text("Avatar tasarımları: Open Bot Avatar (MIT) — github.com/DominikScholz/open-bot-avatar")
-            .key("appearance-credit")
-            .font(ts::CAPTION)
-            .color(theme.text_faint)
-            .wrap(),
+        text(
+            "Avatar tasarımları: Open Bot Avatar (MIT) — github.com/DominikScholz/open-bot-avatar",
+        )
+        .key("appearance-credit")
+        .font(ts::CAPTION)
+        .color(theme.text_faint)
+        .wrap(),
     );
 
     // No actions row (no Kaydet): picker changes already committed
     // immediately, and the photo field commits on blur/Enter/clear.
     root.child(body)
 }
-

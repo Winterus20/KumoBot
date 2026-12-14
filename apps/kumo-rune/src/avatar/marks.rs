@@ -51,9 +51,17 @@ pub fn dots_parts(center: Pt, unit: f32, time: f64, still: bool) -> Vec<Vec<Pt>>
             } else {
                 (((time - i as f64 * 0.17) % 1.25) + 1.25) % 1.25 / 1.25
             };
-            let hop = if p < 0.4 { ((core::f64::consts::PI * (p / 0.4)).sin()) as f32 } else { 0.0 };
+            let hop = if p < 0.4 {
+                ((core::f64::consts::PI * (p / 0.4)).sin()) as f32
+            } else {
+                0.0
+            };
             let rr = r * (1.0 + 0.12 * hop);
-            circle(center[0] + (i as f32 - 1.0) * step, center[1] - 0.16 * unit * hop, rr)
+            circle(
+                center[0] + (i as f32 - 1.0) * step,
+                center[1] - 0.16 * unit * hop,
+                rr,
+            )
         })
         .collect()
 }
@@ -65,9 +73,17 @@ pub fn bang_parts(center: Pt, unit: f32, time: f64, still: bool) -> Vec<Vec<Pt>>
     let dot_r = 0.115 * unit;
     let gap = 0.1 * unit;
     let total = bar_h + gap + 2.0 * dot_r;
-    let p: f32 = if still { 1.0 } else { ((((time % 2.6) + 2.6) % 2.6) / 2.6) as f32 };
+    let p: f32 = if still {
+        1.0
+    } else {
+        ((((time % 2.6) + 2.6) % 2.6) / 2.6) as f32
+    };
     let alarm: f32 = if p < 0.3 { p / 0.3 } else { 1.0 };
-    let jump: f32 = if still { 0.0 } else { (core::f32::consts::PI * alarm).sin() };
+    let jump: f32 = if still {
+        0.0
+    } else {
+        (core::f32::consts::PI * alarm).sin()
+    };
     let turn: f32 = if still {
         0.0
     } else {
@@ -86,7 +102,11 @@ pub fn bang_parts(center: Pt, unit: f32, time: f64, still: bool) -> Vec<Vec<Pt>>
 /// 0..1 expands the ring radius, rotates the stars and shrinks them;
 /// the caller fades alpha by progress. Empty outside (0, 1) or still.
 pub fn sparkle_parts(center: Pt, progress: f32, still: bool) -> Vec<Vec<Pt>> {
-    let p = if progress.is_finite() { progress.clamp(0.0, 1.0) } else { 0.0 };
+    let p = if progress.is_finite() {
+        progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     if still || p <= 0.0 || p >= 1.0 {
         return Vec::new();
     }
@@ -96,7 +116,10 @@ pub fn sparkle_parts(center: Pt, progress: f32, still: bool) -> Vec<Vec<Pt>> {
         .iter()
         .map(|base| {
             let a = base + p * 1.1;
-            let c = [center[0] + a.cos() * radius, center[1] + a.sin() * radius * 0.82];
+            let c = [
+                center[0] + a.cos() * radius,
+                center[1] + a.sin() * radius * 0.82,
+            ];
             let rot = a + p * 1.4;
             (0..8)
                 .map(|k| {
@@ -116,13 +139,17 @@ mod tests {
     fn dots_three_parts() {
         let parts = dots_parts([50.0, 54.0], 40.0, 0.0, true);
         assert_eq!(parts.len(), 3);
-        assert!(parts.iter().all(|p| p.len() == 24 && p.iter().all(|q| q[0].is_finite())));
+        assert!(parts
+            .iter()
+            .all(|p| p.len() == 24 && p.iter().all(|q| q[0].is_finite())));
     }
     #[test]
     fn sparkle_parts_burst_midway_only() {
         let parts = sparkle_parts([50.0, 50.0], 0.5, false);
         assert_eq!(parts.len(), 6);
-        assert!(parts.iter().all(|p| p.len() == 8 && p.iter().all(|q| q[0].is_finite() && q[1].is_finite())));
+        assert!(parts
+            .iter()
+            .all(|p| p.len() == 8 && p.iter().all(|q| q[0].is_finite() && q[1].is_finite())));
         assert!(sparkle_parts([50.0, 50.0], 0.0, false).is_empty());
         assert!(sparkle_parts([50.0, 50.0], 1.0, false).is_empty());
         assert!(sparkle_parts([50.0, 50.0], 0.5, true).is_empty());

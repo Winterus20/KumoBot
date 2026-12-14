@@ -27,7 +27,17 @@ pub(crate) async fn handle_approvals(
                 );
             }
         }
-        ApprovalsCmd::Approve { id, by, reason } => {
+        ApprovalsCmd::Approve {
+            id,
+            by,
+            reason,
+            always,
+        } => {
+            // Durability is requested by the dedicated `--always` flag. The
+            // free-text `--reason` is audit text only and never authorizes a
+            // grant. `policy_recorded` reports whether the server actually
+            // wrote the policy: an always request on an external-agent,
+            // plugin, custom or computer action stands as allow-once.
             let resp = client
                 .decide_approval(
                     &id,
@@ -35,11 +45,20 @@ pub(crate) async fn handle_approvals(
                         decision: ApprovalDecision::Approve,
                         decided_by: by,
                         reason,
+                        always,
                     },
                 )
                 .await?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else if always {
+                println!(
+                    "{} -> {:?} (idempotent_replay={}, policy_recorded={})",
+                    resp.approval.id,
+                    resp.approval.status,
+                    resp.idempotent_replay,
+                    resp.policy_recorded
+                );
             } else {
                 println!(
                     "{} -> {:?} (idempotent_replay={})",
@@ -55,6 +74,7 @@ pub(crate) async fn handle_approvals(
                         decision: ApprovalDecision::Deny,
                         decided_by: by,
                         reason,
+                        always: false,
                     },
                 )
                 .await?;

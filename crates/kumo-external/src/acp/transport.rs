@@ -29,10 +29,11 @@ pub(super) type PendingMap = Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<Va
 /// whichever sender currently occupies the slot; detaching it (None) drops
 /// the last sender clone so the receiver channel closes at turn end even
 /// though a persistent process stays alive.
-pub(super) type EventSink =
-    Arc<StdMutex<Option<tokio::sync::mpsc::Sender<ExternalAgentEvent>>>>;
+pub(super) type EventSink = Arc<StdMutex<Option<tokio::sync::mpsc::Sender<ExternalAgentEvent>>>>;
 
-pub(super) fn current_event_sink(sink: &EventSink) -> Option<tokio::sync::mpsc::Sender<ExternalAgentEvent>> {
+pub(super) fn current_event_sink(
+    sink: &EventSink,
+) -> Option<tokio::sync::mpsc::Sender<ExternalAgentEvent>> {
     sink.lock().ok().and_then(|guard| guard.clone())
 }
 
@@ -122,8 +123,11 @@ impl AcpClient {
         let cancel_notify = Arc::new(Notify::new());
 
         let event_sink: EventSink = Arc::new(StdMutex::new(event_tx.clone()));
-        let reverse_ctx =
-            ReverseContext::new(permission_ctx.clone(), workspace_root, Arc::clone(&event_sink));
+        let reverse_ctx = ReverseContext::new(
+            permission_ctx.clone(),
+            workspace_root,
+            Arc::clone(&event_sink),
+        );
         let reader_reverse_ctx = reverse_ctx.clone();
         let reader_pending = Arc::clone(&pending);
         let reader_alive = Arc::clone(&alive);
@@ -236,9 +240,8 @@ impl AcpClient {
                                         .lock()
                                         .ok()
                                         .and_then(|guard| guard.clone());
-                                    let update_session = params
-                                        .get("sessionId")
-                                        .and_then(|v| v.as_str());
+                                    let update_session =
+                                        params.get("sessionId").and_then(|v| v.as_str());
                                     let is_child_session = params
                                         .get("_meta")
                                         .and_then(|m| m.get("opencode/child-session"))
@@ -350,7 +353,9 @@ impl AcpClient {
     pub fn set_event_sink(&self, tx: Option<tokio::sync::mpsc::Sender<ExternalAgentEvent>>) {
         match self.inner.event_sink.lock() {
             Ok(mut guard) => *guard = tx,
-            Err(_) => warn!(acp = %self.inner.label, "event sink lock poisoned; sink update skipped"),
+            Err(_) => {
+                warn!(acp = %self.inner.label, "event sink lock poisoned; sink update skipped")
+            }
         }
     }
 

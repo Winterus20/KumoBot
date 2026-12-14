@@ -17,26 +17,33 @@ mod bot_create;
 mod bot_list;
 mod bot_panel;
 mod chat;
+// The Bilgisayar card sits beside the right panel that renders it; declared
+// here because the card is not private to the chat column (the session
+// surfaces will call it too).
 mod command_palette;
 mod composer;
+mod computer_audit;
+#[path = "chat/computer_card.rs"]
+mod computer_card;
+mod computer_labels;
 mod empty_state;
 mod gorunum_editoru;
 mod icons;
 mod mot;
 mod plugins;
+#[path = "lib/poll.rs"]
+mod poll;
 mod providers;
 mod rail;
+#[path = "lib/root_view.rs"]
+mod root_view;
 mod sdui;
 mod settings;
 mod state;
 mod theme;
 mod usage;
-#[path = "lib/root_view.rs"]
-mod root_view;
 #[path = "lib/worker.rs"]
 mod worker;
-#[path = "lib/poll.rs"]
-mod poll;
 
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -46,15 +53,12 @@ use kumo_client::{
     WsStatus,
 };
 use kumo_proto::{
-    DecideApprovalRequest, EventEnvelope, EventKind, ProviderInstallPhase,
-    ProviderInstallResponse, ProviderInstallStatusAction, ProviderInstallStatusRequest,
-    ProviderLoginPhase, ProviderLoginRequest, ProviderLogoutRequest, ProviderTestRequest,
-    SendMessageRequest,
+    DecideApprovalRequest, EventEnvelope, EventKind, ProviderInstallPhase, ProviderInstallResponse,
+    ProviderInstallStatusAction, ProviderInstallStatusRequest, ProviderLoginPhase,
+    ProviderLoginRequest, ProviderLogoutRequest, ProviderTestRequest, SendMessageRequest,
     SetVaultKeyRequest, UiActionRequest,
 };
-use rune::{
-    row, AppSpec, Cx, El, Key, KeyEvent, SpringPair, Transition, Tx, WindowOptions,
-};
+use rune::{row, AppSpec, Cx, El, Key, KeyEvent, SpringPair, Transition, Tx, WindowOptions};
 use rune_kit::Kit;
 
 use state::{AppState, ClientEvent, ConnectionStatus, DraftSource, RailTab, UiCommand};
@@ -64,6 +68,25 @@ use poll::poll_app;
 use root_view::{palette_shortcut, view};
 pub(crate) use worker::{base_url, cursor_dir};
 
+/// Best-effort Windows foreground-activation grant (`ASFW_ANY`) so background
+/// `kumod` / `cua-driver` processes can bring launched or targeted windows to
+/// the front after the user submits a turn or hands control back from Rune.
+#[cfg(all(windows, not(target_arch = "wasm32")))]
+pub(crate) fn allow_foreground_activation() {
+    const ASFW_ANY: u32 = u32::MAX;
+    #[link(name = "user32")]
+    extern "system" {
+        fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
+    }
+    // SAFETY: `AllowSetForegroundWindow(ASFW_ANY)` accepts a scalar flag and
+    // returns BOOL; failure is harmless and ignored best-effort.
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+}
+
+#[cfg(not(all(windows, not(target_arch = "wasm32"))))]
+pub(crate) fn allow_foreground_activation() {}
 
 /// Entrypoint shared by the native binary (src/main.rs) and the web build.
 /// On wasm32 the wasm_bindgen(start) export is what the page calls when the

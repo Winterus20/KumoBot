@@ -1,20 +1,19 @@
 //! Host quota-exhaustion rerouting for external rails, plus the static rail
 //! catalog (`RailTarget` rows) and quota/rail resolution helpers.
 
-use std::collections::HashMap;
+use super::control::BotRoute;
+use super::AgentLoop;
 use kumo_proto::{AcpPreset, BotProfile, ProviderConfig, ProviderKind};
 use kumo_provider::catalog::{
     CLINE_API_BASE_URL, COMMANDCODE_API_BASE_URL, KILOCODE_BASE_URL, OPENROUTER_BASE_URL,
     XAI_GROK_BASE_URL,
 };
 use kumo_provider::{
-    is_external_provider, vault_key_for_openai_base,
-    DEFAULT_ANTHROPIC_BASE_URL,
-    DEFAULT_OPENAI_BASE_URL,
-    TOKENHARBOR_OPENAI_BASE_URL,
+    is_external_provider, vault_key_for_openai_base, DEFAULT_ANTHROPIC_BASE_URL,
+    DEFAULT_OPENAI_BASE_URL, TOKENHARBOR_OPENAI_BASE_URL,
 };
 use kumo_store::QuotaObservation;
-use super::AgentLoop;
+use std::collections::HashMap;
 
 impl AgentLoop {
     /// Host-side quota reroute for external rails.
@@ -27,7 +26,11 @@ impl AgentLoop {
     /// model is stored for this bot. Best-effort by construction: every
     /// store/catalog failure is logged and the original bot is returned, so
     /// a quota lookup can never block or fail a turn.
-    pub(crate) async fn host_reroute_if_exhausted(&self, bot_id: &str, bot: BotProfile) -> BotProfile {
+    pub(crate) async fn host_reroute_if_exhausted(
+        &self,
+        bot_id: &str,
+        bot: BotProfile,
+    ) -> BotProfile {
         if !is_external_provider(bot.provider) {
             return bot;
         }
@@ -94,8 +97,9 @@ impl AgentLoop {
                 let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
                 self.find_first_secret(&refs).ok().flatten()
             };
-            if let Some(warning) =
-                self.verify_switch_model_listed(target, &routed.model, secret.as_deref()).await
+            if let Some(warning) = self
+                .verify_switch_model_listed(target, &routed.model, secret.as_deref())
+                .await
             {
                 tracing::warn!(
                     bot_id = %bot_id,
@@ -105,7 +109,41 @@ impl AgentLoop {
                     "quota reroute target model not in live list"
                 );
             }
-            self.set_bot_route(bot_id, routed.clone());
+            // Provenance is the DB profile at reroute time, not `bot`
+            // (which may already carry a live route overlay applied in
+            // `prepare_turn`) and never the mutated `routed` copy. A load
+            // failure falls back to the incoming bot snapshot. The fallback
+            // snapshot may already carry that overlay, so the recorded
+            // provenance may equal the overlay's routing instead of the DB
+            // routing; the next DB write then reads as a routing divergence
+            // and drops this route early (conservative, but logged below
+            // instead of silent).
+            let provenance_source = match self.inner.db.get_bot(bot_id).await {
+                Ok(Some(db_bot)) => db_bot,
+                Ok(None) => {
+                    tracing::warn!(
+                        bot_id = %bot_id,
+                        "get_bot returned no profile at reroute time; falling back to the \
+                         incoming bot snapshot for route provenance (it may carry a route \
+                         overlay, so this route may drop early at the next DB write)"
+                    );
+                    bot.clone()
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        bot_id = %bot_id,
+                        error = ?err,
+                        "get_bot failed at reroute time; falling back to the incoming bot \
+                         snapshot for route provenance (it may carry a route overlay, so \
+                         this route may drop early at the next DB write)"
+                    );
+                    bot.clone()
+                }
+            };
+            self.set_bot_route(
+                bot_id,
+                BotRoute::with_provenance(routed.clone(), &provenance_source),
+            );
             self.push_system_update(
                 bot_id,
                 route_switch_block(&routed, current.rail_id, "host quota reroute"),
@@ -129,7 +167,10 @@ impl AgentLoop {
     /// Newest quota observation per window for a rail, merging the stored
     /// provider spellings (Debug kind name and rail id). Failures degrade to
     /// an empty list: quota is advisory context, never turn-blocking.
-    pub(crate) async fn latest_quota_observations_for_rail(&self, rail_id: &str) -> Vec<QuotaObservation> {
+    pub(crate) async fn latest_quota_observations_for_rail(
+        &self,
+        rail_id: &str,
+    ) -> Vec<QuotaObservation> {
         let mut by_window: HashMap<String, QuotaObservation> = HashMap::new();
         for key in provider_keys_for_rail(rail_id) {
             let Ok(rows) = self
@@ -621,6 +662,7 @@ pub(crate) fn provider_config_for_target(
         acp_agent: None,
         acp_effort: None,
         acp_sandbox: None,
+        acp_isolated_profile: cur.acp_isolated_profile,
         working_dir: cur.working_dir,
     })
 }

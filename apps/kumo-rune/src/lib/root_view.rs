@@ -1,5 +1,7 @@
 use super::*;
-use crate::{bot_create, bot_list, chat, command_palette, mot, plugins, providers, rail, sdui, settings};
+use crate::{
+    bot_create, bot_list, chat, command_palette, mot, plugins, providers, rail, sdui, settings,
+};
 
 /// Slice 3+4 (docs/14-motion-plan.md §3): a tab pane is one visual replaced by
 /// another, not two panels shown side by side. Fading both at once paints two trees
@@ -16,7 +18,9 @@ const PANE_HANDOVER_SECS: f32 = 0.12;
 
 fn animated_pane(pane: El) -> El {
     pane.transition(
-        Transition::opacity().springs(SpringPair::new(mot::morph_in(), mot::handover())),
+        Transition::scale(0.985)
+            .combined(Transition::opacity())
+            .springs(SpringPair::new(mot::morph_in(), mot::handover())),
     )
     .enter_delay(PANE_HANDOVER_SECS)
 }
@@ -37,7 +41,11 @@ pub(super) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     // resizing across the breakpoint rebuilds this view on the next commit.
     let (win_w, win_h) = cx.window_size();
     let narrow = win_w < 600.0;
-    let rail_w = if narrow { rail::RAIL_W_NARROW } else { rail::sidebar_width(s, win_w) };
+    let rail_w = if narrow {
+        rail::RAIL_W_NARROW
+    } else {
+        rail::sidebar_width(s, win_w)
+    };
     let main_width = (win_w - rail_w).max(0.0);
     // Safe-area insets [top,right,bottom,left] (`Cx::safe_area`, cx.rs):
     // browser/Android host insets, zero on desktop. Only top (header) and
@@ -147,11 +155,13 @@ pub(super) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     // renders only inside the narrow drawer. Wide layouts float it by the
     // rail so context-menu/palette entries stay visible and answerable.
     if !narrow && s.clear_confirm_bot.is_some() {
-        root = root.child(bot_list::clear_confirm_overlay(s, &kit, &theme, win_w, win_h));
+        root = root.child(bot_list::clear_confirm_overlay(
+            s, &kit, &theme, win_w, win_h,
+        ));
     }
     if s.palette_open {
-        // Slice 3+4: the card grows in on the OPEN spring from 96 % and leaves on its
-        // 32 % shorter exit (`mot::pair`), instead of the default crossfade.
+        // Wave 2: the card drops in on `mot::popover()` from 96 % + -8 pt and leaves
+        // on its 32 % shorter exit (`mot::pair`), instead of the default crossfade.
         // Task-8: the card hands focus back to the composer when it goes, whatever
         // closed it (Escape, Enter on an item, a row press, a second Ctrl+K) —
         // `El::focus_return` restores the keyed trigger as a modal/menu does, so
@@ -160,8 +170,9 @@ pub(super) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             command_palette::render(s, &kit, &theme, narrow, win_w)
                 .transition(
                     Transition::scale(0.96)
+                        .combined(Transition::offset(0.0, -8.0))
                         .combined(Transition::opacity())
-                        .springs(mot::pair(mot::open())),
+                        .springs(mot::pair(mot::popover())),
                 )
                 .focus_return("composer-input"),
         );
@@ -219,10 +230,7 @@ pub(super) fn palette_shortcut(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
         // Alt+Up/Down -> previous/next bot (wraps). The header model menu
         // keeps its own Alt chords while open (chat.rs: Alt+Left/Right
         // rail, Alt+Down effort), so those keys pass through there.
-        if ev.mods.alt
-            && !s.header_model_menu_open
-            && matches!(ev.key, Key::Up | Key::Down)
-        {
+        if ev.mods.alt && !s.header_model_menu_open && matches!(ev.key, Key::Up | Key::Down) {
             if let Some(id) = s.adjacent_bot_id(ev.key == Key::Down) {
                 s.select_bot(&id);
                 return true;
@@ -242,4 +250,93 @@ pub(super) fn palette_shortcut(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Key, KeyEvent, Tx};
+
+    /// Contract-shaped session for the Esc tests (same JSON-through
+    /// fixture as state/computer.rs, so a C2 field addition cannot
+    /// break it).
+    fn dto(bot_id: &str, state: &str, holder: &str) -> kumo_proto::ComputerSessionDto {
+        serde_json::from_value(serde_json::json!({
+            "bot_id": bot_id,
+            "server_id": "computer-aabbccdd",
+            "state": state,
+            "state_since": "2026-12-13T10:00:00Z",
+            "mode": "computer",
+            "driver": { "available": true, "identity_verified": true },
+            "target": null,
+            "targets": [],
+            "holder": holder,
+            "holder_since": null,
+            "parked_calls": 0,
+            "needs_fresh_read": false,
+            "paused_turn_id": null,
+            "frame": null,
+            "liveness_age_ms": null,
+            "last_action": null,
+            "session_label": "kumo",
+        }))
+        .expect("contract-shaped session DTO parses")
+    }
+
+    fn live_session() -> AppState {
+        let mut s = AppState::new();
+        s.selected_bot = Some("bot-1".to_string());
+        s.apply_computer_session(dto("bot-1", "bot_driving", "bot"));
+        assert!(s.computer_session_stoppable("bot-1"));
+        s
+    }
+
+    fn esc(s: &mut AppState) -> bool {
+        let mut tx = Tx::default();
+        palette_shortcut(s, &KeyEvent::from(Key::Escape), &mut tx)
+    }
+
+    #[test]
+    fn esc_closes_the_surfaces_that_own_it() {
+        // Context menu open: Esc closes it.
+        let mut s = live_session();
+        s.bot_context_menu = Some(crate::state::BotContextMenu {
+            bot_id: "bot-1".to_string(),
+            x: 10.0,
+            y: 10.0,
+        });
+        assert!(esc(&mut s));
+        assert!(s.bot_context_menu.is_none(), "the menu took the Esc");
+
+        // Header model menu open: same priority.
+        let mut s = live_session();
+        s.header_model_menu_open = true;
+        assert!(esc(&mut s));
+        assert!(!s.header_model_menu_open, "the header menu took the Esc");
+
+        // Palette open: same priority.
+        let mut s = live_session();
+        s.palette_open = true;
+        assert!(esc(&mut s));
+        assert!(!s.palette_open, "the palette took the Esc");
+    }
+
+    /// The window no longer owns a Durdur shortcut: stopping a computer
+    /// session is the desktop overlay's control surface, whose hardware
+    /// `Esc` handler takes control back system-wide. A second in-app
+    /// binding on the same key would fire against the same session from
+    /// a different window state, so Esc here must stay a no-op.
+    #[test]
+    fn in_app_esc_never_stops_a_live_computer_session() {
+        let mut s = live_session();
+        assert!(s.computer_session_stoppable("bot-1"), "really stoppable");
+        assert!(!esc(&mut s), "Esc is not consumed for a computer session");
+        assert!(
+            s.computer_stopping.is_empty(),
+            "no stop fired from the app (the overlay owns Durdur)"
+        );
+        s.tab = RailTab::Providers;
+        assert!(!esc(&mut s), "Esc stays with the Providers tab");
+        assert!(s.computer_stopping.is_empty());
+    }
 }

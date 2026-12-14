@@ -33,7 +33,15 @@ pub struct SpringTrack {
 impl SpringTrack {
     /// A track resting exactly on `value` (starts at rest, no motion).
     pub fn resting(value: f32, spring: Spring, now: f64) -> Self {
-        SpringTrack { spring, started: now, from: value, from_vel: 0.0, target: value, value, velocity: 0.0 }
+        SpringTrack {
+            spring,
+            started: now,
+            from: value,
+            from_vel: 0.0,
+            target: value,
+            value,
+            velocity: 0.0,
+        }
     }
 
     pub fn spring(&self) -> Spring {
@@ -109,7 +117,8 @@ impl SpringTrack {
 
     /// Seconds this segment needs to stay within `EPS` of the target.
     fn rest_duration(&self) -> f32 {
-        self.spring.settling_duration_from(self.from, self.from_vel, self.target, EPS)
+        self.spring
+            .settling_duration_from(self.from, self.from_vel, self.target, EPS)
     }
 }
 
@@ -129,11 +138,20 @@ mod tests {
         // Flip the goal mid-flight: the present frame must not move or stop.
         track.retarget(0.0, 0.06);
         let (after_value, after_vel) = track.at(0.06);
-        assert!((after_value - before_value).abs() < 1e-6, "{after_value} vs {before_value}");
-        assert!((after_vel - before_vel).abs() < 1e-3, "{after_vel} vs {before_vel}");
+        assert!(
+            (after_value - before_value).abs() < 1e-6,
+            "{after_value} vs {before_value}"
+        );
+        assert!(
+            (after_vel - before_vel).abs() < 1e-3,
+            "{after_vel} vs {before_vel}"
+        );
 
         // Momentum carries: it still rises for a moment before turning around.
-        assert!(track.sample(0.07) > after_value, "carried upwards after the flip");
+        assert!(
+            track.sample(0.07) > after_value,
+            "carried upwards after the flip"
+        );
         // …and it does come back to the new goal.
         track.sample(1.0);
         assert_eq!(track.value(), 0.0);

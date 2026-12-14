@@ -28,7 +28,11 @@ pub fn to_hex(c: Rgb) -> String {
 }
 
 pub fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
-    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
+    let m = |x: u8, y: u8| {
+        (x as f32 + (y as f32 - x as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
     [m(a[0], b[0]), m(a[1], b[1]), m(a[2], b[2])]
 }
 
@@ -59,7 +63,11 @@ pub fn matte(c: Rgb) -> Rgb {
 fn luminance(c: Rgb) -> f32 {
     let ch = |v: u8| {
         let s = v as f32 / 255.0;
-        if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
     };
     0.2126 * ch(c[0]) + 0.7152 * ch(c[1]) + 0.0722 * ch(c[2])
 }
@@ -71,11 +79,20 @@ fn contrast(a: Rgb, b: Rgb) -> f32 {
 
 /// Pick the eye ink with the best WCAG contrast against the body.
 pub fn auto_eye_color(body: Rgb) -> Rgb {
-    if contrast(body, DARK_INK) >= contrast(body, LIGHT_INK) { DARK_INK } else { LIGHT_INK }
+    if contrast(body, DARK_INK) >= contrast(body, LIGHT_INK) {
+        DARK_INK
+    } else {
+        LIGHT_INK
+    }
 }
 
 fn from_linear(v: f32) -> f32 {
-    255.0 * (if v <= 0.0031308 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 })
+    255.0
+        * (if v <= 0.0031308 {
+            12.92 * v
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        })
 }
 
 fn oklch_linear(l: f32, c: f32, h_deg: f32) -> [f32; 3] {
@@ -93,12 +110,20 @@ fn oklch_linear(l: f32, c: f32, h_deg: f32) -> [f32; 3] {
 
 /// Vendor oklch(L, C, h): OKLCH in sRGB, chroma lowered until it fits.
 pub fn oklch(l: f32, c: f32, h: f32) -> Rgb {
-    let fits = |ch: f32| oklch_linear(l, ch, h).iter().all(|v| *v >= -1e-4 && *v <= 1.0 + 1e-4);
+    let fits = |ch: f32| {
+        oklch_linear(l, ch, h)
+            .iter()
+            .all(|v| *v >= -1e-4 && *v <= 1.0 + 1e-4)
+    };
     let (mut lo, mut hi) = (0.0f32, c);
     if !fits(hi) {
         for _ in 0..20 {
             let mid = (lo + hi) / 2.0;
-            if fits(mid) { lo = mid; } else { hi = mid; }
+            if fits(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
         }
         hi = lo;
     }
@@ -111,7 +136,12 @@ pub fn oklch(l: f32, c: f32, h: f32) -> Rgb {
 }
 
 pub fn to_rune_color(c: Rgb) -> rune::Color {
-    rune::Color { r: c[0] as f32 / 255.0, g: c[1] as f32 / 255.0, b: c[2] as f32 / 255.0, a: 1.0 }
+    rune::Color {
+        r: c[0] as f32 / 255.0,
+        g: c[1] as f32 / 255.0,
+        b: c[2] as f32 / 255.0,
+        a: 1.0,
+    }
 }
 
 /// (fill, ink) pair for a bot identity colour: the bot's own saturated ground
@@ -123,7 +153,11 @@ pub fn to_rune_color(c: Rgb) -> rune::Color {
 pub fn identity_pair(c: Rgb) -> (rune::Color, rune::Color) {
     fn lin(v: u8) -> f32 {
         let v = v as f32 / 255.0;
-        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
     }
     fn lum(c: Rgb) -> f32 {
         0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
@@ -168,15 +202,24 @@ mod tests {
     fn matte_softens_saturation_and_keeps_hue_family() {
         let m = matte([20, 179, 165]);
         let spread = |c: Rgb| c.iter().max().unwrap() - c.iter().min().unwrap();
-        assert!(spread(m) < spread([20, 179, 165]), "matte desaturates: {m:?}");
+        assert!(
+            spread(m) < spread([20, 179, 165]),
+            "matte desaturates: {m:?}"
+        );
         assert!(m[1] >= 165, "matte stays vivid: {m:?}");
-        assert!(matte([244, 244, 244]).iter().all(|v| *v > 235), "near-white stays near-white");
+        assert!(
+            matte([244, 244, 244]).iter().all(|v| *v > 235),
+            "near-white stays near-white"
+        );
     }
     #[test]
     fn identity_pair_picks_readable_ink_and_deepens_dark_grounds() {
         // Dark purple ground: white ink (ground deepened only if needed).
         let (_fill, ink) = identity_pair([0x7C, 0x3A, 0xED]);
-        assert!(ink.r > 0.9 && ink.g > 0.9 && ink.b > 0.9, "purple ink {ink:?}");
+        assert!(
+            ink.r > 0.9 && ink.g > 0.9 && ink.b > 0.9,
+            "purple ink {ink:?}"
+        );
         // Light teal ground (the cloud starter): near-black ink, colour kept.
         let (fill, ink) = identity_pair([0x14, 0xB3, 0xA5]);
         assert!(ink.r < 0.2 && ink.g < 0.2, "teal ink {ink:?}");

@@ -309,13 +309,11 @@ async fn ws_resume_cursor_ignores_ephemeral_events_and_catches_up() {
 
 #[tokio::test]
 async fn ws_connection_outlives_api_request_timeout() {
-    let h = setup_test_app_with_limits(
-        ServerLimits {
-            // Aggressively short: any layer wrapping the upgrade would kill it.
-            request_timeout: std::time::Duration::from_millis(100),
-            ..ServerLimits::default()
-        },
-    )
+    let h = setup_test_app_with_limits(ServerLimits {
+        // Aggressively short: any layer wrapping the upgrade would kill it.
+        request_timeout: std::time::Duration::from_millis(100),
+        ..ServerLimits::default()
+    })
     .await;
     let server = spawn_server(h.state.clone()).await;
     let mut client = RawWsClient::connect(server.addr, "/ws").await;

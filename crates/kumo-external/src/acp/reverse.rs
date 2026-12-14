@@ -13,9 +13,54 @@ use tracing::debug;
 
 use crate::ExternalAgentEvent;
 
-use super::command::{build_os_command, normalize_absolute_cwd};
-use super::permission::AcpPermissionContext;
-use super::transport::{EventSink, ACP_APPROVAL_TIMEOUT};
+use super::command::{apply_allowlisted_env, build_os_command, normalize_absolute_cwd};
+use super::permission::{request_tool_approval_and_wait, AcpPermissionContext};
+use super::transport::EventSink;
+
+use std::sync::OnceLock;
+
+/// Roots the reverse (agent-to-client) filesystem and terminal handlers
+/// must never touch: the daemon data dir (Vault key material, the
+/// isolated-profile tree) is registered once at bootstrap, because the
+/// ACP transport's reverse context is built deep inside the spawn chain
+/// that does not carry the data dir. Tests run without a registration and
+/// keep the historical behaviour.
+static PROTECTED_ROOTS: OnceLock<StdMutex<Vec<PathBuf>>> = OnceLock::new();
+
+/// Register absolute, canonicalized roots that reverse fs/terminal must
+/// refuse. Called once by the daemon when it binds its data dir.
+pub(crate) fn set_protected_roots(roots: Vec<PathBuf>) {
+    let mut normalized = Vec::new();
+    for root in roots {
+        let root = normalize_absolute_cwd(&root);
+        let canonical = std::fs::canonicalize(&root).unwrap_or(root);
+        if !normalized.contains(&canonical) {
+            normalized.push(canonical);
+        }
+    }
+    let slot = PROTECTED_ROOTS.get_or_init(|| StdMutex::new(Vec::new()));
+    if let Ok(mut list) = slot.lock() {
+        *list = normalized;
+    }
+}
+
+/// Refuse a path that resolves inside a registered protected root.
+fn ensure_outside_protected(root: &Path, resolved: &Path) -> Result<(), ReverseError> {
+    let Some(list) = PROTECTED_ROOTS.get() else {
+        return Ok(());
+    };
+    let Ok(list) = list.lock() else {
+        return Ok(());
+    };
+    let canonical_resolved =
+        std::fs::canonicalize(resolved).unwrap_or_else(|_| resolved.to_path_buf());
+    for protected in list.iter() {
+        if canonical_resolved.starts_with(protected) || root.starts_with(protected) {
+            return Err(ReverseError::permission_denied());
+        }
+    }
+    Ok(())
+}
 
 // Reverse (agent-to-client) method handlers: fs/*, terminal/*, elicitation/create.
 // Every handler runs on its own spawned task; the transport reader never blocks on us.
@@ -64,12 +109,17 @@ impl ReverseError {
 
 type TerminalRegistry = Arc<StdMutex<HashMap<String, Arc<TerminalEntry>>>>;
 
-/// Shared context for reverse handlers. workspace_root is the confinement
-/// root for fs and terminal cwd checks; permission is only an approval gate.
+/// Shared context for reverse handlers. `session_cwd` is the confinement
+/// root for fs and terminal cwd checks: it is the session's own working
+/// directory (the same value the session was created with), NOT the
+/// daemon's global workspace root — a bot whose working directory lives
+/// outside the global root must still reach its own files, and must
+/// still be refused everything outside its session directory.
+/// Permission is only an approval gate.
 #[derive(Clone)]
 pub(super) struct ReverseContext {
     permission: Option<AcpPermissionContext>,
-    workspace_root: PathBuf,
+    session_cwd: PathBuf,
     event_tx: EventSink,
     terminals: TerminalRegistry,
 }
@@ -77,12 +127,12 @@ pub(super) struct ReverseContext {
 impl ReverseContext {
     pub(super) fn new(
         permission: Option<AcpPermissionContext>,
-        workspace_root: PathBuf,
+        session_cwd: PathBuf,
         event_tx: EventSink,
     ) -> Self {
         Self {
             permission,
-            workspace_root: normalize_absolute_cwd(&workspace_root),
+            session_cwd: normalize_absolute_cwd(&session_cwd),
             event_tx,
             terminals: Arc::new(StdMutex::new(HashMap::new())),
         }
@@ -150,6 +200,13 @@ pub(super) async fn handle_reverse_request(
     }
 }
 
+/// Ask the user through the approval gate.
+///
+/// Every reverse request is created explicit-none: the external agent owns its
+/// payload, so no durable `tool_policies` grant may ever be derived from it
+/// (V7/M4). A pending request therefore always prompts; the ACP adapter's own
+/// `allow_always` option is honored only as the in-memory session cache in
+/// `permission.rs`.
 async fn request_approval(
     ctx: &ReverseContext,
     cancel_notify: &Notify,
@@ -166,24 +223,38 @@ async fn request_approval(
             .await;
     }
     let Some(perm) = &ctx.permission else {
+        if let Some(tx) = ctx.event_tx() {
+            let _ = tx
+                .send(ExternalAgentEvent::ApprovalDeclined {
+                    summary,
+                    reason: Some("approval gate unavailable".to_string()),
+                })
+                .await;
+        }
         return ApprovalStatus::Denied;
     };
-    let timeout = if perm.timeout.is_zero() {
-        ACP_APPROVAL_TIMEOUT
-    } else {
-        perm.timeout
-    };
-    perm.approval_gate
-        .request_and_wait(
-            Some(perm.bot_id.clone()),
-            kind,
-            summary,
-            payload,
-            timeout,
-            Some(cancel_notify),
-        )
-        .await
-        .unwrap_or(ApprovalStatus::Denied)
+    let status = request_tool_approval_and_wait(
+        &perm.approval_gate,
+        Some(perm.bot_id.clone()),
+        kind,
+        summary.clone(),
+        payload,
+        perm.timeout,
+        cancel_notify,
+        None,
+    )
+    .await;
+    if status != ApprovalStatus::Approved {
+        if let Some(tx) = ctx.event_tx() {
+            let _ = tx
+                .send(ExternalAgentEvent::ApprovalDeclined {
+                    summary,
+                    reason: Some(format!("{status:?}")),
+                })
+                .await;
+        }
+    }
+    status
 }
 
 fn require_approved(status: ApprovalStatus) -> Result<(), ReverseError> {
@@ -228,7 +299,7 @@ pub(super) fn confine_existing(root: &Path, requested: &Path) -> Result<PathBuf,
         Ok(target_c)
     } else {
         Err(ReverseError::invalid_params(format!(
-            "path is outside the workspace root: {}",
+            "path is outside the session working directory: {}",
             requested.display()
         )))
     }
@@ -267,7 +338,7 @@ pub(super) fn confine_for_write(root: &Path, requested: &Path) -> Result<PathBuf
         })?;
     if ancestor_c.strip_prefix(&root_c).is_err() {
         return Err(ReverseError::invalid_params(format!(
-            "path is outside the workspace root: {}",
+            "path is outside the session working directory: {}",
             requested.display()
         )));
     }
@@ -281,7 +352,7 @@ pub(super) fn confine_for_write(root: &Path, requested: &Path) -> Result<PathBuf
             Component::ParentDir => {
                 if target == ancestor_c || !target.pop() {
                     return Err(ReverseError::invalid_params(
-                        "path escapes the workspace root",
+                        "path escapes the session working directory",
                     ));
                 }
             }
@@ -310,7 +381,8 @@ fn take_char_prefix(s: &str, max_bytes: usize) -> &str {
 
 async fn fs_read_text_file(ctx: &ReverseContext, params: &Value) -> Result<Value, ReverseError> {
     let path = PathBuf::from(required_str(params, "path")?);
-    let target = confine_existing(&ctx.workspace_root, &path)?;
+    let target = confine_existing(&ctx.session_cwd, &path)?;
+    ensure_outside_protected(&ctx.session_cwd, &target)?;
     let start_line = params
         .get("line")
         .and_then(|v| v.as_u64())
@@ -357,7 +429,8 @@ async fn fs_write_text_file(
 ) -> Result<Value, ReverseError> {
     let path = PathBuf::from(required_str(params, "path")?);
     let content = required_str(params, "content")?;
-    let target = confine_for_write(&ctx.workspace_root, &path)?;
+    let target = confine_for_write(&ctx.session_cwd, &path)?;
+    ensure_outside_protected(&ctx.session_cwd, &target)?;
     let summary = format!("Write text file: {}", target.display());
     let status = request_approval(
         ctx,
@@ -377,7 +450,8 @@ async fn fs_write_text_file(
         })?;
     }
     // Re-resolve after directory creation and approval wait, then write.
-    let target = confine_for_write(&ctx.workspace_root, &target)?;
+    let target = confine_for_write(&ctx.session_cwd, &target)?;
+    ensure_outside_protected(&ctx.session_cwd, &target)?;
     tokio::fs::write(&target, content).await.map_err(|e| {
         ReverseError::internal(format!("failed to write {}: {e}", target.display()))
     })?;
@@ -385,6 +459,34 @@ async fn fs_write_text_file(
 }
 
 // ---- terminal/* ----
+
+/// Deterministic candidate for a `terminal/create` approval: the program plus
+/// its argv joined by single spaces, with no shell quoting. A grant recorded
+/// against this candidate therefore names the exact command line the user
+/// approved (`git push --force`), never the bare program (`git`, which would
+/// also wave through `git status`/`git clean`). An empty argv keeps the
+/// program unchanged.
+fn terminal_candidate(command: &str, args: &[String]) -> String {
+    if args.is_empty() {
+        command.to_string()
+    } else {
+        format!("{command} {}", args.join(" "))
+    }
+}
+
+/// Approval payload for a `terminal/create` request: the original params with
+/// `command` replaced by the combined candidate, so the gate derives the
+/// durable identity from the same string the user sees and approves. Only the
+/// approval payload is rewritten; execution still uses the separate
+/// program/argv pair.
+fn terminal_approval_payload(params: &Value, candidate: &str) -> Value {
+    let mut payload = params.clone();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("command".to_string(), json!(candidate));
+        return payload;
+    }
+    json!({ "command": candidate })
+}
 
 fn parse_terminal_env(params: &Value) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -510,7 +612,8 @@ async fn terminal_create(
     let env_pairs = parse_terminal_env(params);
     let cwd = match params.get("cwd").and_then(|v| v.as_str()) {
         Some(raw) => {
-            let resolved = confine_existing(&ctx.workspace_root, Path::new(raw))?;
+            let resolved = confine_existing(&ctx.session_cwd, Path::new(raw))?;
+            ensure_outside_protected(&ctx.session_cwd, &resolved)?;
             let meta = std::fs::metadata(&resolved).map_err(|e| {
                 ReverseError::internal(format!("terminal cwd is not accessible: {e}"))
             })?;
@@ -521,7 +624,7 @@ async fn terminal_create(
             }
             resolved
         }
-        None => ctx.workspace_root.clone(),
+        None => ctx.session_cwd.clone(),
     };
     let byte_limit = params
         .get("outputByteLimit")
@@ -529,23 +632,29 @@ async fn terminal_create(
         .filter(|v| *v > 0)
         .map(|v| (v as usize).min(MAX_TERMINAL_OUTPUT_LIMIT))
         .unwrap_or(DEFAULT_TERMINAL_OUTPUT_LIMIT);
-    let mut summary = command_str.clone();
-    for arg in &args {
-        summary.push(' ');
-        summary.push_str(arg);
-    }
+    let candidate = terminal_candidate(&command_str, &args);
+    // The combined command line is display evidence only: the user sees the
+    // exact program + argv that will run. The approval row is explicit-none
+    // (external agents carry no trusted tool identity), so an always click
+    // stands as allow-once and never becomes a native shell policy.
+    let approval_payload = terminal_approval_payload(params, &candidate);
     let status = request_approval(
         ctx,
         cancel_notify,
         ApprovalKind::ShellExec,
-        format!("Run command: {summary}"),
-        params.clone(),
+        format!("Run command: {candidate}"),
+        approval_payload,
     )
     .await;
     require_approved(status)?;
     let mut cmd = build_os_command(Path::new(&command_str), &args);
-    cmd.envs(env_pairs)
-        .current_dir(&cwd)
+    // Same regime as the ACP child itself: the daemon environment is
+    // inherited only through the allowlist, and the terminal's own env
+    // pairs are the sanctioned overlay. Otherwise a promptless
+    // `powershell -c $env:KUMO_MASTER_KEY` would read Vault key material.
+    let overlay: std::collections::BTreeMap<String, String> = env_pairs.into_iter().collect();
+    apply_allowlisted_env(&mut cmd, &overlay);
+    cmd.current_dir(&cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -753,6 +862,7 @@ async fn elicitation_create(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kumo_proto::ComputerPermissionLevel;
 
     fn temp_root(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -869,6 +979,223 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, JSONRPC_PERMISSION_DENIED);
         assert!(!target.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn fs_read_is_confined_to_session_cwd_not_global_workspace_root() {
+        // Faz 0 regression: confinement used to be the daemon's global
+        // workspace root, so a bot whose working_dir lived outside it was
+        // refused its own files. The root is now the session cwd itself:
+        // inside-the-session passes even when outside the global root,
+        // and inside-the-global-root still fails when outside the session.
+        let base = temp_root("sessionroot");
+        let global_ws = base.join("global_ws");
+        let session_cwd = base.join("elsewhere").join("botdir");
+        std::fs::create_dir_all(&global_ws).unwrap();
+        std::fs::create_dir_all(&session_cwd).unwrap();
+        std::fs::write(session_cwd.join("notes.txt"), "bot own file\n").unwrap();
+        std::fs::write(global_ws.join("shared.txt"), "global file\n").unwrap();
+
+        let ctx = ReverseContext::new(None, session_cwd.clone(), Arc::new(StdMutex::new(None)));
+
+        let params = json!({
+            "sessionId": "s1",
+            "path": session_cwd.join("notes.txt").to_string_lossy().to_string(),
+        });
+        let out = handle_reverse_request(&ctx, "fs/read_text_file", params, &Notify::new())
+            .await
+            .unwrap();
+        assert_eq!(out["content"], json!("bot own file\n"));
+
+        let params = json!({
+            "sessionId": "s1",
+            "path": global_ws.join("shared.txt").to_string_lossy().to_string(),
+        });
+        let err = handle_reverse_request(&ctx, "fs/read_text_file", params, &Notify::new())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, JSONRPC_INVALID_PARAMS);
+        assert!(err.message.contains("session working directory"), "{err:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn terminal_candidate_joins_argv_so_grants_never_name_the_bare_program() {
+        // V4/F9: a grant recorded against the program name alone (`git`) also
+        // waved through `git status`/`git clean`. The approval candidate is
+        // the full command line, deterministic spaces, no quoting.
+        let force_push = vec!["push".to_string(), "--force".to_string()];
+        assert_eq!(terminal_candidate("git", &force_push), "git push --force");
+        assert_eq!(
+            terminal_candidate("git", &["status".to_string()]),
+            "git status"
+        );
+        assert_eq!(terminal_candidate("git", &[]), "git");
+        assert_ne!(
+            terminal_candidate("git", &force_push),
+            terminal_candidate("git", &["status".to_string()]),
+            "sibling subcommands must not share the force-push candidate"
+        );
+    }
+
+    #[test]
+    fn terminal_approval_payload_carries_the_combined_candidate_for_display() {
+        let params = json!({
+            "sessionId": "s1",
+            "command": "git",
+            "args": ["push", "--force"],
+            "cwd": "C:\\work",
+        });
+        let candidate = terminal_candidate("git", &["push".to_string(), "--force".to_string()]);
+        let payload = terminal_approval_payload(&params, &candidate);
+        assert_eq!(payload["command"], json!("git push --force"));
+        assert_eq!(payload["cwd"], json!("C:\\work"), "other params survive");
+        assert_eq!(payload["args"], json!(["push", "--force"]));
+        // The combined line is display evidence; it must never degrade to the
+        // bare program (which would describe a broader action than runs).
+        assert_ne!(payload["command"], json!("git"));
+    }
+
+    #[tokio::test]
+    async fn terminal_create_approval_requests_the_combined_command_line() {
+        let root = temp_root("terminalrequest");
+        let db = kumo_store::Db::open_in_memory().unwrap();
+        let (event_tx, mut event_rx) = tokio::sync::broadcast::channel(64);
+        let gate = kumo_security::ApprovalGate::with_broadcaster(db.clone(), event_tx);
+        let perm = AcpPermissionContext {
+            approval_gate: gate.clone(),
+            bot_id: "bot_reverse_terminal".to_string(),
+            permission_level: ComputerPermissionLevel::AskAll,
+            db: db.clone(),
+            timeout: std::time::Duration::from_secs(10),
+            workspace_root: root.clone(),
+        };
+        let ctx = ReverseContext::new(Some(perm), root.clone(), Arc::new(StdMutex::new(None)));
+        // A binary that cannot exist: approval runs first, so the approval
+        // identity is observable before the guaranteed spawn failure.
+        let params = json!({
+            "sessionId": "s_terminal",
+            "command": "kumo-reverse-no-such-binary",
+            "args": ["push", "--force"],
+            "cwd": root.to_string_lossy().to_string(),
+        });
+        let handler = tokio::spawn(async move {
+            let cancel = Notify::new();
+            handle_reverse_request(&ctx, "terminal/create", params, &cancel).await
+        });
+
+        let env = event_rx.recv().await.expect("approval requested");
+        let approval = match env.kind {
+            kumo_proto::EventKind::ApprovalRequested { approval } => approval,
+            other => panic!("unexpected event: {other:?}"),
+        };
+        assert_eq!(
+            approval.summary,
+            "Run command: kumo-reverse-no-such-binary push --force"
+        );
+        assert_eq!(
+            approval.payload["command"],
+            json!("kumo-reverse-no-such-binary push --force")
+        );
+
+        // V7/M4: external-agent approvals are explicit-none even when the
+        // display payload carries a shell-shaped `command`.
+        let outcome = gate
+            .decide_with_evidence(
+                &approval.id,
+                kumo_proto::DecideApprovalRequest {
+                    decision: kumo_proto::ApprovalDecision::Approve,
+                    decided_by: "test-user".into(),
+                    reason: None,
+                    always: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome.evidence,
+            kumo_security::PolicyEvidence::ExplicitNone,
+            "external-agent terminal approvals must carry no durable identity"
+        );
+        assert!(
+            db.find_tool_policy(Some("bot_reverse_terminal"), "shell_exec")
+                .await
+                .unwrap()
+                .is_none(),
+            "an always decision through the reverse path must not write a native shell policy"
+        );
+
+        let err = handler.await.unwrap().unwrap_err();
+        assert_eq!(
+            err.code, JSONRPC_INTERNAL_ERROR,
+            "approval passed; only the spawn failed: {err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn terminal_create_never_reuses_a_durable_grant() {
+        let root = temp_root("terminalgrant");
+        let db = kumo_store::Db::open_in_memory().unwrap();
+        let (event_tx, mut event_rx) = tokio::sync::broadcast::channel(64);
+        let gate = kumo_security::ApprovalGate::with_broadcaster(db.clone(), event_tx);
+        let bot_id = "bot_reverse_grant";
+        // Even a policy that matches the exact combined line must not skip the
+        // prompt: the reverse bridge is explicit-none, so external-agent
+        // approvals can never ride a native shell grant.
+        gate.record_tool_policy(
+            bot_id,
+            "shell_exec",
+            "\u{0}kumo-reverse-no-such-binary push --force",
+        )
+        .await
+        .unwrap();
+        let perm = AcpPermissionContext {
+            approval_gate: gate.clone(),
+            bot_id: bot_id.to_string(),
+            permission_level: ComputerPermissionLevel::AskAll,
+            db: db.clone(),
+            timeout: std::time::Duration::from_secs(10),
+            workspace_root: root.clone(),
+        };
+        let ctx = ReverseContext::new(Some(perm), root.clone(), Arc::new(StdMutex::new(None)));
+
+        let params = json!({
+            "sessionId": "s_grant",
+            "command": "kumo-reverse-no-such-binary",
+            "args": ["push", "--force"],
+            "cwd": root.to_string_lossy().to_string(),
+        });
+        let handler = tokio::spawn(async move {
+            let cancel = Notify::new();
+            handle_reverse_request(&ctx, "terminal/create", params, &cancel).await
+        });
+        let env = event_rx
+            .recv()
+            .await
+            .expect("a durable grant must not skip the prompt");
+        let approval = match env.kind {
+            kumo_proto::EventKind::ApprovalRequested { approval } => approval,
+            other => panic!("unexpected event: {other:?}"),
+        };
+        assert_eq!(
+            approval.payload["command"],
+            json!("kumo-reverse-no-such-binary push --force")
+        );
+        gate.decide(
+            &approval.id,
+            kumo_proto::DecideApprovalRequest {
+                decision: kumo_proto::ApprovalDecision::Deny,
+                decided_by: "test-user".into(),
+                reason: None,
+                always: false,
+            },
+        )
+        .await
+        .unwrap();
+        let err = handler.await.unwrap().unwrap_err();
+        assert_eq!(err.code, JSONRPC_PERMISSION_DENIED);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

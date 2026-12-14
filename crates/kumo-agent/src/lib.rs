@@ -1,10 +1,15 @@
 //! Thin agent state-machine loop, streaming, cancellation, loop breaker, and tool dispatch.
 
 mod background;
+mod browser_elements;
+pub mod computer_gate;
+mod computer_status;
 mod control;
 mod delegation;
 mod external_turn;
+mod mcp_surface;
 mod policy;
+mod qa_role;
 mod reroute;
 mod streaming;
 mod support;
@@ -14,8 +19,11 @@ mod tool_exec;
 mod tools;
 mod turn_entry;
 mod turn_loop;
+mod untrusted;
 pub mod usage_meter;
+mod verify;
 
+pub use computer_gate::{ComputerControlPort, ComputerSessionLifecycle};
 pub use tools::{
     builtin_tool_defs, resolve_workspace_path, validate_tool_args, validate_tool_args_for,
 };
@@ -43,15 +51,18 @@ use self::usage_meter::UsageMeterConfig;
 // Names the in-crate tests reach through `super::*` (their `use super::*;` glob
 // sees this module's namespace); kept out of the non-test build.
 #[cfg(test)]
+use kumo_proto::{ApprovalKind, ApprovalStatus, BotRole, EventKind, MessageRole, ProviderKind};
+#[cfg(test)]
+use kumo_provider::{
+    ChatMessage, ChatToolDef, ProviderRequest, ProviderStreamChunk, ToolChoice,
+    DEFAULT_ANTHROPIC_BASE_URL,
+};
+#[cfg(test)]
+use kumo_store::NewMessage;
+#[cfg(test)]
 use reroute::{parse_rail_target, rail_target_for_bot};
 #[cfg(test)]
 use support::turn_usage_json;
-#[cfg(test)]
-use kumo_proto::{ApprovalKind,ApprovalStatus,BotRole,EventKind,MessageRole,ProviderKind};
-#[cfg(test)]
-use kumo_provider::{ChatMessage,ChatToolDef,ProviderRequest,ProviderStreamChunk,ToolChoice,DEFAULT_ANTHROPIC_BASE_URL};
-#[cfg(test)]
-use kumo_store::NewMessage;
 #[cfg(test)]
 #[cfg(test)]
 use tokio::sync::mpsc;
@@ -65,6 +76,14 @@ use uuid::Uuid;
 pub struct AgentConfig {
     pub max_iterations: usize,
     pub max_identical_tool_calls: usize,
+    /// Consecutive failing tool results that close a turn as a loop (`None`
+    /// falls back to `KUMO_MAX_NON_PROGRESS_FAILURES`, then 3).
+    ///
+    /// Separate from `max_identical_tool_calls`: that one counts identical
+    /// *requests*, this one counts failing *outcomes*, which is the signal a
+    /// model produces when it keeps retrying one broken action with drifting
+    /// arguments. Clamped into `[2, max_iterations]` at the loop.
+    pub max_non_progress_failures: Option<usize>,
     pub approval_wait_timeout: Duration,
     pub enable_prompt_cache: bool,
     pub max_tokens: Option<u32>,
@@ -102,6 +121,7 @@ impl Default for AgentConfig {
         Self {
             max_iterations: 25,
             max_identical_tool_calls: 3,
+            max_non_progress_failures: None,
             approval_wait_timeout: Duration::from_secs(300),
             enable_prompt_cache: true,
             max_tokens: Some(4096),
@@ -236,15 +256,23 @@ pub(crate) struct AgentLoopInner {
     pub(crate) workspace_root: PathBuf,
     pub(crate) config: AgentConfig,
     pub(crate) external_tools: RwLock<Option<Arc<dyn ExternalToolProvider>>>,
+    /// Shared computer-control lock (§4.2): `None` in builds that never
+    /// wired one — computer-surface calls then fail closed (§7) while
+    /// the tools stay advertised.
+    pub(crate) computer_control: RwLock<Option<Arc<dyn ComputerControlPort>>>,
+    pub(crate) computer_lifecycle: RwLock<Option<Arc<dyn ComputerSessionLifecycle>>>,
     pub(crate) external_agents: RwLock<Option<ExternalAgentManager>>,
     pub(crate) custom_providers: RwLock<HashMap<String, Arc<dyn ModelProvider>>>,
     pub(crate) system_updates: Mutex<HashMap<String, VecDeque<String>>>,
     /// Per-bot model-route overrides written by `switch_model` (and by
-    /// the host exhaustion reroute in `prepare_turn`). A stored copy of the
-    /// bot profile with provider/model/base_url replaced; the system prompt
-    /// prefix is never touched, exactly like `system_updates`.
-    pub(crate) bot_routes: Mutex<HashMap<String, BotProfile>>,
+    /// the host exhaustion reroute in `prepare_turn`). Each entry is the
+    /// mutated profile with provider/model/base_url replaced plus the
+    /// pre-switch provenance snapshot staleness is judged against; the
+    /// system prompt prefix is never touched, exactly like
+    /// `system_updates`.
+    pub(crate) bot_routes: Mutex<HashMap<String, control::BotRoute>>,
     pub(crate) active_cancels: Arc<Mutex<HashMap<String, (String, CancelToken)>>>,
+    pub(crate) active_external_turns: Arc<Mutex<HashMap<String, usize>>>,
     pub(crate) bot_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -253,4 +281,3 @@ pub(crate) struct AgentLoopInner {
 pub struct AgentLoop {
     pub(crate) inner: Arc<AgentLoopInner>,
 }
-

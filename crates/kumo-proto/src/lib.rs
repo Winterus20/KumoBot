@@ -1,6 +1,7 @@
 pub mod api;
 pub mod approval;
 pub mod bot;
+pub mod computer;
 pub mod events;
 pub mod hooks;
 pub mod mcp;
@@ -11,6 +12,7 @@ pub mod ui;
 pub use api::*;
 pub use approval::*;
 pub use bot::*;
+pub use computer::*;
 pub use events::*;
 pub use hooks::*;
 pub use mcp::*;
@@ -91,6 +93,9 @@ mod tests {
         ApprovalRequest::export_all(&cfg).unwrap();
         DecideApprovalRequest::export_all(&cfg).unwrap();
         DecideApprovalResponse::export_all(&cfg).unwrap();
+        ToolPolicyDto::export_all(&cfg).unwrap();
+        DeleteToolPolicyRequest::export_all(&cfg).unwrap();
+        DeleteToolPolicyResponse::export_all(&cfg).unwrap();
 
         HookPoint::export_all(&cfg).unwrap();
         HookDecision::export_all(&cfg).unwrap();
@@ -115,12 +120,34 @@ mod tests {
         EventEnvelope::export_all(&cfg).unwrap();
         EventKind::export_all(&cfg).unwrap();
 
+        ComputerSessionState::export_all(&cfg).unwrap();
+        ComputerControlHolder::export_all(&cfg).unwrap();
+        ComputerDriverUnavailableReason::export_all(&cfg).unwrap();
+        ComputerDriverSource::export_all(&cfg).unwrap();
+        ComputerDriverStatus::export_all(&cfg).unwrap();
+        ComputerFrameSource::export_all(&cfg).unwrap();
+        ComputerFrameInfo::export_all(&cfg).unwrap();
+        ComputerControlOutcome::export_all(&cfg).unwrap();
+        ComputerAppKind::export_all(&cfg).unwrap();
+        ComputerTargetInfo::export_all(&cfg).unwrap();
+        ComputerLastAction::export_all(&cfg).unwrap();
+        ComputerSessionDto::export_all(&cfg).unwrap();
+        VmPower::export_all(&cfg).unwrap();
+        VmSessionInfo::export_all(&cfg).unwrap();
+        ComputerTakeoverAction::export_all(&cfg).unwrap();
+        ComputerTakeoverRequest::export_all(&cfg).unwrap();
+        ComputerTakeoverResponse::export_all(&cfg).unwrap();
+        ComputerStopRequest::export_all(&cfg).unwrap();
+        ComputerTargetRequest::export_all(&cfg).unwrap();
+        ComputerStopResponse::export_all(&cfg).unwrap();
+
         McpServerStatus::export_all(&cfg).unwrap();
         McpServerConfig::export_all(&cfg).unwrap();
         McpToolInfo::export_all(&cfg).unwrap();
         McpServerSummary::export_all(&cfg).unwrap();
 
         TelemetrySummary::export_all(&cfg).unwrap();
+        TurnUsageDto::export_all(&cfg).unwrap();
         QuotaSummary::export_all(&cfg).unwrap();
         QuotaWindowSummary::export_all(&cfg).unwrap();
         ProviderUsageSummary::export_all(&cfg).unwrap();
@@ -195,6 +222,28 @@ mod tests {
     }
 
     #[test]
+    fn event_kind_computer_variant_roundtrips() {
+        let envelope = EventEnvelope {
+            event_id: 7,
+            bot_id: Some("bot_1".into()),
+            kind: EventKind::ComputerSessionChanged {
+                session: Box::new(ComputerSessionDto {
+                    bot_id: "bot_1".into(),
+                    server_id: "computer-12345678".into(),
+                    state: ComputerSessionState::Ready,
+                    holder: Some(ComputerControlHolder::User),
+                    ..Default::default()
+                }),
+            },
+            created_at: "2026-12-12T00:00:00Z".into(),
+        };
+        let json = serde_json::to_string(&envelope).unwrap();
+        assert!(json.contains("\"computer_session_changed\""), "{json}");
+        let decoded: EventEnvelope = serde_json::from_str(&json).unwrap();
+        assert_eq!(envelope, decoded);
+    }
+
+    #[test]
     fn round_trip_ui_blocks_and_bot_profile() {
         let panel = UiPanel {
             id: "status".into(),
@@ -238,6 +287,7 @@ mod tests {
             enabled_plugins: vec!["channel-telegram".into()],
             max_delegation_depth: 3,
             appearance: BotAppearance::default(),
+            computer: ComputerConfig::default(),
             created_at: "2026-12-07T00:00:00Z".into(),
             updated_at: "2026-12-07T00:00:00Z".into(),
         };

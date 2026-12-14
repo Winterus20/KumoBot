@@ -1,7 +1,7 @@
 //! Settings screen (Phase 3 slice, plan 11 D16; web parity:
 //! SettingsView + botsSettings sections, rune-docs/08 lines 108-113):
 //! a left-nav split (Görünüm / Kısayollar / Sağlayıcılar / Bağlantı /
-//! MCP / Vault / Arşiv); other sections show their card in the right
+//! MCP / Vault / İzinler / Arşiv); other sections show their card in the right
 //! pane, while Sağlayıcılar jumps straight to the providers screen
 //! (no pane/card). Plus a search box that filters section/row labels
 //! and jumps to the hit's section (or straight to providers). Each
@@ -23,14 +23,16 @@ use rune_kit::{Button, ButtonVariant, Kit, Switch, TextInput};
 use crate::icons;
 use crate::mot;
 use crate::state::{fold_tr, AppState, RailTab, SettingsSection, ThemePref, UiCommand};
-use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, UiTheme};
+use crate::theme::{hit, radius, ts, with_alpha, UiTheme, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH};
 
 mod archive;
 mod mcp;
+mod tool_policies;
 mod vault;
 
 use archive::archive_section;
 use mcp::mcp_section;
+use tool_policies::tool_policies_section;
 use vault::vault_section;
 
 /// Reading measure shared with the chat column (760px, chat.rs).
@@ -41,7 +43,7 @@ fn card(key: &str, theme: &UiTheme) -> El {
         .key(key.to_string())
         .w_full()
         .gap(14.0)
-        .padding(16.0)
+        .padding(18.0)
         .radius(radius::CARD)
         .fill(theme.card)
         .border(1.0, theme.border)
@@ -52,8 +54,7 @@ fn card(key: &str, theme: &UiTheme) -> El {
 /// icons read as quiet markers, not accent surfaces). Decorative beside
 /// the visible title text, so it carries no accessible name of its own.
 fn section_icon_tile(ic: &'static rune::Icon, theme: &UiTheme) -> El {
-    el()
-        .w(hit::SM)
+    el().w(hit::SM)
         .h(hit::SM)
         .radius(radius::ROW)
         .fill(theme.inset)
@@ -79,11 +80,7 @@ fn section_header_with_icon(
             col()
                 .grow(1.0)
                 .gap(2.0)
-                .child(
-                    text(title.to_string())
-                        .font(ts::TITLE)
-                        .color(theme.text),
-                )
+                .child(text(title.to_string()).font(ts::TITLE).color(theme.text))
                 .child(
                     text(desc.to_string())
                         .font(ts::LABEL)
@@ -95,11 +92,15 @@ fn section_header_with_icon(
 
 /// Hairline rule between a card's header block and its body rows.
 fn card_divider(key: &str, theme: &UiTheme) -> El {
-    el()
-        .key(key.to_string())
+    el().key(key.to_string()).w_full().h(1.0).fill(theme.border)
+}
+
+/// Subtle hairline rule between rows inside a card section.
+fn row_divider(key: &str, theme: &UiTheme) -> El {
+    el().key(key.to_string())
         .w_full()
         .h(1.0)
-        .fill(theme.border)
+        .fill(theme.separator)
 }
 
 /// Recessed empty/loading note inside a list card (same inset + ROW +
@@ -152,6 +153,7 @@ fn switch_row(
     row()
         .key(key.to_string())
         .w_full()
+        .py(2.0)
         .gap(12.0)
         .center_y()
         .child(
@@ -184,13 +186,18 @@ fn theme_icon(pref: ThemePref) -> &'static rune::Icon {
 }
 
 fn theme_segment(s: &AppState, theme: &UiTheme) -> El {
-    let (bot_fill, bot_ink) = s.selected_bot_profile().map(crate::bot_list::bot_identity_pair)
+    let (bot_fill, bot_ink) = s
+        .selected_bot_profile()
+        .map(crate::bot_list::bot_identity_pair)
         .unwrap_or((theme.accent, theme.accent_fg));
     let seg = |pref: ThemePref| {
         let active = s.theme_pref == pref;
-        let fill = if active { bot_fill } else { with_alpha(theme.text, 0.0) };
-        let ink = if active { bot_ink } else { theme.text_secondary };
-        el()
+        let ink = if active {
+            bot_ink
+        } else {
+            theme.text_secondary
+        };
+        let mut item = el()
             .key(format!("theme-{}", pref.label()))
             .role("button")
             .label(format!("Tema: {}", pref.label()))
@@ -199,12 +206,33 @@ fn theme_segment(s: &AppState, theme: &UiTheme) -> El {
             .h(28.0)
             .px(10.0)
             .radius(radius::CARD)
-            .fill(fill)
+            .fill(with_alpha(theme.text, 0.0))
             .hover(theme.hover_fill)
             .token_hover_motion(mot::hover(), mot::hover())
+            .press_scale(0.96)
+            .token_press_motion(mot::press(), mot::press())
+            .motion_intent(MotionIntent::COMPOSITE | MotionIntent::OVERSHOOT)
             .center()
-            .on_press(move |st: &mut AppState| st.set_theme_pref(pref))
-            .child(row().gap(6.0).center_y().child(icon(theme_icon(pref), 14.0).color(ink)).child(text(pref.label()).font(ts::LABEL).color(ink)))
+            .on_press(move |st: &mut AppState| st.set_theme_pref(pref));
+        if active {
+            item = item.child(
+                el().key("theme-segment-pill")
+                    .matched("theme-segment-pill")
+                    .matched_in_place()
+                    .matched_motion(mot::chip())
+                    .pin(Some(-10.0), Some(0.0), Some(-10.0), Some(0.0))
+                    .radius(radius::CARD)
+                    .fill(bot_fill),
+            );
+        }
+        item.child(
+            row()
+                .key(format!("theme-label-{}", pref.label()))
+                .gap(6.0)
+                .center_y()
+                .child(icon(theme_icon(pref), 14.0).color(ink))
+                .child(text(pref.label()).font(ts::LABEL).color(ink)),
+        )
     };
     row()
         .key("theme-segment")
@@ -214,6 +242,7 @@ fn theme_segment(s: &AppState, theme: &UiTheme) -> El {
         .padding(4.0)
         .radius(radius::SHEET)
         .fill(theme.inset)
+        .border(1.0, theme.border)
         .child(seg(ThemePref::System))
         .child(seg(ThemePref::Light))
         .child(seg(ThemePref::Dark))
@@ -233,6 +262,7 @@ fn appearance_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             "Tema ve davranış tercihleri bu cihazda saklanır.",
             theme,
         ))
+        .child(card_divider("settings-appearance-header-divider", theme))
         .child(
             row()
                 .key("settings-theme-row")
@@ -264,66 +294,76 @@ fn appearance_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             |st: &mut AppState| st.toggle_avatar_motion(),
         ))
         .child(card_divider("settings-behaviour-divider", theme))
-        .child(switch_row(
-            "settings-pref-thinking",
-            "Düşünme blokları varsayılan açık",
-            "Yeni düşünme blokları açık başlar; elle kapatılan blok kapalı kalır.",
-            s.rune_prefs.default_open_thinking,
-            kit,
-            theme,
-            |st: &mut AppState| {
-                let next = !st.rune_prefs.default_open_thinking;
-                st.set_default_open_thinking(next);
-            },
-        ))
-        .child(switch_row(
-            "settings-pref-approval",
-            "Onay detayı varsayılan açık",
-            "Yeni onay kartlarının detayı açık başlar.",
-            s.rune_prefs.default_open_approval,
-            kit,
-            theme,
-            |st: &mut AppState| {
-                let next = !st.rune_prefs.default_open_approval;
-                st.set_default_open_approval(next);
-            },
-        ))
-        .child(switch_row(
-            "settings-pref-avatar-gaze",
-            "Avatar bakış takibi",
-            "İmleç avatarın üstündeyken bakışı izler; sol panel satırlarında ve önizlemede.",
-            s.rune_prefs.avatar_gaze_enabled,
-            kit,
-            theme,
-            |st: &mut AppState| {
-                let next = !st.rune_prefs.avatar_gaze_enabled;
-                st.set_avatar_gaze_enabled(next);
-            },
-        ))
-        .child(switch_row(
-            "settings-pref-stick-bottom",
-            "Sohbeta yapışık kaydırma (stick-bottom)",
-            "Yeni iletiler gelince sohbet dibe yapışık kalır; yukarı kaydırınca bırakır.",
-            s.rune_prefs.chat_stick_bottom,
-            kit,
-            theme,
-            |st: &mut AppState| {
-                let next = !st.rune_prefs.chat_stick_bottom;
-                st.set_chat_stick_bottom(next);
-            },
-        ))
-        .child(switch_row(
-            "settings-pref-send-shortcut",
-            "Gönder: Ctrl+Enter",
-            "Açıkken Ctrl+Enter gönderir ve Enter satır atlar; kapalıyken Enter gönderir.",
-            s.rune_prefs.send_shortcut_ctrl_enter,
-            kit,
-            theme,
-            |st: &mut AppState| {
-                let next = !st.rune_prefs.send_shortcut_ctrl_enter;
-                st.set_send_shortcut_ctrl_enter(next);
-            },
-        ))
+        .child(
+            col()
+                .key("settings-behaviour-list")
+                .w_full()
+                .gap(10.0)
+                .child(switch_row(
+                    "settings-pref-thinking",
+                    "Düşünme blokları varsayılan açık",
+                    "Yeni düşünme blokları açık başlar; elle kapatılan blok kapalı kalır.",
+                    s.rune_prefs.default_open_thinking,
+                    kit,
+                    theme,
+                    |st: &mut AppState| {
+                        let next = !st.rune_prefs.default_open_thinking;
+                        st.set_default_open_thinking(next);
+                    },
+                ))
+                .child(row_divider("settings-pref-thinking-divider", theme))
+                .child(switch_row(
+                    "settings-pref-approval",
+                    "Onay detayı varsayılan açık",
+                    "Yeni onay kartlarının detayı açık başlar.",
+                    s.rune_prefs.default_open_approval,
+                    kit,
+                    theme,
+                    |st: &mut AppState| {
+                        let next = !st.rune_prefs.default_open_approval;
+                        st.set_default_open_approval(next);
+                    },
+                ))
+                .child(row_divider("settings-pref-approval-divider", theme))
+                .child(switch_row(
+                    "settings-pref-avatar-gaze",
+                    "Avatar bakış takibi",
+                    "İmleç avatarın üstündeyken bakışı izler; sol panel satırlarında ve önizlemede.",
+                    s.rune_prefs.avatar_gaze_enabled,
+                    kit,
+                    theme,
+                    |st: &mut AppState| {
+                        let next = !st.rune_prefs.avatar_gaze_enabled;
+                        st.set_avatar_gaze_enabled(next);
+                    },
+                ))
+                .child(row_divider("settings-pref-avatar-gaze-divider", theme))
+                .child(switch_row(
+                    "settings-pref-stick-bottom",
+                    "Sohbeta yapışık kaydırma (stick-bottom)",
+                    "Yeni iletiler gelince sohbet dibe yapışık kalır; yukarı kaydırınca bırakır.",
+                    s.rune_prefs.chat_stick_bottom,
+                    kit,
+                    theme,
+                    |st: &mut AppState| {
+                        let next = !st.rune_prefs.chat_stick_bottom;
+                        st.set_chat_stick_bottom(next);
+                    },
+                ))
+                .child(row_divider("settings-pref-stick-bottom-divider", theme))
+                .child(switch_row(
+                    "settings-pref-send-shortcut",
+                    "Gönder: Ctrl+Enter",
+                    "Açıkken Ctrl+Enter gönderir ve Enter satır atlar; kapalıyken Enter gönderir.",
+                    s.rune_prefs.send_shortcut_ctrl_enter,
+                    kit,
+                    theme,
+                    |st: &mut AppState| {
+                        let next = !st.rune_prefs.send_shortcut_ctrl_enter;
+                        st.set_send_shortcut_ctrl_enter(next);
+                    },
+                )),
+        )
 }
 
 fn kv_row(key: &str, value: String, value_color: rune::Color, theme: &UiTheme) -> El {
@@ -331,10 +371,13 @@ fn kv_row(key: &str, value: String, value_color: rune::Color, theme: &UiTheme) -
         .key(format!("daemon-kv-{key}"))
         .w_full()
         .gap(12.0)
+        .center_y()
         .child(
-            el()
-                .w(150.0)
-                .child(text(key.to_string()).font(ts::LABEL).color(theme.text_secondary)),
+            el().w(150.0).child(
+                text(key.to_string())
+                    .font(ts::LABEL)
+                    .color(theme.text_secondary),
+            ),
         )
         // The value box takes the new words' width on `mot::travel()` (zeta 1.0, no
         // bounce) instead of the inherited root spring: "Bağlantı koptu, yeniden
@@ -396,6 +439,7 @@ fn daemon_section(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El 
             "Base URL, sağlık durumu ve event cursor konumu.",
             theme,
         ))
+        .child(card_divider("settings-daemon-header-divider", theme))
         .child(
             col()
                 .key("daemon-url-field")
@@ -416,20 +460,13 @@ fn daemon_section(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El 
                         // checks input.access.is_some()). Without it the field reports
                         // focusable: false and no tap or programmatic focus can reach it.
                         .on_edit(|st: &mut AppState| &mut st.daemon_base_url_edit)
-                        .on_submit(|st: &mut AppState, _tx: &mut rune::Tx| {
-                            apply_base_url(st)
-                        })
+                        .on_submit(|st: &mut AppState, _tx: &mut rune::Tx| apply_base_url(st))
                         .build(kit)
                         .key("daemon-url-input"),
                 )),
         );
     if let Some(e) = &s.daemon_error {
-        out = out.child(
-            text(e.clone())
-                .font(ts::LABEL)
-                .color(theme.danger)
-                .wrap(),
-        );
+        out = out.child(text(e.clone()).font(ts::LABEL).color(theme.danger).wrap());
     }
     let apply_once = Button::new("Uygula ve yeniden bağlan")
         .variant(ButtonVariant::Submit)
@@ -470,34 +507,44 @@ fn daemon_section(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El 
         .w_full()
         .gap(6.0)
         .child(field_label("Durum", theme))
-        .child(kv_row(
-            "Aktif base URL",
-            s.daemon_base_url.clone(),
-            theme.text,
-            theme,
-        ))
-        .child(kv_row(
-            "Bağlantı",
-            s.connection.label().to_string(),
-            theme.text,
-            theme,
-        ))
-        .child(kv_row("Sağlık", health_text, health_color, theme))
-        .child(kv_row(
-            "Event cursor",
-            format!("{} · {}", s.daemon_cursor, crate::cursor_dir().display()),
-            theme.text,
-            theme,
-        ));
+        .child(
+            col()
+                .key("daemon-status-list")
+                .w_full()
+                .padding(10.0)
+                .gap(8.0)
+                .radius(radius::ROW)
+                .fill(theme.inset)
+                .border(1.0, theme.border)
+                .child(kv_row(
+                    "Aktif base URL",
+                    s.daemon_base_url.clone(),
+                    theme.text,
+                    theme,
+                ))
+                .child(row_divider("daemon-kv-divider-0", theme))
+                .child(kv_row(
+                    "Bağlantı",
+                    s.connection.label().to_string(),
+                    theme.text,
+                    theme,
+                ))
+                .child(row_divider("daemon-kv-divider-1", theme))
+                .child(kv_row("Sağlık", health_text, health_color, theme))
+                .child(row_divider("daemon-kv-divider-2", theme))
+                .child(kv_row(
+                    "Event cursor",
+                    format!("{} · {}", s.daemon_cursor, crate::cursor_dir().display()),
+                    theme.text,
+                    theme,
+                )),
+        );
     out = out
         .child(apply_buttons)
         .child(card_divider("settings-daemon-divider", theme))
         .child(status_group);
     out
 }
-
-
-
 
 /// Read-only shortcut catalogue. There is no pure shortcut-list builder
 /// in state/palette.rs: the only palette-side source is the informational
@@ -549,17 +596,18 @@ fn shortcut_row(chord: &str, action: &str, idx: usize, theme: &UiTheme) -> El {
     row()
         .key(format!("settings-shortcut-{idx}"))
         .w_full()
+        .py(2.0)
         .gap(10.0)
         .center_y()
         .child(
-            el()
-                .key(format!("settings-shortcut-key-{idx}"))
+            el().key(format!("settings-shortcut-key-{idx}"))
                 .h(18.0)
-                .px(5.0)
+                .px(6.0)
                 .radius(radius::ROW)
                 .fill(theme.inset)
                 .border(1.0, theme.border)
                 .center()
+                .shrink_by(0.0)
                 .child(
                     text(chord.to_string())
                         .font(ts::MICRO)
@@ -567,31 +615,36 @@ fn shortcut_row(chord: &str, action: &str, idx: usize, theme: &UiTheme) -> El {
                 ),
         )
         .child(
-            col()
-                .grow(1.0)
-                .child(
-                    text(action.to_string())
-                        .font(ts::LABEL)
-                        .color(theme.text)
-                        .wrap(),
-                ),
+            col().grow(1.0).min_w(0.0).child(
+                text(action.to_string())
+                    .font(ts::LABEL)
+                    .color(theme.text)
+                    .wrap(),
+            ),
         )
 }
 
 /// Keyboard shortcuts card (read-only mirror of the palette list).
 fn shortcuts_section(s: &AppState, theme: &UiTheme) -> El {
-    let mut out = card("settings-shortcuts", theme)
+    let mut list = col().key("settings-shortcuts-list").w_full().gap(8.0);
+    for (idx, (chord, action)) in shortcut_rows(s).iter().enumerate() {
+        if idx > 0 {
+            list = list.child(row_divider(
+                &format!("settings-shortcut-divider-{idx}"),
+                theme,
+            ));
+        }
+        list = list.child(shortcut_row(chord, action, idx, theme));
+    }
+    card("settings-shortcuts", theme)
         .child(section_header_with_icon(
             &icons::BULLET_LIST,
             "Klavye kısayolları",
             "Komut paletinde de listelenen kısayollar. Kısayollar sabittir; yeniden bağlama yoktur.",
             theme,
         ))
-        .child(card_divider("settings-shortcuts-divider", theme));
-    for (idx, (chord, action)) in shortcut_rows(s).iter().enumerate() {
-        out = out.child(shortcut_row(chord, action, idx, theme));
-    }
-    out
+        .child(card_divider("settings-shortcuts-divider", theme))
+        .child(list)
 }
 
 /// Jump straight to the providers screen — the transition the old
@@ -613,6 +666,7 @@ fn settings_section_icon(section: SettingsSection) -> &'static rune::Icon {
         SettingsSection::Connection => &icons::SERVER,
         SettingsSection::Mcp => &icons::PLUGINS,
         SettingsSection::Vault => &icons::APPROVALS,
+        SettingsSection::Permissions => &icons::APPROVALS,
         SettingsSection::Archive => &icons::CHAT,
     }
 }
@@ -625,8 +679,12 @@ fn settings_section_icon(section: SettingsSection) -> &'static rune::Icon {
 /// press also closes the drawer list.
 fn settings_nav_item(section: SettingsSection, s: &AppState, theme: &UiTheme) -> El {
     let active = s.settings_section == section && section != SettingsSection::Providers;
-    let ink = if active { theme.text } else { theme.text_secondary };
-    el()
+    let ink = if active {
+        theme.text
+    } else {
+        theme.text_secondary
+    };
+    let mut item = el()
         .key(format!("settings-nav-{}", section.key()))
         .role("button")
         .label(section.label().to_string())
@@ -636,34 +694,51 @@ fn settings_nav_item(section: SettingsSection, s: &AppState, theme: &UiTheme) ->
         .h(hit::MD)
         .px(10.0)
         .radius(radius::ROW)
-        .fill(if active { theme.hover_fill } else { with_alpha(theme.text, 0.0) })
+        .fill(with_alpha(theme.text, 0.0))
         .hover(theme.hover_fill)
         .token_hover_motion(mot::hover(), mot::hover())
+        .press_scale(0.98)
+        .token_press_motion(mot::press(), mot::press())
+        .motion_intent(MotionIntent::COMPOSITE | MotionIntent::OVERSHOOT)
         .on_press(move |st: &mut AppState| {
             if section == SettingsSection::Providers {
                 open_providers_screen(st);
             } else {
-                st.settings_section = section;
+                st.open_settings_section(section);
             }
             st.settings_nav_open = false;
-        })
-        .child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .center_y()
-                .child(icon(settings_section_icon(section), 16.0).color(ink))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .child(text(section.label()).font(ts::LABEL).color(ink)),
-                )
-                .child(if active {
-                    icon(&icons::CHECK, 14.0).color(theme.accent)
-                } else {
-                    el().size(14.0, 14.0)
-                }),
-        )
+        });
+    if active {
+        item = item.child(
+            el().key("settings-nav-pill")
+                .matched("settings-nav-pill")
+                .matched_in_place()
+                .matched_motion(mot::row())
+                .pin(Some(-10.0), Some(0.0), Some(-10.0), Some(0.0))
+                .radius(radius::ROW)
+                .fill(theme.selected_fill)
+                .border(1.0, theme.border),
+        );
+    }
+    item.child(
+        row()
+            .key(format!("settings-nav-row-{}", section.key()))
+            .w_full()
+            .h_full()
+            .gap(10.0)
+            .center_y()
+            .child(icon(settings_section_icon(section), 16.0).color(ink))
+            .child(
+                col()
+                    .grow(1.0)
+                    .child(text(section.label()).font(ts::LABEL).color(ink)),
+            )
+            .child(if active {
+                icon(&icons::CHECK, 14.0).color(theme.accent)
+            } else {
+                el().size(14.0, 14.0)
+            }),
+    )
 }
 
 /// The section list (wide side column and narrow drawer share it).
@@ -672,11 +747,7 @@ fn settings_nav_list(s: &AppState, theme: &UiTheme) -> El {
         .key("settings-nav-list")
         .w_full()
         .gap(4.0)
-        .child(
-            text("Bölümler")
-                .font(ts::MICRO)
-                .color(theme.text_faint),
-        );
+        .child(text("Bölümler").font(ts::MICRO).color(theme.text_faint));
     for section in SettingsSection::ALL {
         out = out.child(settings_nav_item(section, s, theme));
     }
@@ -714,6 +785,9 @@ fn settings_search_catalog() -> Vec<(SettingsSection, &'static str)> {
         (Vault, "Vault anahtarları"),
         (Vault, "Anahtar adı"),
         (Vault, "Gizli değer"),
+        (Permissions, "İzinler"),
+        (Permissions, "Kalıcı izinler"),
+        (Permissions, "Geri al"),
         (Archive, "Arşiv"),
         (Archive, "Arşivlenmiş botlar"),
     ]
@@ -740,8 +814,9 @@ fn settings_search_block(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     let mut out = col()
         .key("settings-search-wrap")
         .w_full()
-        .px(16.0)
-        .py(10.0)
+        .px(24.0)
+        .py(12.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
         .child(
             col()
                 .key("settings-search")
@@ -753,12 +828,12 @@ fn settings_search_block(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                     TextInput::new(&s.settings_search_edit)
                         .width(None)
                         .plain()
+                        .leading_icon(&icons::MAGNIFYING_GLASS)
                         .placeholder("Ayar ara…")
                         .label("Ayar ara")
                         .on_edit(|st: &mut AppState| &mut st.settings_search_edit)
                         .on_change(|st: &mut AppState, _tx: &mut rune::Tx| {
-                            st.settings_search_query =
-                                st.settings_search_edit.text.clone();
+                            st.settings_search_query = st.settings_search_edit.text.clone();
                         })
                         .build(kit)
                         .key("settings-search-input"),
@@ -769,61 +844,53 @@ fn settings_search_block(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         let mut results = col()
             .key("settings-search-results")
             .w_full()
-            .gap(2.0);
+            .pt(6.0)
+            .gap(4.0);
         if hits.is_empty() {
-            results = results.child(empty_note(
-                "settings-search-empty",
-                "Sonuç yok.",
-                theme,
-            ));
+            results = results.child(empty_note("settings-search-empty", "Sonuç yok.", theme));
         }
         for (idx, (section, label)) in hits.iter().enumerate() {
             let section = *section;
-            results = results.child(
-                el()
-                    .key(format!("settings-search-hit-{idx}"))
-                    .role("button")
-                    .label(label.to_string())
-                    .focusable(true)
-                    .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
-                    .w_full()
-                    .h(hit::SM)
-                    .px(10.0)
-                    .radius(radius::ROW)
-                    .fill(theme.inset)
-                    .hover(theme.hover_fill)
-                    .token_hover_motion(mot::hover(), mot::hover())
-                    .on_press(move |st: &mut AppState| {
-                        if section == SettingsSection::Providers {
-                            open_providers_screen(st);
-                        } else {
-                            st.settings_section = section;
-                        }
-                        st.settings_nav_open = false;
-                        st.settings_search_edit = Default::default();
-                        st.settings_search_query.clear();
-                    })
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(10.0)
-                            .center_y()
-                            .child(
-                                col()
-                                    .grow(1.0)
-                                    .child(
-                                        text(label.to_string())
-                                            .font(ts::LABEL)
-                                            .color(theme.text),
-                                    ),
-                            )
-                            .child(
-                                text(section.label())
-                                    .font(ts::CAPTION)
-                                    .color(theme.text_faint),
-                            ),
-                    ),
-            );
+            results =
+                results.child(
+                    el().key(format!("settings-search-hit-{idx}"))
+                        .role("button")
+                        .label(label.to_string())
+                        .focusable(true)
+                        .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                        .w_full()
+                        .h(hit::SM)
+                        .px(10.0)
+                        .radius(radius::ROW)
+                        .fill(theme.inset)
+                        .border(1.0, theme.border)
+                        .hover(theme.hover_fill)
+                        .token_hover_motion(mot::hover(), mot::hover())
+                        .on_press(move |st: &mut AppState| {
+                            if section == SettingsSection::Providers {
+                                open_providers_screen(st);
+                            } else {
+                                st.open_settings_section(section);
+                            }
+                            st.settings_nav_open = false;
+                            st.settings_search_edit = Default::default();
+                            st.settings_search_query.clear();
+                        })
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(10.0)
+                                .center_y()
+                                .child(col().grow(1.0).child(
+                                    text(label.to_string()).font(ts::LABEL).color(theme.text),
+                                ))
+                                .child(
+                                    text(section.label())
+                                        .font(ts::CAPTION)
+                                        .color(theme.text_faint),
+                                ),
+                        ),
+                );
         }
         out = out.child(results);
     }
@@ -842,6 +909,7 @@ fn settings_pane(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El {
         SettingsSection::Connection => daemon_section(s, kit, theme, narrow),
         SettingsSection::Mcp => mcp_section(s, kit, theme),
         SettingsSection::Vault => vault_section(s, kit, theme),
+        SettingsSection::Permissions => tool_policies_section(s, kit, theme),
         SettingsSection::Archive => archive_section(s, kit, theme),
     }
 }
@@ -856,23 +924,19 @@ fn settings_content(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> E
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .child(
-            col()
-                .key("settings-center")
-                .w_full()
-                .center()
-                .child(
-                    col()
-                        .key("settings-content")
-                        // min(760, available): at 412pt the fixed 760
-                        // width overflowed the pane; w_full+max_w clamps
-                        // to the real main width and stays 760 wide.
-                        .w_full()
-                        .max_w(CONTENT_WIDTH)
-                        .px(20.0)
-                        .py(16.0)
-                        .gap(20.0)
-                        .child(settings_pane(s, kit, theme, narrow)),
-                ),
+            col().key("settings-center").w_full().center().child(
+                col()
+                    .key("settings-content")
+                    // min(760, available): at 412pt the fixed 760
+                    // width overflowed the pane; w_full+max_w clamps
+                    // to the real main width and stays 760 wide.
+                    .w_full()
+                    .max_w(CONTENT_WIDTH)
+                    .px(20.0)
+                    .py(16.0)
+                    .gap(20.0)
+                    .child(settings_pane(s, kit, theme, narrow)),
+            ),
         )
 }
 
@@ -880,10 +944,11 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El {
     let mut header = row()
         .key("settings-header")
         .w_full()
-        .px(16.0)
-        .py(12.0)
-        .gap(10.0)
-        .fill(theme.card)
+        .px(24.0)
+        .py(20.0)
+        .gap(12.0)
+        .fill(theme.surface)
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.separator)
         .center_y()
         .child(section_icon_tile(&icons::SETTINGS, theme))
         .child(
@@ -892,7 +957,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El {
                 .gap(2.0)
                 .child(text("Ayarlar").font(ts::DOC).color(theme.text))
                 .child(
-                    text("Görünüm, kısayollar, sağlayıcılar, daemon bağlantısı, MCP sunucuları, Vault anahtarları ve arşiv.")
+                    text("Görünüm, kısayollar, sağlayıcılar, daemon bağlantısı, MCP sunucuları, vault anahtarları, izinler ve arşiv.")
                         .font(ts::LABEL)
                         .color(theme.text_secondary)
                         .wrap(),
@@ -924,7 +989,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El {
                     .w_full()
                     .px(12.0)
                     .py(12.0)
-                    .fill(theme.card)
+                    .fill(theme.surface)
                     .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
                     .child(settings_nav_list(s, theme)),
             );
@@ -1004,15 +1069,37 @@ mod tests {
 
     #[test]
     fn nav_providers_jumps_straight_to_providers_screen() {
-        let mut rt = Runtime::new(AppState::new(), settings_view, (1280.0, 800.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(
+            AppState::new(),
+            settings_view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
         rt.frame(1.0 / 60.0);
-        assert!(has_key(&rt, "settings-nav-saglayicilar"), "nav lists Sağlayıcılar");
-        assert!(!has_key(&rt, "settings-open-providers"), "no intermediate providers card button");
-        assert!(!has_key(&rt, "settings-providers"), "no providers pane card");
+        assert!(
+            has_key(&rt, "settings-nav-saglayicilar"),
+            "nav lists Sağlayıcılar"
+        );
+        assert!(
+            !has_key(&rt, "settings-open-providers"),
+            "no intermediate providers card button"
+        );
+        assert!(
+            !has_key(&rt, "settings-providers"),
+            "no providers pane card"
+        );
         let item = centre(&find(&rt, "settings-nav-saglayicilar"));
         click(&mut rt, item);
-        assert_eq!(rt.state.tab, RailTab::Providers, "nav jumps straight to providers screen");
-        assert_eq!(rt.state.settings_section, SettingsSection::Appearance, "providers jump leaves the settings section untouched");
+        assert_eq!(
+            rt.state.tab,
+            RailTab::Providers,
+            "nav jumps straight to providers screen"
+        );
+        assert_eq!(
+            rt.state.settings_section,
+            SettingsSection::Appearance,
+            "providers jump leaves the settings section untouched"
+        );
     }
 
     #[test]
@@ -1023,41 +1110,82 @@ mod tests {
         rt.frame(1.0 / 60.0);
         let hit = centre(&find(&rt, "settings-search-hit-0"));
         click(&mut rt, hit);
-        assert_eq!(rt.state.tab, RailTab::Providers, "search hit jumps straight to providers screen");
-        assert_eq!(rt.state.settings_section, SettingsSection::Appearance, "providers jump leaves the settings section untouched");
-        assert!(rt.state.settings_search_query.is_empty(), "hit press clears the query");
+        assert_eq!(
+            rt.state.tab,
+            RailTab::Providers,
+            "search hit jumps straight to providers screen"
+        );
+        assert_eq!(
+            rt.state.settings_section,
+            SettingsSection::Appearance,
+            "providers jump leaves the settings section untouched"
+        );
+        assert!(
+            rt.state.settings_search_query.is_empty(),
+            "hit press clears the query"
+        );
     }
 
     #[test]
     fn nav_item_switches_pane() {
-        let mut rt = Runtime::new(AppState::new(), settings_view, (1280.0, 800.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(
+            AppState::new(),
+            settings_view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
         rt.frame(1.0 / 60.0);
-        assert!(has_key(&rt, "settings-appearance"), "default pane is Görünüm");
+        assert!(
+            has_key(&rt, "settings-appearance"),
+            "default pane is Görünüm"
+        );
         let item = centre(&find(&rt, "settings-nav-vault"));
         click(&mut rt, item);
         assert_eq!(rt.state.settings_section, SettingsSection::Vault);
         for _ in 0..30 {
             rt.frame(1.0 / 60.0);
         }
-        assert!(has_key(&rt, "settings-vault"), "vault pane renders after nav press");
+        assert!(
+            has_key(&rt, "settings-vault"),
+            "vault pane renders after nav press"
+        );
         assert!(!has_key(&rt, "settings-appearance"), "previous pane leaves");
     }
 
     #[test]
     fn settings_search_hits_match_labels_tr() {
         let hits = settings_search_hits("tema");
-        assert!(hits.iter().any(|(sec, _)| *sec == SettingsSection::Appearance), "tema -> Görünüm");
+        assert!(
+            hits.iter()
+                .any(|(sec, _)| *sec == SettingsSection::Appearance),
+            "tema -> Görünüm"
+        );
         let hits = settings_search_hits("VAULT");
-        assert!(hits.iter().any(|(sec, _)| *sec == SettingsSection::Vault), "vault -> Vault");
+        assert!(
+            hits.iter().any(|(sec, _)| *sec == SettingsSection::Vault),
+            "vault -> Vault"
+        );
         let hits = settings_search_hits("GÖRÜNÜM");
-        assert!(hits.iter().any(|(sec, _)| *sec == SettingsSection::Appearance), "Turkish fold finds Görünüm");
-        assert!(settings_search_hits("").is_empty(), "empty query hides results");
+        assert!(
+            hits.iter()
+                .any(|(sec, _)| *sec == SettingsSection::Appearance),
+            "Turkish fold finds Görünüm"
+        );
+        assert!(
+            settings_search_hits("").is_empty(),
+            "empty query hides results"
+        );
         assert!(settings_search_hits("zzz").is_empty(), "no label matches");
     }
 
     #[test]
     fn appearance_pane_lists_rune_pref_switches() {
-        let mut rt = Runtime::new(AppState::new(), settings_view, (1280.0, 800.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(
+            AppState::new(),
+            settings_view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
         rt.frame(1.0 / 60.0);
         for key in [
             "settings-avatar-motion",
@@ -1076,12 +1204,26 @@ mod tests {
 
     #[test]
     fn dead_appearance_switches_are_removed() {
-        let mut rt = Runtime::new(AppState::new(), settings_view, (1280.0, 800.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(
+            AppState::new(),
+            settings_view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
         rt.frame(1.0 / 60.0);
-        assert!(!has_key(&rt, "settings-mobile-preview"), "dead mobile-preview switch");
-        assert!(!has_key(&rt, "settings-compaction"), "dead compaction switch");
+        assert!(
+            !has_key(&rt, "settings-mobile-preview"),
+            "dead mobile-preview switch"
+        );
+        assert!(
+            !has_key(&rt, "settings-compaction"),
+            "dead compaction switch"
+        );
         // The live appearance controls stay.
-        assert!(has_key(&rt, "settings-avatar-motion"), "avatar motion switch stays");
+        assert!(
+            has_key(&rt, "settings-avatar-motion"),
+            "avatar motion switch stays"
+        );
         assert!(has_key(&rt, "settings-appearance"), "appearance card stays");
     }
 
@@ -1094,7 +1236,10 @@ mod tests {
         let mut rt = Runtime::new(s, settings_view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(1.0 / 60.0);
         assert!(has_key(&rt, "settings-shortcuts"), "shortcuts card renders");
-        assert!(has_key(&rt, "settings-shortcut-0"), "first shortcut row renders");
+        assert!(
+            has_key(&rt, "settings-shortcut-0"),
+            "first shortcut row renders"
+        );
 
         // Source pin: every token of the palette informational hint is
         // covered by a settings row (the Alt compound expands to two).
@@ -1105,8 +1250,14 @@ mod tests {
         let chords: Vec<&str> = rows.iter().map(|(chord, _)| *chord).collect();
         for token in hint.split(" · ") {
             if token == "Alt+Yukarı/Aşağı" {
-                assert!(chords.contains(&"Alt+Yukarı"), "Alt+Yukarı row for token {token}");
-                assert!(chords.contains(&"Alt+Aşağı"), "Alt+Aşağı row for token {token}");
+                assert!(
+                    chords.contains(&"Alt+Yukarı"),
+                    "Alt+Yukarı row for token {token}"
+                );
+                assert!(
+                    chords.contains(&"Alt+Aşağı"),
+                    "Alt+Aşağı row for token {token}"
+                );
             } else {
                 assert!(chords.contains(&token), "row for palette token {token}");
             }
@@ -1130,4 +1281,3 @@ mod tests {
         assert_eq!(rt.state.tab, RailTab::Settings, "back returns to Settings");
     }
 }
-

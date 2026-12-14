@@ -1,12 +1,13 @@
 //! Public turn entry points (`run_turn`/`start_turn`), per-bot lock acquisition,
 //! and turn preparation.
 
-use std::sync::{Arc, Mutex};
-use kumo_proto::{BotProfile, EventKind, MessageRole, SendMessageResponse};
-use uuid::Uuid;
-use kumo_store::{NewMessage, StoreError};
-use super::{AgentError, AgentLoop, AgentResult, CancelToken, TurnContext, ActiveTurnGuard};
+use super::control::{apply_route_overlay, route_is_stale};
 use super::support::estimate_tokens;
+use super::{ActiveTurnGuard, AgentError, AgentLoop, AgentResult, CancelToken, TurnContext};
+use kumo_proto::{BotProfile, EventKind, MessageRole, SendMessageResponse};
+use kumo_store::{NewMessage, StoreError};
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
 
 impl AgentLoop {
     /// Runs a complete user turn to completion and returns `SendMessageResponse`.
@@ -30,24 +31,29 @@ impl AgentLoop {
 
         let (bot, user_msg_id, turn_id, cancel) = self.prepare_turn(bot_id, user_text, &[]).await?;
 
+        let bot_mode = bot.computer.mode;
         let _active_guard = ActiveTurnGuard {
             bot_id: bot_id.to_string(),
             turn_id: turn_id.clone(),
             active_cancels: Arc::clone(&self.inner.active_cancels),
         };
 
-        self.execute_turn_loop(
-            TurnContext {
-                bot_id: bot_id.to_string(),
-                bot,
-                turn_id: turn_id.clone(),
-                delegation_depth,
-                cancel,
-                route_switches: Arc::new(Mutex::new(0)),
-            },
-            user_text,
-        )
-        .await?;
+        let result = self
+            .execute_turn_loop(
+                TurnContext {
+                    bot_id: bot_id.to_string(),
+                    bot,
+                    turn_id: turn_id.clone(),
+                    delegation_depth,
+                    cancel,
+                    route_switches: Arc::new(Mutex::new(0)),
+                },
+                user_text,
+            )
+            .await;
+        drop(_active_guard);
+        self.notify_computer_turn_finished(bot_id, bot_mode).await;
+        result?;
 
         Ok(SendMessageResponse {
             bot_id: bot_id.to_string(),
@@ -84,7 +90,8 @@ impl AgentLoop {
         user_text: &str,
         attachment_ids: &[String],
     ) -> AgentResult<SendMessageResponse> {
-        self.start_turn_inner(bot_id, user_text, attachment_ids).await
+        self.start_turn_inner(bot_id, user_text, attachment_ids)
+            .await
     }
 
     async fn start_turn_inner(
@@ -118,6 +125,7 @@ impl AgentLoop {
                     return;
                 }
             };
+            let bot_mode = bot.computer.mode;
             let _active_guard = ActiveTurnGuard {
                 bot_id: bot_owned.clone(),
                 turn_id: turn_id_owned.clone(),
@@ -151,6 +159,10 @@ impl AgentLoop {
                         .await;
                 }
             }
+            drop(_active_guard);
+            agent
+                .notify_computer_turn_finished(&bot_owned, bot_mode)
+                .await;
             drop(seq_guard);
         });
 
@@ -208,11 +220,27 @@ impl AgentLoop {
             .ok_or_else(|| AgentError::BotNotFound(bot_id.to_string()))?;
 
         // A stored bot route (written by `switch_model` in an earlier turn
-        // of this bot's chat, or by the host exhaustion reroute below) wins over
-        // the persisted profile.
-        if let Some(route) = self.bot_route(bot_id) {
-            if route.id == bot.id {
-                bot = route;
+        // of this bot's chat, or by the host exhaustion reroute below) wins
+        // over the persisted profile only while the persisted routing fields
+        // still match the pre-switch provenance snapshot the route was
+        // recorded against (`route_is_stale` compares DB vs provenance,
+        // never DB vs the route's mutated model).
+        //
+        // A route is a routing-field replacement, not a whole-profile
+        // snapshot: it is applied through `apply_route_overlay`, so every
+        // other field (notably `computer`, which the writers copy verbatim
+        // from an older turn) always comes from the freshly loaded DB profile.
+        // Staleness is a routing fingerprint against provenance, not a
+        // timestamp alone: a newer DB stamp whose routing fields still equal
+        // the provenance is a non-routing write (settings-only `update_bot`,
+        // computer mode, appearance, name — compaction no longer bumps the
+        // stamp at all) and must keep the user's model choice alive, with
+        // settings merged from the DB.
+        if let Some(route) = self.bot_route_entry(bot_id) {
+            if route_is_stale(&bot, &route) {
+                self.clear_bot_route(bot_id);
+            } else {
+                apply_route_overlay(&mut bot, &route.profile);
             }
         }
         bot = self.host_reroute_if_exhausted(bot_id, bot).await;
@@ -221,8 +249,8 @@ impl AgentLoop {
         // and still be unbound, otherwise the send fails cleanly.
         if !attachment_ids.is_empty() {
             let found = self.inner.db.get_attachments(attachment_ids).await?;
-            let all_unbound = found.len() == attachment_ids.len()
-                && found.iter().all(|a| a.message_id.is_none());
+            let all_unbound =
+                found.len() == attachment_ids.len() && found.iter().all(|a| a.message_id.is_none());
             if !all_unbound {
                 return Err(StoreError::Validation(
                     "attachment ids must reference existing unbound uploads".into(),

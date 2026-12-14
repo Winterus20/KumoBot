@@ -48,7 +48,9 @@ impl AppState {
     /// the follow spring eases the look back to rest on later ticks
     /// (the settling bot stays a tick target until it rests).
     fn sync_avatar_hover(&mut self) {
-        let Some(id) = self.avatar_hover_bot.clone() else { return };
+        let Some(id) = self.avatar_hover_bot.clone() else {
+            return;
+        };
         let keep = match (self.pointer_window, self.avatar_boxes.get(&id).copied()) {
             (Some((x, y)), Some((left, top, w, h))) => {
                 let m = 8.0;
@@ -106,7 +108,8 @@ impl AppState {
             // frame already renders Done.
             let prev_state = self.avatar_last_state.get(&bot_id).copied();
             let effective_state = if avatar_done_pulse(prev_state, computed) {
-                self.avatar_done_until.insert(bot_id.clone(), now_secs + 4.0);
+                self.avatar_done_until
+                    .insert(bot_id.clone(), now_secs + 4.0);
                 self.bots
                     .iter()
                     .find(|b| b.id == bot_id)
@@ -114,7 +117,8 @@ impl AppState {
             } else {
                 computed
             };
-            self.avatar_last_state.insert(bot_id.clone(), effective_state);
+            self.avatar_last_state
+                .insert(bot_id.clone(), effective_state);
             let (body_id, mood) = match self.bots.iter().find(|b| b.id == bot_id) {
                 Some(bot) => {
                     let body_id = if bot.appearance.body_id.is_empty() {
@@ -150,10 +154,9 @@ impl AppState {
             // springs settle at rest instead of snapping over.
             let follows_pointer = !reduced
                 && self.rune_prefs.avatar_gaze_enabled
-                && (self.avatar_hover_bot.as_deref() == Some(bot_id.as_str())
-                    || appearance_follow);
-            live.idle_rest = effective_state == crate::avatar::motion::AvatarState::Idle
-                && !follows_pointer;
+                && (self.avatar_hover_bot.as_deref() == Some(bot_id.as_str()) || appearance_follow);
+            live.idle_rest =
+                effective_state == crate::avatar::motion::AvatarState::Idle && !follows_pointer;
             live.note_follow(follows_pointer, now_secs);
             live.pop_at = self.avatar_pop_at.get(&bot_id).copied();
             if follows_pointer {
@@ -192,6 +195,15 @@ impl AppState {
             self.live_avatars.insert(bot_id, live);
             any_changed = any_changed || changed;
         }
+        // Computer session/frame polls ride this same poll tick
+        // (state/computer.rs): the İş panel's visibility and the
+        // server cadences gate inside, so a hidden panel never
+        // captures and a stopped poll never spins.
+        self.tick_computer(now_secs);
+        // The bot panel's audit list rides it too (only while the Bot
+        // tab is open): the decisions a turn just made appear without
+        // the user pressing Yenile.
+        self.tick_computer_audit(now_secs);
         // While an avatar is hovered the frame loop stays awake
         // (MausBot wakes its mascot on hover): blink/breath need
         // frames even with the pointer still.
@@ -227,6 +239,7 @@ mod tests {
                 mood: None,
                 image_data_url: None,
             },
+            computer: Default::default(),
             created_at: "2026-12-09T09:00:00".to_string(),
             updated_at: "2026-12-09T09:12:00".to_string(),
         });

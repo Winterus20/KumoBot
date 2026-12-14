@@ -122,8 +122,7 @@ pub(super) fn rune_prefs_value(
     );
     map.insert(
         "sidebar_width".to_string(),
-        serde_json::Number::from_f64(f64::from(sidebar_width))
-            .map_or(Value::Null, Value::Number),
+        serde_json::Number::from_f64(f64::from(sidebar_width)).map_or(Value::Null, Value::Number),
     );
     map.insert(
         "approval_mode_auto".to_string(),
@@ -141,9 +140,8 @@ pub(super) fn parse_rune_prefs(raw: &str) -> Option<ParsedRunePrefs> {
     else {
         return None;
     };
-    let bool_or = |key: &str, fallback: bool| {
-        map.get(key).and_then(|v| v.as_bool()).unwrap_or(fallback)
-    };
+    let bool_or =
+        |key: &str, fallback: bool| map.get(key).and_then(|v| v.as_bool()).unwrap_or(fallback);
     let defaults = RunePrefs::default();
     let width_or = |key: &str| {
         map.get(key)
@@ -153,18 +151,9 @@ pub(super) fn parse_rune_prefs(raw: &str) -> Option<ParsedRunePrefs> {
     };
     Some(ParsedRunePrefs {
         prefs: RunePrefs {
-            default_open_thinking: bool_or(
-                "default_open_thinking",
-                defaults.default_open_thinking,
-            ),
-            default_open_approval: bool_or(
-                "default_open_approval",
-                defaults.default_open_approval,
-            ),
-            avatar_gaze_enabled: bool_or(
-                "avatar_gaze_enabled",
-                defaults.avatar_gaze_enabled,
-            ),
+            default_open_thinking: bool_or("default_open_thinking", defaults.default_open_thinking),
+            default_open_approval: bool_or("default_open_approval", defaults.default_open_approval),
+            avatar_gaze_enabled: bool_or("avatar_gaze_enabled", defaults.avatar_gaze_enabled),
             chat_stick_bottom: bool_or("chat_stick_bottom", defaults.chat_stick_bottom),
             send_shortcut_ctrl_enter: bool_or(
                 "send_shortcut_ctrl_enter",
@@ -182,9 +171,7 @@ pub(super) fn parse_rune_prefs(raw: &str) -> Option<ParsedRunePrefs> {
             .filter(|u| !u.is_empty()),
         right_panel_width: width_or("right_panel_width"),
         sidebar_width: width_or("sidebar_width"),
-        approval_mode_auto: map
-            .get("approval_mode_auto")
-            .and_then(|v| v.as_bool()),
+        approval_mode_auto: map.get("approval_mode_auto").and_then(|v| v.as_bool()),
     })
 }
 
@@ -339,6 +326,12 @@ impl AppState {
             vault_saving: false,
             vault_loading: false,
             vault_delete_confirm: None,
+            tool_policies: Vec::new(),
+            tool_policies_bot: None,
+            tool_policies_loading: false,
+            tool_policies_error: None,
+            tool_policies_note: None,
+            tool_policies_revoking: None,
             provider_vault_delete_confirm: None,
             providers: Vec::new(),
             providers_loading: false,
@@ -350,6 +343,8 @@ impl AppState {
             providers_selected: None,
             providers_install_output_open: HashSet::new(),
             provider_logout_confirm: None,
+            provider_uninstall_confirm: None,
+            last_turn_usage: HashMap::new(),
             provider_busy: HashMap::new(),
             provider_errors: HashMap::new(),
             provider_test_results: HashMap::new(),
@@ -389,6 +384,25 @@ impl AppState {
             bot_delete_inflight: false,
             archived_delete_confirm: None,
             archived_error: None,
+            computer_sessions: HashMap::new(),
+            computer_loading: HashSet::new(),
+            computer_stopping: HashSet::new(),
+            computer_action_error: HashMap::new(),
+            computer_pending_takeover: HashMap::new(),
+            computer_frames: HashMap::new(),
+            computer_frame_meta: HashMap::new(),
+            computer_frame_errors: HashMap::new(),
+            computer_driver_reason: HashMap::new(),
+            computer_frame_poll_stopped: HashSet::new(),
+            computer_last_session_poll: HashMap::new(),
+            computer_last_frame_poll: HashMap::new(),
+            computer_frame_in_flight: HashSet::new(),
+            computer_audit: Vec::new(),
+            computer_audit_bot: None,
+            computer_audit_loading: false,
+            computer_audit_error: None,
+            computer_audit_last_poll: 0.0,
+            computer_image_cache: None,
         }
     }
 
@@ -421,9 +435,7 @@ impl AppState {
     /// stamp belongs to a different bot). Never negative.
     pub fn busy_elapsed_secs(&self, bot_id: &str) -> Option<f64> {
         match &self.busy_since {
-            Some((id, _, since)) if id == bot_id => {
-                Some((self.last_poll_secs - *since).max(0.0))
-            }
+            Some((id, _, since)) if id == bot_id => Some((self.last_poll_secs - *since).max(0.0)),
             _ => None,
         }
     }
@@ -433,9 +445,9 @@ impl AppState {
     /// (reduced-motion) frame loop still commits when the displayed
     /// counter rolls over to the next whole second.
     pub fn busy_displayed_second(&self) -> Option<u64> {
-        self.busy_since.as_ref().map(|(_, _, since)| {
-            (self.last_poll_secs - *since).max(0.0) as u64
-        })
+        self.busy_since
+            .as_ref()
+            .map(|(_, _, since)| (self.last_poll_secs - *since).max(0.0) as u64)
     }
 
     /// Stamp `bot_id`'s busy-turn clock at the current poll second with
@@ -507,9 +519,7 @@ impl AppState {
         let matches = match &self.busy_since {
             Some((id, stamped, _)) => {
                 id == bot_id
-                    && (turn_id.is_none()
-                        || stamped.is_none()
-                        || stamped.as_deref() == turn_id)
+                    && (turn_id.is_none() || stamped.is_none() || stamped.as_deref() == turn_id)
             }
             None => false,
         };
@@ -928,10 +938,18 @@ impl AppState {
         if let Some(a) = self.parked_attachments.remove(bot_id) {
             self.draft_attachments = a;
         }
-        self.avatar_pop_at.insert(bot_id.to_string(), self.last_poll_secs);
+        self.avatar_pop_at
+            .insert(bot_id.to_string(), self.last_poll_secs);
         self.sync_appearance_draft();
         self.sync_bot_edit();
         self.rebuild_timeline();
+        // Settings > İzinler lists the selected bot's grants: switching bots
+        // while that pane is open re-fetches instead of showing the old
+        // bot's rows under the new name.
+        if self.settings_section == SettingsSection::Permissions {
+            let force = self.tool_policies_bot.as_deref() != Some(bot_id);
+            self.request_tool_policies_load(force);
+        }
         self.send_command(UiCommand::LoadBotMessages {
             bot_id: bot_id.to_string(),
         });
@@ -985,10 +1003,8 @@ mod tests {
 
     #[test]
     fn rune_prefs_file_roundtrip_via_temp_file() {
-        let path = std::env::temp_dir().join(format!(
-            "kumo-rune-prefs-test-{}.json",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("kumo-rune-prefs-test-{}.json", std::process::id()));
         let body = rune_prefs_value(
             &RunePrefs::default(),
             ThemePref::Light,
@@ -1044,7 +1060,10 @@ mod tests {
         assert!(!s.persist_rune_prefs_if_changed(), "clean after load");
         s.set_chat_stick_bottom(false);
         assert!(!s.rune_prefs.chat_stick_bottom);
-        assert!(!s.persist_rune_prefs_if_changed(), "setter already persisted");
+        assert!(
+            !s.persist_rune_prefs_if_changed(),
+            "setter already persisted"
+        );
         // A drift that bypassed the setters (composer segment, panel
         // keyboard step) is caught by the poll safety net — but not
         // while a drag is in flight.

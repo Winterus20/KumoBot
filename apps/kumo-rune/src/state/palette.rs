@@ -62,9 +62,7 @@ impl AppState {
         items.push(PaletteItem {
             label: SHORTCUTS_LABEL.to_string(),
             hint: "Ctrl+K · Ctrl+1-9 · Alt+Yukarı/Aşağı · Ctrl+/".to_string(),
-            action: PaletteAction::SwitchBot(
-                self.selected_bot.clone().unwrap_or_default(),
-            ),
+            action: PaletteAction::SwitchBot(self.selected_bot.clone().unwrap_or_default()),
         });
         for (idx, b) in self.bots.iter().enumerate() {
             // The first nine bots also answer to Ctrl+1..9 (root_view):
@@ -86,8 +84,8 @@ impl AppState {
             .selected_bot
             .as_deref()
             .and_then(|id| self.bots.iter().position(|b| b.id == id));
-        if let Some(prev) = Self::adjacent_bot_index(current, self.bots.len(), false)
-            .and_then(|i| self.bots.get(i))
+        if let Some(prev) =
+            Self::adjacent_bot_index(current, self.bots.len(), false).and_then(|i| self.bots.get(i))
         {
             items.push(PaletteItem {
                 label: format!("Önceki bota git: {}", prev.name),
@@ -95,8 +93,8 @@ impl AppState {
                 action: PaletteAction::SwitchBot(prev.id.clone()),
             });
         }
-        if let Some(next) = Self::adjacent_bot_index(current, self.bots.len(), true)
-            .and_then(|i| self.bots.get(i))
+        if let Some(next) =
+            Self::adjacent_bot_index(current, self.bots.len(), true).and_then(|i| self.bots.get(i))
         {
             items.push(PaletteItem {
                 label: format!("Sonraki bota git: {}", next.name),
@@ -276,7 +274,6 @@ impl AppState {
             PaletteAction::SwitchBot(id) => self.select_bot(&id),
             PaletteAction::NewChat => {
                 self.tab = RailTab::Chat;
-                
             }
             PaletteAction::ToggleRightPanel => self.right_panel_open = !self.right_panel_open,
             PaletteAction::OpenBotPanel => {

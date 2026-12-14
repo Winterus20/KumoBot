@@ -242,6 +242,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             latest_cli_version: None,
             update_available: false,
             update_command: None,
+            uninstall_command: None,
             install_state: ProviderInstallState::default(),
         },
         ProviderCatalogEntry {
@@ -265,6 +266,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             latest_cli_version: None,
             update_available: false,
             update_command: None,
+            uninstall_command: None,
             install_state: ProviderInstallState::default(),
         },
         ProviderCatalogEntry {
@@ -291,6 +293,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             latest_cli_version: None,
             update_available: false,
             update_command: None,
+            uninstall_command: None,
             install_state: ProviderInstallState::default(),
         },
         ProviderCatalogEntry {
@@ -314,6 +317,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             latest_cli_version: None,
             update_available: false,
             update_command: None,
+            uninstall_command: None,
             install_state: ProviderInstallState::default(),
         },
         ProviderCatalogEntry {
@@ -347,6 +351,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             latest_cli_version: None,
             update_available: false,
             update_command: None,
+            uninstall_command: None,
             install_state: ProviderInstallState::default(),
         },
         ProviderCatalogEntry {
@@ -374,6 +379,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             latest_cli_version: None,
             update_available: false,
             update_command: None,
+            uninstall_command: None,
             install_state: ProviderInstallState::default(),
         },
         ProviderCatalogEntry {
@@ -401,6 +407,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             latest_cli_version: None,
             update_available: false,
             update_command: None,
+            uninstall_command: None,
             install_state: ProviderInstallState::default(),
         },
         ProviderCatalogEntry {
@@ -433,6 +440,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             latest_cli_version: None,
             update_available: false,
             update_command: None,
+            uninstall_command: None,
             install_state: ProviderInstallState::default(),
         },
         ProviderCatalogEntry {
@@ -461,6 +469,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             latest_cli_version: None,
             update_available: false,
             update_command: None,
+            uninstall_command: None,
             install_state: ProviderInstallState::default(),
         },
         ProviderCatalogEntry {
@@ -492,6 +501,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             latest_cli_version: None,
             update_available: false,
             update_command: None,
+            uninstall_command: None,
             install_state: ProviderInstallState::default(),
         },
         ProviderCatalogEntry {
@@ -523,6 +533,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             latest_cli_version: None,
             update_available: false,
             update_command: None,
+            uninstall_command: None,
             install_state: ProviderInstallState::default(),
         },
         ProviderCatalogEntry {
@@ -555,6 +566,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             latest_cli_version: None,
             update_available: false,
             update_command: None,
+            uninstall_command: None,
             install_state: ProviderInstallState::default(),
         },
         ProviderCatalogEntry {
@@ -586,6 +598,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             latest_cli_version: None,
             update_available: false,
             update_command: None,
+            uninstall_command: None,
             install_state: ProviderInstallState::default(),
         },
         ProviderCatalogEntry {
@@ -622,6 +635,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             latest_cli_version: None,
             update_available: false,
             update_command: None,
+            uninstall_command: None,
             install_state: ProviderInstallState::default(),
         },
         ProviderCatalogEntry {
@@ -654,6 +668,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             latest_cli_version: None,
             update_available: false,
             update_command: None,
+            uninstall_command: None,
             install_state: ProviderInstallState::default(),
         },
         ProviderCatalogEntry {
@@ -687,6 +702,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             latest_cli_version: None,
             update_available: false,
             update_command: None,
+            uninstall_command: None,
             install_state: ProviderInstallState::default(),
         },
         ProviderCatalogEntry {
@@ -727,6 +743,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             latest_cli_version: None,
             update_available: false,
             update_command: None,
+            uninstall_command: None,
             install_state: ProviderInstallState::default(),
         },
         ProviderCatalogEntry {
@@ -769,6 +786,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             latest_cli_version: None,
             update_available: false,
             update_command: None,
+            uninstall_command: None,
             install_state: ProviderInstallState::default(),
         },
         ProviderCatalogEntry {
@@ -806,6 +824,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             latest_cli_version: None,
             update_available: false,
             update_command: None,
+            uninstall_command: None,
             install_state: ProviderInstallState::default(),
         },
     ];
@@ -1075,6 +1094,7 @@ mod windows_gate_tests {
             latest_cli_version: None,
             update_available: false,
             update_command: None,
+            uninstall_command: None,
             install_state: ProviderInstallState::default(),
         }
     }

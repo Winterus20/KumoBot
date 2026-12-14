@@ -4,4 +4,16 @@ import type { ApprovalDecision } from "./ApprovalDecision";
 /**
  * Request payload to approve or deny a pending approval gate.
  */
-export type DecideApprovalRequest = { decision: ApprovalDecision, decided_by: string, reason: string | null, };
+export type DecideApprovalRequest = { decision: ApprovalDecision, decided_by: string, 
+/**
+ * Free-text note for the audit trail. Informational only: this string
+ * never authorizes a durable grant, no matter what it contains. Always
+ * requests are carried by the `always` field alone.
+ */
+reason: string | null, 
+/**
+ * Explicit "allow always" request: the only wire signal that may create
+ * a durable tool policy. Defaults to `false` (approve once) so older
+ * clients keep their one-time semantics.
+ */
+always: boolean, };

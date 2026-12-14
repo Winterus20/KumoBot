@@ -5,9 +5,12 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use copilot_sdk::types::{CreateSessionOptions, MessageOptions, SystemMessageConfig};
-use copilot_sdk::Client;
-use kumo_proto::BotProfile;
+use copilot_sdk::types::{
+    CreateSessionOptions, McpServerConfig as CopilotMcpServerConfig, McpStdioServerConfig,
+    MessageOptions, SystemMessageConfig,
+};
+use copilot_sdk::{Client, IndexMap};
+use kumo_proto::{BotProfile, ComputerConfig, McpServerConfig, McpServerSummary};
 use tokio::sync::{mpsc, Notify};
 use tracing::{debug, warn};
 
@@ -117,11 +120,78 @@ pub(super) fn completion_error(
 /// as deltas. `None` means the final content does not extend what was
 /// streamed (for example a delta was skipped after a subscription lag),
 /// so resending it would duplicate text the caller already has.
-pub(super) fn unsent_final_suffix<'a>(
-    final_content: &'a str,
-    streamed: &str,
-) -> Option<&'a str> {
+pub(super) fn unsent_final_suffix<'a>(final_content: &'a str, streamed: &str) -> Option<&'a str> {
     final_content.strip_prefix(streamed)
+}
+
+/// The Copilot session MCP servers a bot's computer config may receive:
+/// the shared scope rule
+/// (`crate::mcp_scope::scope_mcp_configs_for_external`, Major-3 + B1)
+/// — enabled general-purpose servers in every mode, plus enabled
+/// `browser-`/`computer-` surface servers only while `mode` is not Off,
+/// their id is named in `computer.mcp_servers`, and their tools are actually
+/// observable — converted to the SDK's stdio shape.
+///
+/// The tool-level rule (B1) is part of the same call: a server that
+/// advertises a code-executing tool is dropped, and a computer-surface server
+/// whose `tools/list` Kumo could not observe is dropped as well (fail-closed
+/// — the SDK spawns the server itself, so nothing of Kumo's would ever refuse
+/// the tool). `discovered` is the MCP manager's `list_servers()` view;
+/// general-purpose servers keep the previous not-yet-discovered behaviour.
+///
+/// The `computer-` driver rides the relay: the manager pre-rewrites its
+/// candidate config to the `kumod computer-proxy` shape before this call,
+/// and the relay-free scope keeps that shape (verified, unrewritten) —
+/// the proxy filters the driver's `tools/list` and re-gates calls, so the
+/// forbidden-tool drop does not apply to it. A *direct* driver config
+/// reaching this function without the proxy shape is dropped.
+///
+/// Keying (F19): the SDK consumes `Map<String, McpServerConfig>` and its
+/// stdio config carries no display-name field, so the map key is the only
+/// identity the runtime sees. The key is therefore always the server
+/// **id** — never the display name, which two distinct servers may share
+/// and which previously made one of them silently overwrite the other.
+/// Candidates with a blank id or a blank command cannot be launched and
+/// are dropped (a blank id is not addressable either).
+///
+/// A repeated id cannot become two entries: the **first** occurrence wins
+/// (production candidates arrive id-sorted, see `mcp_scope`), later
+/// duplicates are ignored with a `WARN` instead of overwriting the entry.
+///
+/// The runtime's own ambient (user/workspace) MCP discovery is untouched:
+/// this only governs the Kumo-configured servers handed to the session.
+pub(super) fn scoped_copilot_mcp_servers(
+    computer: &ComputerConfig,
+    candidates: &[McpServerConfig],
+    discovered: &[McpServerSummary],
+) -> IndexMap<String, CopilotMcpServerConfig> {
+    let scoped =
+        crate::mcp_scope::scope_mcp_configs_with_forbidden_tools(computer, candidates, discovered);
+    let mut servers = IndexMap::new();
+    for config in scoped {
+        let key = config.id.trim();
+        if key.is_empty() || config.command.trim().is_empty() {
+            continue;
+        }
+        if servers.contains_key(key) {
+            warn!(
+                server_id = key,
+                "Duplicate Copilot MCP server id; keeping the first configuration and ignoring the later one"
+            );
+            continue;
+        }
+        let key = key.to_string();
+        servers.insert(
+            key,
+            CopilotMcpServerConfig::Stdio(McpStdioServerConfig {
+                command: config.command,
+                args: config.args,
+                env: config.env.into_iter().collect(),
+                ..Default::default()
+            }),
+        );
+    }
+    servers
 }
 
 impl CopilotSdkManager {
@@ -133,11 +203,59 @@ impl CopilotSdkManager {
         working_dir: Option<&Path>,
         tx: mpsc::Sender<ExternalAgentEvent>,
     ) -> ExternalResult<()> {
+        // Fail-closed default: no Kumo-configured MCP servers are handed
+        // to the session. Callers that hold the daemon's MCP configs use
+        // `run_turn_with_mcp_configs`, where per-bot scoping applies.
+        self.run_turn_inner(bot, kumo_bot_id, prompt, working_dir, IndexMap::new(), tx)
+            .await
+    }
+
+    /// Like `run_turn`, but the session also receives the Kumo MCP servers
+    /// this bot's computer config allows (see `scoped_copilot_mcp_servers`):
+    /// enabled general-purpose servers in every mode, plus only the enabled
+    /// `browser-`/`computer-` surface servers named in
+    /// `computer.mcp_servers` while the mode is on and whose tools the
+    /// manager could actually observe. `mcp_candidates` is the daemon's
+    /// configured server set and `mcp_discovered` its `list_servers()` view;
+    /// enabled/mode/allowlist/tool filtering happens here, so the full set
+    /// may be passed.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_turn_with_mcp_configs(
+        &self,
+        bot: &BotProfile,
+        kumo_bot_id: &str,
+        prompt: &str,
+        working_dir: Option<&Path>,
+        mcp_candidates: &[McpServerConfig],
+        mcp_discovered: &[McpServerSummary],
+        tx: mpsc::Sender<ExternalAgentEvent>,
+    ) -> ExternalResult<()> {
+        let mcp_servers = scoped_copilot_mcp_servers(&bot.computer, mcp_candidates, mcp_discovered);
+        self.run_turn_inner(bot, kumo_bot_id, prompt, working_dir, mcp_servers, tx)
+            .await
+    }
+
+    async fn run_turn_inner(
+        &self,
+        bot: &BotProfile,
+        kumo_bot_id: &str,
+        prompt: &str,
+        working_dir: Option<&Path>,
+        mcp_servers: IndexMap<String, CopilotMcpServerConfig>,
+        tx: mpsc::Sender<ExternalAgentEvent>,
+    ) -> ExternalResult<()> {
         let client = self.ensure_client().await?;
         let requested_model = requested_model(bot);
         // Shared across attempts: a retry is only safe while the first attempt has
         // not pushed anything to the caller yet, otherwise output would duplicate.
         let produced = Arc::new(AtomicBool::new(false));
+
+        // KumoBot-tools-first priority rides the user prompt tail (never the
+        // appended system message) so both Copilot entry points share the
+        // ACP path's single text source; idempotent against a prompt the
+        // caller already prioritised.
+        let prompt_owned = crate::manager::with_kumo_tool_priority(prompt);
+        let prompt = prompt_owned.as_str();
 
         let first = self
             .run_sdk_turn(
@@ -148,6 +266,7 @@ impl CopilotSdkManager {
                 working_dir,
                 tx.clone(),
                 requested_model.clone(),
+                &mcp_servers,
                 Arc::clone(&produced),
             )
             .await;
@@ -171,6 +290,7 @@ impl CopilotSdkManager {
                     working_dir,
                     tx,
                     None,
+                    &mcp_servers,
                     produced,
                 )
                 .await
@@ -188,6 +308,7 @@ impl CopilotSdkManager {
         working_dir: Option<&Path>,
         tx: mpsc::Sender<ExternalAgentEvent>,
         model: Option<String>,
+        mcp_servers: &IndexMap<String, CopilotMcpServerConfig>,
         produced: Arc<AtomicBool>,
     ) -> ExternalResult<()> {
         let cancel_notify = Arc::new(Notify::new());
@@ -195,6 +316,8 @@ impl CopilotSdkManager {
         let perm_handler = Arc::new(KumoCopilotPermissionHandler {
             approval_gate: self.approval_gate.clone(),
             bot_id: bot.id.clone(),
+            permission_level: bot.computer.permission_level,
+            db: self.db.clone(),
             timeout: COPILOT_APPROVAL_TIMEOUT,
             event_tx: Some(tx.clone()),
             cancel_notify: Arc::clone(&cancel_notify),
@@ -230,6 +353,15 @@ impl CopilotSdkManager {
         {
             let effort_str = effort.to_string();
             cfg = cfg.with_inference(move |inf| inf.with_reasoning_effort(effort_str));
+        }
+
+        // Only explicitly scoped Kumo MCP servers (see
+        // `scoped_copilot_mcp_servers`) are handed to the session; an
+        // empty set leaves the SDK field unset, so no Kumo-configured
+        // server reaches this bot's session.
+        if !mcp_servers.is_empty() {
+            let servers = mcp_servers.clone();
+            cfg = cfg.with_mcp(|mcp| mcp.with_servers(servers));
         }
 
         let session = Arc::new(client.create_session(cfg).await.map_err(|e| {
@@ -400,8 +532,9 @@ impl CopilotSdkManager {
                                 // turn as produced: a model-availability
                                 // retry stays safe.
                                 if blocked {
-                                    let _ =
-                                        ev_tx.send(ExternalAgentEvent::Failed { error: text }).await;
+                                    let _ = ev_tx
+                                        .send(ExternalAgentEvent::Failed { error: text })
+                                        .await;
                                 } else {
                                     let _ = ev_tx
                                         .send(ExternalAgentEvent::Warning { message: text })

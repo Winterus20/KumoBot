@@ -4,15 +4,17 @@
 //! tests use) turns pointer moves into frames and `elements()` hands back the
 //! keyed rects the test aims at.
 
-use super::*;
 use super::timeline::{
     format_elapsed_secs, mono_preview, newest_streaming_is, streaming_phase_label,
-    synthetic_status_text, synthetic_summary, thinking_accessible,
-    thinking_accessible_with_last, thinking_default_open, thinking_label,
-    thinking_label_with_last, timeline_scroll_spec, tool_display_name,
-    tool_display_name_for, tool_status_word, worked_summary_label,
+    synthetic_status_text, synthetic_summary, thinking_accessible, thinking_accessible_with_last,
+    thinking_default_open, thinking_label, thinking_label_with_last, timeline_scroll_spec,
+    tool_display_name, tool_display_name_for, tool_status_word, worked_summary_label,
 };
+use super::*;
+use crate::computer_card::{self, ConnectionFacts};
+use crate::computer_labels::{self, button, ComputerFrameState};
 use crate::state::{FailedSend, MsgSegment, ToolLine};
+use kumo_proto::{ComputerSessionDto, ComputerTakeoverAction};
 use rune::{Cx, ElementInfo, Env, Key, KeyEvent, Mods, Runtime, ScrollSpec};
 
 /// The real chat column laid out on its own. Deliberately not the app's
@@ -22,7 +24,13 @@ use rune::{Cx, ElementInfo, Env, Key, KeyEvent, Mods, Runtime, ScrollSpec};
 fn chat_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let (win_w, _win_h) = cx.window_size();
     let narrow = win_w < 600.0;
-    let main_width = (win_w - if narrow { 56.0 } else { crate::rail::sidebar_width(s, win_w) }).max(0.0);
+    let main_width = (win_w
+        - if narrow {
+            56.0
+        } else {
+            crate::rail::sidebar_width(s, win_w)
+        })
+    .max(0.0);
     let theme = UiTheme::new(s.theme_pref.is_dark(cx.system_dark()));
     let kit = Arc::new(theme.kit());
     let safe = cx.safe_area();
@@ -30,7 +38,12 @@ fn chat_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 }
 
 fn runtime() -> Runtime<AppState> {
-    let mut rt = Runtime::new(AppState::new(), chat_view, (1280.0, 800.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(
+        AppState::new(),
+        chat_view,
+        (1280.0, 800.0),
+        Env::new(true, 1.0),
+    );
     rt.frame(1.0 / 60.0);
     rt
 }
@@ -133,7 +146,9 @@ fn panel_header_identity_gear_and_close() {
         tick(&mut rt);
     }
     assert!(
-        !rt.elements().iter().any(|e| e.key.as_deref() == Some("right-panel")),
+        !rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("right-panel")),
         "close hides the panel"
     );
 }
@@ -141,6 +156,18 @@ fn panel_header_identity_gear_and_close() {
 #[test]
 fn try_asking_prompt_fills_the_composer() {
     let mut rt = runtime();
+    // The selected bot runs in Browser mode: the computer card reads its
+    // real settings (Mod, permission level, browser profile) under the
+    // connection rows.
+    rt.update(|s: &mut AppState, _tx| {
+        s.load_demo();
+        if let Some(b) = s.bots.iter_mut().find(|b| b.id == "bot-1") {
+            b.computer.mode = kumo_proto::ComputerMode::Browser;
+            b.computer.permission_level = kumo_proto::ComputerPermissionLevel::AskAll;
+            b.computer.browser_profile = kumo_proto::BrowserProfileKind::Real;
+        }
+    });
+    tick(&mut rt);
     open_panel(&mut rt);
     let work_tab = centre(&find(&rt, "rptab-1"));
     click(&mut rt, work_tab);
@@ -150,9 +177,605 @@ fn try_asking_prompt_fills_the_composer() {
     // Real sections mount above the activity feed.
     find(&rt, "panel-conversation");
     find(&rt, "panel-computer");
+    // The computer card's settings rows mirror the selected bot's profile.
+    // Only live nodes count: the Bot tab's own picker text is still fading
+    // out here and must not stand in for the card's rows. The expected
+    // strings come from the one dictionary, not typed here.
+    let expected = [
+        "Mod",
+        computer_labels::mode_label(kumo_proto::ComputerMode::Browser),
+        "İzin seviyesi",
+        computer_labels::permission_label(kumo_proto::ComputerPermissionLevel::AskAll),
+        "Profil",
+        computer_labels::profile_label(kumo_proto::BrowserProfileKind::Real),
+    ];
+    for expected in expected {
+        assert!(
+            live_text(&rt, expected),
+            "computer card row rendered: {expected}"
+        );
+    }
+    // Mode Off: Mod stays (reading Kapalı); the permission and profile
+    // rows leave with the mode. Exiting nodes linger in the element list
+    // while their exit spring runs (~0.34 s here), so the row asserts
+    // below count live nodes only; the settle loop still lets the tree
+    // reach its final shape.
+    rt.update(|s: &mut AppState, _tx| {
+        if let Some(b) = s.bots.iter_mut().find(|b| b.id == "bot-1") {
+            b.computer.mode = kumo_proto::ComputerMode::Off;
+        }
+    });
+    for _ in 0..40 {
+        tick(&mut rt);
+    }
+    assert!(live_text(&rt, "Kapalı"), "Mod row stays and reads Kapalı");
+    for gone in ["İzin seviyesi", "Profil"] {
+        assert!(!live_text(&rt, gone), "row leaves at mode Off: {gone}");
+    }
     let prompt = centre(&find(&rt, "right-panel-prompt-0"));
     click(&mut rt, prompt);
-    assert_eq!(rt.state.draft.text, "Son yaptığın işi özetle", "prompt prefills the composer draft");
+    assert_eq!(
+        rt.state.draft.text, "Son yaptığın işi özetle",
+        "prompt prefills the composer draft"
+    );
+}
+
+/// The card on its own, with a contract-shaped session snapshot fed
+/// the way the poll layer feeds it (Faz C). A plain fn (Rune's
+/// `Runtime` takes a fn pointer, not a closure), so the snapshot is
+/// built inside it.
+fn session_card_view(_s: &AppState, _cx: &mut Cx<AppState>) -> El {
+    let theme = UiTheme::new(false);
+    let session: ComputerSessionDto = serde_json::from_value(serde_json::json!({
+        "bot_id": "bot-1",
+        "server_id": "computer-aabbccdd",
+        "state": "bot_driving",
+        "mode": "computer",
+        "driver": { "available": true, "identity_verified": true },
+        "holder": "bot",
+        "frame": {
+            "source": "window", "width": 960, "height": 540,
+            "mime": "image/jpeg", "bytes": 12345, "fingerprint": 9,
+            "seq": 3, "captured_at": "2026-12-13T10:00:00Z", "age_ms": 120,
+        },
+    }))
+    .expect("contract-shaped session DTO parses");
+    computer_card::computer_card(
+        &theme,
+        &ConnectionFacts {
+            status: "Bağlı",
+            last_sync: "12:40",
+            daemon: "ok · uptime 30 sn",
+        },
+        None,
+        Some(&session),
+        ComputerFrameState::Live,
+        Some(120),
+        None,
+        computer_card::frame_height_for_panel(344.0, 960, 540),
+        false,
+        None,
+        None,
+        false,
+        None,
+    )
+}
+
+/// Same card, but with a hand-back flight pending: the note must name
+/// the hand-back direction, never the takeover one.
+fn handing_back_card_view(_s: &AppState, _cx: &mut Cx<AppState>) -> El {
+    let theme = UiTheme::new(false);
+    let session: ComputerSessionDto = serde_json::from_value(serde_json::json!({
+        "bot_id": "bot-1",
+        "server_id": "computer-aabbccdd",
+        "state": "user_driving",
+        "mode": "computer",
+        "driver": { "available": true, "identity_verified": true },
+        "holder": "user",
+        "frame": null,
+    }))
+    .expect("contract-shaped session DTO parses");
+    computer_card::computer_card(
+        &theme,
+        &ConnectionFacts {
+            status: "Bağlı",
+            last_sync: "12:40",
+            daemon: "ok · uptime 30 sn",
+        },
+        None,
+        Some(&session),
+        ComputerFrameState::Waiting,
+        None,
+        None,
+        computer_card::frame_height_for_panel(344.0, 960, 540),
+        false,
+        Some(ComputerTakeoverAction::HandBack),
+        None,
+        false,
+        None,
+    )
+}
+
+/// The card over poll-fed state instead of hardcoded args: the frame
+/// state, age and decoded picture all read live AppState, so a test
+/// can age the picture between frames the way a fresh poll would.
+fn poll_fed_card_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
+    let theme = UiTheme::new(false);
+    let session: ComputerSessionDto = serde_json::from_value(serde_json::json!({
+        "bot_id": "bot-1",
+        "server_id": "computer-aabbccdd",
+        "state": "bot_driving",
+        "mode": "computer",
+        "driver": { "available": true, "identity_verified": true },
+        "holder": "bot",
+        "frame": null,
+    }))
+    .expect("contract-shaped session DTO parses");
+    computer_card::computer_card(
+        &theme,
+        &ConnectionFacts {
+            status: "Bağlı",
+            last_sync: "12:40",
+            daemon: "ok · uptime 30 sn",
+        },
+        None,
+        Some(&session),
+        s.computer_frame_state("bot-1"),
+        s.computer_frame_age_ms("bot-1"),
+        s.computer_frames.get("bot-1"),
+        computer_card::frame_height_for_panel(344.0, 960, 540),
+        s.computer_frame_poll_stopped.contains("bot-1"),
+        None,
+        None,
+        s.computer_stopping.contains("bot-1"),
+        s.computer_driver_reason("bot-1"),
+    )
+}
+
+/// Off session in Computer mode: shows the passive auto-start hint
+/// instead of a manual Başlat button.
+fn off_card_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
+    let theme = UiTheme::new(false);
+    let session: ComputerSessionDto = serde_json::from_value(serde_json::json!({
+        "bot_id": "bot-1",
+        "server_id": "computer-aabbccdd",
+        "state": "off",
+        "mode": "computer",
+        "driver": { "available": true, "identity_verified": true },
+        "holder": "bot",
+        "frame": null,
+    }))
+    .expect("contract-shaped session DTO parses");
+    computer_card::computer_card(
+        &theme,
+        &ConnectionFacts {
+            status: "Bağlı",
+            last_sync: "12:40",
+            daemon: "ok · uptime 30 sn",
+        },
+        None,
+        Some(&session),
+        ComputerFrameState::Waiting,
+        None,
+        None,
+        computer_card::frame_height_for_panel(344.0, 960, 540),
+        false,
+        None,
+        None,
+        s.computer_stopping.contains("bot-1"),
+        s.computer_driver_reason("bot-1"),
+    )
+}
+
+/// Stopped session in Computer mode: draws the passive auto-start hint
+/// and no manual Yeniden başlat button.
+fn stopped_card_view(_s: &AppState, _cx: &mut Cx<AppState>) -> El {
+    let theme = UiTheme::new(false);
+    let session: ComputerSessionDto = serde_json::from_value(serde_json::json!({
+        "bot_id": "bot-1",
+        "server_id": "computer-aabbccdd",
+        "state": "stopped",
+        "mode": "computer",
+        "driver": { "available": true, "identity_verified": true },
+        "holder": "bot",
+        "frame": null,
+    }))
+    .expect("contract-shaped session DTO parses");
+    computer_card::computer_card(
+        &theme,
+        &ConnectionFacts {
+            status: "Bağlı",
+            last_sync: "12:40",
+            daemon: "ok · uptime 30 sn",
+        },
+        None,
+        Some(&session),
+        ComputerFrameState::Waiting,
+        None,
+        None,
+        computer_card::frame_height_for_panel(344.0, 960, 540),
+        false,
+        None,
+        None,
+        false,
+        None,
+    )
+}
+
+/// NoDriver session in Computer mode: draws its driver reason without
+/// a manual Başlat button.
+fn no_driver_card_view(_s: &AppState, _cx: &mut Cx<AppState>) -> El {
+    let theme = UiTheme::new(false);
+    let session: ComputerSessionDto = serde_json::from_value(serde_json::json!({
+        "bot_id": "bot-1",
+        "server_id": "computer-aabbccdd",
+        "state": "no_driver",
+        "mode": "computer",
+        "driver": {
+            "available": false, "reason": "missing_binary",
+            "detail": "cua-driver bulunamadı"
+        },
+        "holder": "bot",
+        "frame": null,
+    }))
+    .expect("contract-shaped session DTO parses");
+    computer_card::computer_card(
+        &theme,
+        &ConnectionFacts {
+            status: "Bağlı",
+            last_sync: "12:40",
+            daemon: "ok · uptime 30 sn",
+        },
+        None,
+        Some(&session),
+        ComputerFrameState::Waiting,
+        None,
+        None,
+        computer_card::frame_height_for_panel(344.0, 960, 540),
+        false,
+        None,
+        None,
+        false,
+        None,
+    )
+}
+
+/// Browser-mode session whose driver verdict is unavailable: the
+/// driver row must never draw in this mode.
+fn browser_card_view(_s: &AppState, _cx: &mut Cx<AppState>) -> El {
+    let theme = UiTheme::new(false);
+    let session: ComputerSessionDto = serde_json::from_value(serde_json::json!({
+        "bot_id": "bot-1",
+        "server_id": "computer-aabbccdd",
+        "state": "bot_driving",
+        "mode": "browser",
+        "driver": { "available": false, "reason": "not_started" },
+        "holder": "bot",
+        "frame": null,
+    }))
+    .expect("contract-shaped session DTO parses");
+    computer_card::computer_card(
+        &theme,
+        &ConnectionFacts {
+            status: "Bağlı",
+            last_sync: "12:40",
+            daemon: "ok · uptime 30 sn",
+        },
+        None,
+        Some(&session),
+        ComputerFrameState::Waiting,
+        None,
+        None,
+        computer_card::frame_height_for_panel(344.0, 960, 540),
+        false,
+        None,
+        None,
+        false,
+        None,
+    )
+}
+
+/// Mode on, no snapshot, and a landed action error: both lines draw
+/// outside the (absent) session block.
+fn missing_session_card_view(_s: &AppState, _cx: &mut Cx<AppState>) -> El {
+    let theme = UiTheme::new(false);
+    let profile = kumo_proto::BotProfile {
+        id: "bot-1".to_string(),
+        name: "Alpha".to_string(),
+        role: kumo_proto::BotRole::Primary,
+        provider: kumo_proto::ProviderKind::OpenAiCompat,
+        model: "demo".to_string(),
+        base_url: None,
+        provider_config: None,
+        system_prompt: String::new(),
+        is_primary: true,
+        enabled_plugins: Vec::new(),
+        max_delegation_depth: 1,
+        appearance: kumo_proto::BotAppearance::default(),
+        computer: kumo_proto::ComputerConfig {
+            mode: kumo_proto::ComputerMode::Computer,
+            ..Default::default()
+        },
+        created_at: "2026-12-13T09:00:00Z".to_string(),
+        updated_at: "2026-12-13T09:00:00Z".to_string(),
+    };
+    computer_card::computer_card(
+        &theme,
+        &ConnectionFacts {
+            status: "Bağlı",
+            last_sync: "12:40",
+            daemon: "ok · uptime 30 sn",
+        },
+        Some(&profile),
+        None,
+        ComputerFrameState::Waiting,
+        None,
+        None,
+        computer_card::frame_height_for_panel(344.0, 960, 540),
+        false,
+        None,
+        Some("Sürücü bulunamadı"),
+        false,
+        None,
+    )
+}
+
+#[test]
+fn frame_height_follows_the_panel_width_and_the_capture_aspect() {
+    // Default 344 pt panel: 292 pt of picture width at 16:9.
+    let h = computer_card::frame_height_for_panel(344.0, 960, 540);
+    assert!((h - 164.25).abs() < 0.01, "16:9 at panel width: {h}");
+    // A portrait capture clamps instead of growing a giant box.
+    assert_eq!(
+        computer_card::frame_height_for_panel(344.0, 540, 960),
+        260.0,
+        "portrait clamps to the ceiling"
+    );
+    // A narrow drawer clamps at the floor.
+    assert_eq!(
+        computer_card::frame_height_for_panel(200.0, 960, 540),
+        96.0,
+        "narrow panels keep a usable strip"
+    );
+    // Unknown dims fall back to 16:9.
+    let h = computer_card::frame_height_for_panel(344.0, 0, 0);
+    assert!((h - 164.25).abs() < 0.01, "unknown dims read as 16:9: {h}");
+}
+
+#[test]
+fn handing_back_flight_says_so_on_the_card() {
+    let mut rt = Runtime::new(
+        AppState::new(),
+        handing_back_card_view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(1.0 / 60.0);
+    find(&rt, "panel-computer-taking-over");
+    assert!(
+        live_text(&rt, "Ajana geri veriliyor…"),
+        "a hand-back flight is named as a hand-back"
+    );
+    assert!(!live_text(&rt, "Devralınıyor…"), "and never as a takeover");
+}
+
+#[test]
+fn off_stopped_and_no_driver_draw_no_manual_start_or_restart() {
+    for (name, view, expects_hint) in [
+        (
+            "Off",
+            off_card_view as fn(&AppState, &mut Cx<AppState>) -> El,
+            true,
+        ),
+        (
+            "Stopped",
+            stopped_card_view as fn(&AppState, &mut Cx<AppState>) -> El,
+            true,
+        ),
+        (
+            "NoDriver",
+            no_driver_card_view as fn(&AppState, &mut Cx<AppState>) -> El,
+            false,
+        ),
+    ] {
+        let mut rt = Runtime::new(AppState::new(), view, (600.0, 400.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        assert!(
+            !live(&rt, "panel-computer-start"),
+            "{name} must not draw panel-computer-start"
+        );
+        assert!(
+            !live(&rt, "panel-computer-restart"),
+            "{name} must not draw panel-computer-restart"
+        );
+        assert!(
+            !live_text(&rt, button::START),
+            "{name} must not draw Başlat"
+        );
+        assert!(
+            !live_text(&rt, button::RESTART),
+            "{name} must not draw Yeniden başlat"
+        );
+        if expects_hint {
+            find(&rt, "panel-computer-auto-start-hint");
+            assert!(
+                live_text(&rt, computer_labels::AUTO_START_HINT),
+                "{name} draws the passive auto-start hint"
+            );
+        } else {
+            find(&rt, "panel-computer-driver");
+            assert!(
+                !live(&rt, "panel-computer-auto-start-hint"),
+                "NoDriver draws the driver reason instead of auto-start hint"
+            );
+        }
+    }
+}
+
+#[test]
+fn browser_mode_never_draws_the_driver_row() {
+    let mut rt = Runtime::new(
+        AppState::new(),
+        browser_card_view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(1.0 / 60.0);
+    find(&rt, "panel-computer-session");
+    assert!(
+        !live(&rt, "panel-computer-driver"),
+        "no driver row in Browser"
+    );
+    assert!(
+        !live(&rt, "panel-computer-driver-identity"),
+        "no identity row in Browser"
+    );
+}
+
+#[test]
+fn a_missing_session_and_its_error_draw_outside_the_session_block() {
+    let mut rt = Runtime::new(
+        AppState::new(),
+        missing_session_card_view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(1.0 / 60.0);
+    find(&rt, "panel-computer-session-missing");
+    assert!(
+        live_text(&rt, computer_labels::SESSION_INFO_UNAVAILABLE_LINE),
+        "session=None with mode on says so"
+    );
+    find(&rt, "panel-computer-action-error");
+    assert!(
+        live_text(&rt, "Sürücü bulunamadı"),
+        "the action error draws with no session at all"
+    );
+    assert!(!live(&rt, "panel-computer-session"));
+}
+
+#[test]
+fn a_waiting_frame_names_its_last_204_reason_in_turkish() {
+    let mut s = AppState::new();
+    s.apply_computer_frame_loaded(
+        "bot-1".to_string(),
+        3,
+        500,
+        960,
+        540,
+        Vec::new(),
+        Some("timeout".to_string()),
+    );
+    let mut rt = Runtime::new(s, poll_fed_card_view, (600.0, 400.0), Env::new(true, 1.0));
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref().is_some_and(|t| t.contains("Zaman aşımı")) && !e.exiting),
+        "the Waiting row carries the mapped 204 reason"
+    );
+}
+
+#[test]
+fn a_session_draws_the_state_frame_and_stop_rows() {
+    let mut rt = Runtime::new(
+        AppState::new(),
+        session_card_view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(1.0 / 60.0);
+    find(&rt, "panel-computer");
+    find(&rt, "panel-computer-session");
+    find(&rt, "panel-computer-frame");
+    assert!(
+        live_text(&rt, "Bot sürüyor"),
+        "the state row names the driver"
+    );
+    assert!(live_text(&rt, "canlı"), "a fresh frame says canlı");
+    // Stop and takeover are the system-wide desktop overlay's controls
+    // (`kumod computer-overlay`): the card draws status only, so no
+    // panel-computer-stop / -takeover / -exit / -esc-hint button may
+    // mount on it.
+    assert!(!live(&rt, "panel-computer-stop"));
+    assert!(!live(&rt, "panel-computer-start"));
+    assert!(!live(&rt, "panel-computer-restart"));
+    assert!(!live(&rt, "panel-computer-esc-hint"));
+    for action in button::ALL {
+        assert!(!live_text(&rt, action), "no card action button: {action}");
+    }
+}
+
+#[test]
+fn a_stale_decoded_picture_is_not_drawn_on_the_card() {
+    // Faz C §5.2 at the render seam: a real decoded picture whose
+    // server age is past the 10 sn window (state Waiting) must not
+    // mount `panel-computer-frame-image` — the predicate unit test
+    // alone cannot prove the card's filter runs.
+    let mut s = AppState::new();
+    s.apply_computer_frame_loaded(
+        "bot-1".to_string(),
+        7,
+        11_000,
+        960,
+        540,
+        tiny_png_bytes(),
+        None,
+    );
+    assert!(
+        s.computer_frames.contains_key("bot-1"),
+        "fixture decoded a real picture"
+    );
+    assert_eq!(s.computer_frame_state("bot-1"), ComputerFrameState::Waiting);
+    assert_eq!(s.computer_frame_age_ms("bot-1"), Some(11_000));
+    let mut rt = Runtime::new(s, poll_fed_card_view, (600.0, 400.0), Env::new(true, 1.0));
+    rt.frame(1.0 / 60.0);
+    find(&rt, "panel-computer-frame");
+    assert!(
+        live_text(&rt, "İlk kare bekleniyor…"),
+        "the Waiting row still draws"
+    );
+    assert!(
+        !live(&rt, "panel-computer-frame-image"),
+        "past the 10 sn window the decoded picture stays off the card"
+    );
+    // Positive control: the same decoded picture draws once a fresh
+    // poll refreshes its age — the fixture really carries a picture.
+    rt.update(|s: &mut AppState, _tx| {
+        if let Some(meta) = s.computer_frame_meta.get_mut("bot-1") {
+            meta.1 = 120;
+        }
+    });
+    tick(&mut rt);
+    find(&rt, "panel-computer-frame-image");
+    assert!(
+        live(&rt, "panel-computer-frame-image"),
+        "a fresh age reopens the same picture"
+    );
+}
+
+#[test]
+fn computer_card_draws_no_session_area_without_a_session() {
+    let mut rt = runtime();
+    open_panel(&mut rt);
+    let work_tab = centre(&find(&rt, "rptab-1"));
+    click(&mut rt, work_tab);
+    for _ in 0..5 {
+        tick(&mut rt);
+    }
+    find(&rt, "panel-computer");
+    // The session slice passes None: the card stays at the connection and
+    // settings rows -- no session row, no frame line, no live claim.
+    assert!(!live(&rt, "panel-computer-session"));
+    assert!(!live(&rt, "panel-computer-frame"));
+    assert!(!live_text(&rt, "canlı"));
+    assert!(!live_text(&rt, "İlk kare bekleniyor…"));
+    for action in button::ALL {
+        assert!(
+            !live_text(&rt, action),
+            "no action without a session: {action}"
+        );
+    }
 }
 
 #[test]
@@ -275,7 +898,12 @@ fn bot_drawer_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
 #[test]
 fn narrow_right_drawer_panel_tap_keeps_open_scrim_tap_closes() {
-    let mut rt = Runtime::new(AppState::new(), right_drawer_view, (412.0, 800.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(
+        AppState::new(),
+        right_drawer_view,
+        (412.0, 800.0),
+        Env::new(true, 1.0),
+    );
     rt.frame(1.0 / 60.0);
     rt.update(|s: &mut AppState, _tx| {
         s.load_demo();
@@ -301,7 +929,12 @@ fn narrow_right_drawer_panel_tap_keeps_open_scrim_tap_closes() {
 
 #[test]
 fn narrow_bot_drawer_panel_tap_keeps_open_scrim_tap_closes() {
-    let mut rt = Runtime::new(AppState::new(), bot_drawer_view, (412.0, 800.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(
+        AppState::new(),
+        bot_drawer_view,
+        (412.0, 800.0),
+        Env::new(true, 1.0),
+    );
     rt.frame(1.0 / 60.0);
     rt.update(|s: &mut AppState, _tx| {
         s.load_demo();
@@ -330,14 +963,8 @@ fn tool_status_thinking_and_worked_words() {
     assert_eq!(tool_status_word(true, true), "hata");
     assert_eq!(tool_status_word(false, true), "tamam");
     assert_eq!(tool_status_word(false, false), "çalışıyor");
-    assert_eq!(
-        thinking_label(3, false, 0, false),
-        "▸ Çalıştı · 3 araç"
-    );
-    assert_eq!(
-        thinking_label(3, false, 0, true),
-        "▾ Çalıştı · 3 araç"
-    );
+    assert_eq!(thinking_label(3, false, 0, false), "▸ Çalıştı · 3 araç");
+    assert_eq!(thinking_label(3, false, 0, true), "▾ Çalıştı · 3 araç");
     assert_eq!(thinking_label(0, false, 0, false), "▸ Çalıştı");
     assert_eq!(
         thinking_label(2, true, 1, false),
@@ -486,7 +1113,12 @@ fn thinking_block_opens_to_rows_with_args_and_result() {
     // (visual refresh 2026-12-11) the expanded block plus stick-to-bottom
     // scroll can push this header above the fold, and the press-aiming
     // below needs the header on screen.
-    let mut rt = Runtime::new(AppState::new(), chat_view, (1280.0, 1200.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(
+        AppState::new(),
+        chat_view,
+        (1280.0, 1200.0),
+        Env::new(true, 1.0),
+    );
     rt.frame(1.0 / 60.0);
     rt.update(|s: &mut AppState, _tx| s.load_demo());
     for _ in 0..60 {
@@ -540,7 +1172,16 @@ fn thinking_block_opens_to_rows_with_args_and_result() {
 /// the waiting placeholder and no result box.
 #[test]
 fn running_tool_row_shows_waiting_placeholder() {
-    let mut rt = runtime();
+    // Same taller 1200 pt harness as `thinking_block_opens_to_rows_with_args_and_result`:
+    // the assistant response card + two-row composer push `thinking-m2-0`
+    // above the fold at 800 pt, so the toggle press needs the taller viewport.
+    let mut rt = Runtime::new(
+        AppState::new(),
+        chat_view,
+        (1280.0, 1200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(1.0 / 60.0);
     rt.update(|s: &mut AppState, _tx| {
         s.load_demo();
         for seg in &mut s.messages[1].segments {
@@ -646,11 +1287,7 @@ fn segment_order_renders_thinking_tool_text_thinking_text() {
     }
     assert!(opened, "second thinking block did not open");
 
-    let keys: Vec<String> = rt
-        .elements()
-        .iter()
-        .filter_map(|e| e.key.clone())
-        .collect();
+    let keys: Vec<String> = rt.elements().iter().filter_map(|e| e.key.clone()).collect();
     let order = [
         "thinking-ord1-0",
         "thinking-text-ord1-0",
@@ -709,9 +1346,18 @@ fn synthetic_pending_placeholder_renders_no_detail_boxes() {
     let head = find(&rt, "thinking-syn1-0");
     click(&mut rt, centre(&head));
     find(&rt, "tool-row-syn1-0");
-    assert!(!exists(&rt, "tool-args-syn1-0"), "synthetic args box rendered");
-    assert!(!exists(&rt, "tool-result-syn1-0"), "synthetic result box rendered");
-    assert!(!exists(&rt, "tool-waiting-syn1-0"), "synthetic waiting line rendered");
+    assert!(
+        !exists(&rt, "tool-args-syn1-0"),
+        "synthetic args box rendered"
+    );
+    assert!(
+        !exists(&rt, "tool-result-syn1-0"),
+        "synthetic result box rendered"
+    );
+    assert!(
+        !exists(&rt, "tool-waiting-syn1-0"),
+        "synthetic waiting line rendered"
+    );
     assert!(
         rt.elements()
             .iter()
@@ -777,7 +1423,10 @@ fn plain_synthetic_output_renders_no_boxes() {
     }
     find(&rt, "tool-row-syn2-0");
     find(&rt, "tool-row-syn2-1");
-    assert!(!exists(&rt, "tool-args-syn2-0"), "plain synthetic args box rendered");
+    assert!(
+        !exists(&rt, "tool-args-syn2-0"),
+        "plain synthetic args box rendered"
+    );
     assert!(
         !exists(&rt, "tool-result-syn2-0"),
         "plain synthetic result box rendered"
@@ -825,6 +1474,13 @@ fn live(rt: &Runtime<AppState>, key: &str) -> bool {
         .any(|e| e.key.as_deref() == Some(key) && !e.exiting)
 }
 
+/// Same test by visible text instead of key.
+fn live_text(rt: &Runtime<AppState>, body: &str) -> bool {
+    rt.elements()
+        .iter()
+        .any(|e| e.text.as_deref() == Some(body) && !e.exiting)
+}
+
 /// First laid-out element whose label or text is exactly this string.
 fn labelled(rt: &Runtime<AppState>, label: &str) -> ElementInfo {
     rt.elements()
@@ -853,7 +1509,10 @@ fn model_menu_opens_on_bot_provider_with_current_model_selected() {
         label.starts_with("Demo Model"),
         "the pane leads with the display name: {label}"
     );
-    assert!(label.contains("seçili"), "the bot's model reads as selected: {label}");
+    assert!(
+        label.contains("seçili"),
+        "the bot's model reads as selected: {label}"
+    );
 }
 
 #[test]
@@ -940,12 +1599,18 @@ fn model_menu_pinned_pane_names_provider_and_price_tier() {
     settle(&mut rt);
     let row = find(&rt, "header-model-pinned-acp_opencode-opencode/free");
     let label = row.label.clone().unwrap_or_default();
-    assert!(label.contains("OpenCode Free"), "row leads with the display name: {label}");
+    assert!(
+        label.contains("OpenCode Free"),
+        "row leads with the display name: {label}"
+    );
     assert!(
         label.contains("OpenCode"),
         "a shortcut row names its provider: {label}"
     );
-    assert!(label.contains("ücretsiz"), "row names the price tier: {label}");
+    assert!(
+        label.contains("ücretsiz"),
+        "row names the price tier: {label}"
+    );
 }
 
 #[test]
@@ -1002,14 +1667,20 @@ fn model_menu_empty_state_offers_the_clear_action() {
         "the clear action drops the query"
     );
     settle(&mut rt);
-    assert!(live(&rt, "header-model-panes"), "the cleared panes come back");
+    assert!(
+        live(&rt, "header-model-panes"),
+        "the cleared panes come back"
+    );
     assert!(!live(&rt, "header-model-empty"), "the empty state leaves");
 }
 
 #[test]
 fn model_menu_body_cap_keeps_the_card_off_the_full_window() {
     // Tall window, tall catalog: the absolute cap wins (card chrome+58+420).
-    assert_eq!(model_menu_body_cap(1080.0, 56.0, MENU_CHROME_H, 58.0), 420.0);
+    assert_eq!(
+        model_menu_body_cap(1080.0, 56.0, MENU_CHROME_H, 58.0),
+        420.0
+    );
     // Standard 800 pt window: the 66% fraction cap wins.
     let cap = model_menu_body_cap(800.0, 56.0, MENU_CHROME_H, 58.0);
     assert!(
@@ -1026,7 +1697,10 @@ fn model_menu_body_cap_keeps_the_card_off_the_full_window() {
     for win_h in [500.0, 720.0, 900.0, 1440.0] {
         let cap = model_menu_body_cap(win_h, 56.0, MENU_CHROME_H, 58.0);
         let win_cap = (win_h - 56.0 - 12.0 - MENU_CHROME_H - 58.0).max(140.0);
-        assert!(cap <= win_cap + 0.01, "win {win_h}: cap {cap} > win {win_cap}");
+        assert!(
+            cap <= win_cap + 0.01,
+            "win {win_h}: cap {cap} > win {win_cap}"
+        );
         assert!(
             MENU_CHROME_H + 58.0 + cap <= win_h * 0.66 + 0.01 || cap <= 140.01,
             "win {win_h}: card over fraction"
@@ -1243,6 +1917,7 @@ fn busy_stamp_sets_on_send_and_feeds_worked_secs_on_completion() {
         bot_id: Some("bot-1".to_string()),
         kind: kumo_proto::EventKind::TurnCompleted {
             turn_id: "turn-9".to_string(),
+            usage: None,
             message: kumo_proto::MessageDto {
                 id: "m9".to_string(),
                 bot_id: "bot-1".to_string(),
@@ -1288,7 +1963,12 @@ fn busy_stamp_sets_on_send_and_feeds_worked_secs_on_completion() {
 /// phase row.
 #[test]
 fn presence_row_shows_while_busy_without_streaming_then_streaming_phase() {
-    let mut rt = Runtime::new(AppState::new(), chat_view, (1280.0, 1200.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(
+        AppState::new(),
+        chat_view,
+        (1280.0, 1200.0),
+        Env::new(true, 1.0),
+    );
     rt.frame(1.0 / 60.0);
     rt.update(|s: &mut AppState, _tx| {
         s.load_demo();
@@ -1346,7 +2026,12 @@ fn presence_row_shows_while_busy_without_streaming_then_streaming_phase() {
 /// chip centre clears the chip state and re-binds the busy turn.
 #[test]
 fn failed_send_shows_error_line_and_retry_chip() {
-    let mut rt = Runtime::new(AppState::new(), chat_view, (1280.0, 1200.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(
+        AppState::new(),
+        chat_view,
+        (1280.0, 1200.0),
+        Env::new(true, 1.0),
+    );
     rt.frame(1.0 / 60.0);
     rt.update(|s: &mut AppState, _tx| {
         s.load_demo();
@@ -1381,13 +2066,25 @@ fn failed_send_shows_error_line_and_retry_chip() {
     }
     let err = find(&rt, "send-error-text-local-1");
     let err_text = err.text.as_deref().unwrap_or_default();
-    assert!(err_text.contains("Gönderilmedi"), "problem word rendered: {err_text}");
-    assert!(err_text.contains("daemon kapalı"), "cause rendered: {err_text}");
-    assert!(err_text.contains("tekrar göndermeyi deneyin"), "fix on same line: {err_text}");
+    assert!(
+        err_text.contains("Gönderilmedi"),
+        "problem word rendered: {err_text}"
+    );
+    assert!(
+        err_text.contains("daemon kapalı"),
+        "cause rendered: {err_text}"
+    );
+    assert!(
+        err_text.contains("tekrar göndermeyi deneyin"),
+        "fix on same line: {err_text}"
+    );
 
     let retry = centre(&find(&rt, "send-retry-local-1"));
     click(&mut rt, retry);
-    assert!(rt.state.failed_sends.is_empty(), "retry consumed the payload");
+    assert!(
+        rt.state.failed_sends.is_empty(),
+        "retry consumed the payload"
+    );
     let msg = rt
         .state
         .messages
@@ -1410,7 +2107,12 @@ fn failed_send_shows_error_line_and_retry_chip() {
 /// shows the same line and its retry consumes the payload by index.
 #[test]
 fn orphan_failed_send_strip_shows_and_retries() {
-    let mut rt = Runtime::new(AppState::new(), chat_view, (1280.0, 1200.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(
+        AppState::new(),
+        chat_view,
+        (1280.0, 1200.0),
+        Env::new(true, 1.0),
+    );
     rt.frame(1.0 / 60.0);
     rt.update(|s: &mut AppState, _tx| {
         s.load_demo();
@@ -1445,12 +2147,21 @@ fn orphan_failed_send_strip_shows_and_retries() {
     }
     let strip = find(&rt, "orphan-send-text-0");
     let strip_text = strip.text.as_deref().unwrap_or_default();
-    assert!(strip_text.contains("yetim mesaj"), "orphan content named: {strip_text}");
-    assert!(strip_text.contains("daemon kapalı"), "orphan cause named: {strip_text}");
+    assert!(
+        strip_text.contains("yetim mesaj"),
+        "orphan content named: {strip_text}"
+    );
+    assert!(
+        strip_text.contains("daemon kapalı"),
+        "orphan cause named: {strip_text}"
+    );
 
     let retry = centre(&find(&rt, "orphan-send-retry-0"));
     click(&mut rt, retry);
-    assert!(rt.state.failed_sends.is_empty(), "orphan retry consumed the payload");
+    assert!(
+        rt.state.failed_sends.is_empty(),
+        "orphan retry consumed the payload"
+    );
     assert_eq!(rt.state.busy_bot.as_deref(), Some("bot-1"));
 }
 
@@ -1458,7 +2169,12 @@ fn orphan_failed_send_strip_shows_and_retries() {
 /// danger line renders under the (empty) turn.
 #[test]
 fn pre_delta_turn_error_renders_assistant_error_line() {
-    let mut rt = Runtime::new(AppState::new(), chat_view, (1280.0, 1200.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(
+        AppState::new(),
+        chat_view,
+        (1280.0, 1200.0),
+        Env::new(true, 1.0),
+    );
     rt.frame(1.0 / 60.0);
     rt.update(|s: &mut AppState, _tx| {
         s.load_demo();
@@ -1492,14 +2208,25 @@ fn pre_delta_turn_error_renders_assistant_error_line() {
         .clone();
     let err = find(&rt, &format!("turn-error-{msg_id}"));
     let err_text = err.text.as_deref().unwrap_or_default();
-    assert!(err_text.contains("sağlayıcı cevap vermedi"), "cause rendered: {err_text}");
-    assert!(err_text.contains("tekrar göndermeyi deneyin"), "fix rendered: {err_text}");
+    assert!(
+        err_text.contains("sağlayıcı cevap vermedi"),
+        "cause rendered: {err_text}"
+    );
+    assert!(
+        err_text.contains("tekrar göndermeyi deneyin"),
+        "fix rendered: {err_text}"
+    );
 }
 
 /// Empty completion renders the "(boş yanıt)" note as real text.
 #[test]
 fn empty_completion_renders_empty_response_note() {
-    let mut rt = Runtime::new(AppState::new(), chat_view, (1280.0, 1200.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(
+        AppState::new(),
+        chat_view,
+        (1280.0, 1200.0),
+        Env::new(true, 1.0),
+    );
     rt.frame(1.0 / 60.0);
     rt.update(|s: &mut AppState, _tx| {
         s.load_demo();
@@ -1522,7 +2249,12 @@ fn empty_completion_renders_empty_response_note() {
 /// state is unknown and points at Stop; nothing is auto-cleared.
 #[test]
 fn offline_presence_says_unknown_with_stop_hint() {
-    let mut rt = Runtime::new(AppState::new(), chat_view, (1280.0, 1200.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(
+        AppState::new(),
+        chat_view,
+        (1280.0, 1200.0),
+        Env::new(true, 1.0),
+    );
     rt.frame(1.0 / 60.0);
     rt.update(|s: &mut AppState, _tx| {
         s.load_demo();
@@ -1553,7 +2285,12 @@ fn offline_presence_says_unknown_with_stop_hint() {
 /// row (summary line) naming both the selected and the served model.
 #[test]
 fn model_substitution_note_renders_on_turn_row() {
-    let mut rt = Runtime::new(AppState::new(), chat_view, (1280.0, 1200.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(
+        AppState::new(),
+        chat_view,
+        (1280.0, 1200.0),
+        Env::new(true, 1.0),
+    );
     rt.frame(1.0 / 60.0);
     rt.update(|s: &mut AppState, _tx| {
         s.load_demo();
@@ -1587,8 +2324,14 @@ fn model_substitution_note_renders_on_turn_row() {
         .clone();
     let note = find(&rt, &format!("msg-summary-{msg_id}"));
     let note_text = note.text.as_deref().unwrap_or_default();
-    assert!(note_text.contains("gpt-secilmis"), "selected model named: {note_text}");
-    assert!(note_text.contains("gpt-gercek"), "served model named: {note_text}");
+    assert!(
+        note_text.contains("gpt-secilmis"),
+        "selected model named: {note_text}"
+    );
+    assert!(
+        note_text.contains("gpt-gercek"),
+        "served model named: {note_text}"
+    );
 }
 
 /// The trailing thinking block of the streaming newest message starts
@@ -1596,7 +2339,12 @@ fn model_substitution_note_renders_on_turn_row() {
 /// ends, and the next press reopens it for good.
 #[test]
 fn streaming_thinking_block_starts_open_and_user_close_sticks() {
-    let mut rt = Runtime::new(AppState::new(), chat_view, (1280.0, 1200.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(
+        AppState::new(),
+        chat_view,
+        (1280.0, 1200.0),
+        Env::new(true, 1.0),
+    );
     rt.frame(1.0 / 60.0);
     rt.update(|s: &mut AppState, _tx| {
         s.load_demo();
@@ -1665,12 +2413,30 @@ fn streaming_thinking_block_starts_open_and_user_close_sticks() {
 /// earlier blocks or an older streaming-flagged row).
 #[test]
 fn thinking_default_open_matrix() {
-    assert!(thinking_default_open(true, true, true, false), "live trailing");
-    assert!(!thinking_default_open(true, false, true, false), "live earlier block");
-    assert!(!thinking_default_open(true, true, false, false), "older streaming row");
-    assert!(thinking_default_open(false, true, true, true), "finished + pref");
-    assert!(thinking_default_open(false, false, false, true), "finished + pref, any block");
-    assert!(!thinking_default_open(false, true, true, false), "finished, pref off");
+    assert!(
+        thinking_default_open(true, true, true, false),
+        "live trailing"
+    );
+    assert!(
+        !thinking_default_open(true, false, true, false),
+        "live earlier block"
+    );
+    assert!(
+        !thinking_default_open(true, true, false, false),
+        "older streaming row"
+    );
+    assert!(
+        thinking_default_open(false, true, true, true),
+        "finished + pref"
+    );
+    assert!(
+        thinking_default_open(false, false, false, true),
+        "finished + pref, any block"
+    );
+    assert!(
+        !thinking_default_open(false, true, true, false),
+        "finished, pref off"
+    );
     assert!(
         !thinking_default_open(true, false, true, true),
         "pref must not open live mid-turn blocks"
@@ -1682,7 +2448,12 @@ fn thinking_default_open_matrix() {
 /// `worked_closed` (tri-state order unchanged).
 #[test]
 fn finished_thinking_block_starts_open_with_pref_and_user_close_wins() {
-    let mut rt = Runtime::new(AppState::new(), chat_view, (1280.0, 1200.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(
+        AppState::new(),
+        chat_view,
+        (1280.0, 1200.0),
+        Env::new(true, 1.0),
+    );
     rt.frame(1.0 / 60.0);
     rt.update(|s: &mut AppState, _tx| {
         s.load_demo();
@@ -1742,7 +2513,10 @@ fn timeline_scroll_spec_follows_stick_bottom_pref() {
 
     s.rune_prefs.chat_stick_bottom = false;
     assert_eq!(timeline_scroll_spec(&s), ScrollSpec::default());
-    assert!(!timeline_scroll_spec(&s).stick_bottom, "pref off must not stick");
+    assert!(
+        !timeline_scroll_spec(&s).stick_bottom,
+        "pref off must not stick"
+    );
 }
 
 /// Empty timeline with a bot selected: hero bound, starter chips copied
@@ -1885,6 +2659,7 @@ fn completed_envelope(bot_id: &str, turn_id: &str, text: &str) -> kumo_proto::Ev
         bot_id: Some(bot_id.to_string()),
         kind: kumo_proto::EventKind::TurnCompleted {
             turn_id: turn_id.to_string(),
+            usage: None,
             message: message_dto(&format!("m-{turn_id}"), bot_id, text),
         },
         created_at: String::new(),
@@ -2118,7 +2893,11 @@ fn messages_loaded_during_live_turn_preserves_busy_and_prunes_worked_keys() {
         "reload during a live turn keeps the original stamp"
     );
     assert!(s.is_bot_busy("bot-1"), "reload keeps the busy bot");
-    assert_eq!(s.busy_turn.as_deref(), Some("turn-9"), "reload keeps the busy turn");
+    assert_eq!(
+        s.busy_turn.as_deref(),
+        Some("turn-9"),
+        "reload keeps the busy turn"
+    );
     assert!(
         !s.worked_open.contains(&format!("{local_id}:0")),
         "worked key of the replaced row pruned"
@@ -2149,7 +2928,10 @@ fn messages_loaded_during_live_turn_preserves_busy_and_prunes_worked_keys() {
         Some(50),
         "worked_secs measures from the original start across the reload"
     );
-    assert_eq!(s.busy_since, None, "the real completion still clears the stamp");
+    assert_eq!(
+        s.busy_since, None,
+        "the real completion still clears the stamp"
+    );
 }
 
 /// Cancel with no bound turn id (send stamped the bot, `TurnStarted`
@@ -2240,9 +3022,15 @@ fn turn_error_clears_busy_and_drains_queue() {
         .expect("error row");
     // The error rides the `send_error` slot (rendered as the row's
     // danger line), never pasted into the streamed answer text.
-    let err = m.send_error.as_deref().expect("turn error recorded on the row");
+    let err = m
+        .send_error
+        .as_deref()
+        .expect("turn error recorded on the row");
     assert!(err.contains("patladı"), "problem on the error line: {err}");
-    assert!(err.contains("tekrar göndermeyi deneyin"), "fix on the error line: {err}");
+    assert!(
+        err.contains("tekrar göndermeyi deneyin"),
+        "fix on the error line: {err}"
+    );
     assert_eq!(m.text, "x", "error not pasted into the answer text");
     assert!(s.queue.is_empty(), "error drains the queued draft");
     assert_eq!(s.busy_since, Some(("bot-1".to_string(), None, 118.0)));
@@ -2325,7 +3113,10 @@ fn clear_chat_prunes_thumbs_and_worked_keys() {
     );
     s.draft.text = "şuna bak".to_string();
     s.send_or_queue_draft();
-    assert!(s.attachment_thumbs.contains_key("up-1"), "thumb decoded at send");
+    assert!(
+        s.attachment_thumbs.contains_key("up-1"),
+        "thumb decoded at send"
+    );
 
     s.messages.push(segment_msg(
         "wmsg",
@@ -2350,9 +3141,18 @@ fn clear_chat_prunes_thumbs_and_worked_keys() {
         !s.attachment_thumbs.contains_key("up-1"),
         "cleared bot's thumbnail dropped"
     );
-    assert!(!s.worked_open.contains("wmsg:0"), "cleared row's open key pruned");
-    assert!(!s.worked_closed.contains("wmsg:0"), "cleared row's closed key pruned");
-    assert!(s.worked_open.contains("b2msg:0"), "other bot's key untouched");
+    assert!(
+        !s.worked_open.contains("wmsg:0"),
+        "cleared row's open key pruned"
+    );
+    assert!(
+        !s.worked_closed.contains("wmsg:0"),
+        "cleared row's closed key pruned"
+    );
+    assert!(
+        s.worked_open.contains("b2msg:0"),
+        "other bot's key untouched"
+    );
 }
 
 /// Drag-and-drop (`attach_paths`) derives the image MIME from the
@@ -2360,10 +3160,7 @@ fn clear_chat_prunes_thumbs_and_worked_keys() {
 /// picker handle's.
 #[test]
 fn dropped_image_path_derives_mime_and_decodes_thumb() {
-    let path = std::env::temp_dir().join(format!(
-        "kumo-drop-thumb-{}-ok.png",
-        std::process::id()
-    ));
+    let path = std::env::temp_dir().join(format!("kumo-drop-thumb-{}-ok.png", std::process::id()));
     std::fs::write(&path, tiny_png_bytes()).expect("temp png written");
 
     let mut s = AppState::new();
@@ -2403,10 +3200,7 @@ fn dropped_image_path_derives_mime_and_decodes_thumb() {
 /// the decoder and no thumbnail is cached.
 #[test]
 fn oversize_image_handle_never_decodes_a_thumb() {
-    let path = std::env::temp_dir().join(format!(
-        "kumo-drop-thumb-{}-big.png",
-        std::process::id()
-    ));
+    let path = std::env::temp_dir().join(format!("kumo-drop-thumb-{}-big.png", std::process::id()));
     std::fs::write(&path, tiny_png_bytes()).expect("temp png written");
     let file = std::fs::OpenOptions::new()
         .write(true)
@@ -2479,7 +3273,11 @@ fn second_turn_started_same_bot_restamps() {
         .iter()
         .find(|m| m.turn_id.as_deref() == Some("turn-2"))
         .expect("second turn row");
-    assert_eq!(m.worked_secs, Some(20), "second turn measures from its own stamp");
+    assert_eq!(
+        m.worked_secs,
+        Some(20),
+        "second turn measures from its own stamp"
+    );
 }
 
 /// A stale turn's delta/tool envelope never overwrites the live
@@ -2512,7 +3310,11 @@ fn stale_delta_never_overwrites_live_stamp() {
         Some(("bot-1".to_string(), Some("turn-b".to_string()), 120.0)),
         "stale delta/tool leaves the live stamp alone"
     );
-    assert_eq!(s.busy_turn.as_deref(), Some("turn-b"), "stale delta must not rebind busy_turn");
+    assert_eq!(
+        s.busy_turn.as_deref(),
+        Some("turn-b"),
+        "stale delta must not rebind busy_turn"
+    );
     assert!(s.is_bot_busy("bot-1"));
 }
 
@@ -2540,7 +3342,10 @@ fn stale_completion_preserves_live_turn_and_queue() {
     s.apply_text_delta("bot-1", "turn-1", "x");
     s.last_poll_secs = 130.0;
     s.apply_envelope(completed_envelope("bot-1", "turn-1", "x"));
-    assert!(s.queue.is_empty(), "real completion drains to the second draft");
+    assert!(
+        s.queue.is_empty(),
+        "real completion drains to the second draft"
+    );
     assert_eq!(s.busy_since, Some(("bot-1".to_string(), None, 130.0)));
 
     // Third draft queues behind turn-2; turn-2 starts and streams.
@@ -2564,7 +3369,11 @@ fn stale_completion_preserves_live_turn_and_queue() {
     );
     assert_eq!(s.busy_turn.as_deref(), Some("turn-2"));
     assert!(s.is_bot_busy("bot-1"));
-    assert_eq!(s.queue.len(), 1, "stale completion must not drain past the live turn");
+    assert_eq!(
+        s.queue.len(),
+        1,
+        "stale completion must not drain past the live turn"
+    );
 
     let first = s
         .messages
@@ -2586,7 +3395,10 @@ fn stale_completion_preserves_live_turn_and_queue() {
         .find(|m| m.turn_id.as_deref() == Some("turn-2") && !m.streaming)
         .expect("second turn row");
     assert_eq!(second.worked_secs, Some(40));
-    assert!(s.queue.is_empty(), "live completion drains the queued draft");
+    assert!(
+        s.queue.is_empty(),
+        "live completion drains the queued draft"
+    );
 }
 
 /// Cancel in the pre-start window (`busy_turn` still None): a stale
@@ -2617,13 +3429,19 @@ fn stale_cancel_in_new_turn_window_preserves_busy_and_stamp() {
         Some(("bot-1".to_string(), Some("turn-new".to_string()), 110.0)),
         "stale cancel preserves the new turn's stamp"
     );
-    assert!(s.is_bot_busy("bot-1"), "stale cancel preserves the busy bot");
+    assert!(
+        s.is_bot_busy("bot-1"),
+        "stale cancel preserves the busy bot"
+    );
     assert_eq!(s.queue.len(), 1, "stale cancel must not drain");
 
     // A cancel naming the stamped turn clears and drains normally.
     s.last_poll_secs = 130.0;
     s.apply_turn_cancelled("bot-1", "turn-new");
-    assert!(s.queue.is_empty(), "matching cancel drains the queued draft");
+    assert!(
+        s.queue.is_empty(),
+        "matching cancel drains the queued draft"
+    );
     assert_eq!(s.busy_since, Some(("bot-1".to_string(), None, 130.0)));
 }
 
@@ -2661,7 +3479,11 @@ fn result_first_tool_envelope_binds_busy_and_stamp() {
         .iter()
         .find(|m| m.turn_id.as_deref() == Some("turn-r"))
         .expect("completed result-first row");
-    assert_eq!(m.worked_secs, Some(12), "result-first turn feeds worked_secs");
+    assert_eq!(
+        m.worked_secs,
+        Some(12),
+        "result-first turn feeds worked_secs"
+    );
 }
 
 /// Stop with no bound turn (local clear branch): the queue drains
@@ -2700,7 +3522,8 @@ fn gutter_live_is_newest_streaming_row() {
     streaming.streaming = true;
     s.messages.push(streaming);
     // A finished row lands above (newer than) the streaming row.
-    s.messages.push(segment_msg("g-done", vec![], vec![], "bitti"));
+    s.messages
+        .push(segment_msg("g-done", vec![], vec![], "bitti"));
 
     assert!(
         newest_streaming_is(&s, "bot-1", "g-stream"),
@@ -2717,7 +3540,10 @@ fn gutter_live_is_newest_streaming_row() {
     s.messages.push(newer);
     assert!(newest_streaming_is(&s, "bot-1", "g-stream2"));
     assert!(!newest_streaming_is(&s, "bot-1", "g-stream"));
-    assert!(!newest_streaming_is(&s, "bot-2", "g-stream2"), "other bot never matches");
+    assert!(
+        !newest_streaming_is(&s, "bot-2", "g-stream2"),
+        "other bot never matches"
+    );
 }
 
 /// Picker handles (`attach_file_handles`): a path-backed handle
@@ -2726,10 +3552,8 @@ fn gutter_live_is_newest_streaming_row() {
 /// drag-and-drop path.
 #[test]
 fn attach_file_handles_derives_mime_and_decodes_thumb() {
-    let path = std::env::temp_dir().join(format!(
-        "kumo-handle-thumb-{}-ok.png",
-        std::process::id()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("kumo-handle-thumb-{}-ok.png", std::process::id()));
     std::fs::write(&path, tiny_png_bytes()).expect("temp png written");
 
     let mut s = AppState::new();

@@ -2,6 +2,7 @@
 
 mod approvals;
 mod bots;
+mod computer_audit;
 mod events;
 mod external_sessions;
 mod journal;
@@ -17,7 +18,9 @@ mod usage;
 #[cfg(test)]
 mod tests;
 
+pub use approvals::{ApprovalPolicyRow, ApprovalTransition};
 pub use bots::BotCompactionState;
+pub use computer_audit::{ComputerActionAudit, ComputerAuditGateKind, NewComputerActionAudit};
 pub use external_sessions::ExternalSessionRecord;
 pub use journal::JournalEntry;
 pub use memories::NewMemory;

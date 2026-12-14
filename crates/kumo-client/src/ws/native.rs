@@ -30,8 +30,14 @@ pub(super) async fn run_loop(
             match control_rx.recv().await {
                 Some(control) => {
                     let _ = handle_control(
-                        control, &shared, store.as_ref(), &mut base_url, &mut cursor,
-                        &mut stopped, &mut attempt, &status_tx,
+                        control,
+                        &shared,
+                        store.as_ref(),
+                        &mut base_url,
+                        &mut cursor,
+                        &mut stopped,
+                        &mut attempt,
+                        &status_tx,
                     );
                     continue 'outer;
                 }

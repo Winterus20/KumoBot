@@ -1,20 +1,283 @@
 //! The native-API turn loop: orchestration, cancellation handling, and
 //! thought flushing.
 
-use serde_json::json;
-use kumo_proto::{EventKind, HookDecision, HookPoint, MessageRole, ToolCallDto};
+use std::collections::{HashMap, HashSet};
+
+use super::control::apply_route_overlay;
+use super::support::{estimate_tokens, journal_step_index, tool_batch_signature, turn_usage_json};
+use super::usage_meter::{MeterSource, TurnUsage};
+use super::{AgentError, AgentLoop, AgentResult, InterruptCause, TurnContext};
+use kumo_proto::{
+    frame_fingerprint, EventKind, HookDecision, HookPoint, MessageRole, ToolCallDto, TurnUsageDto,
+};
 use kumo_provider::{
-    estimate_cost,
-    is_external_provider,
-    resolve_context_window,
-    ChatMessage,
-    ProviderRequest,
-    ToolChoice,
+    estimate_cost, is_external_provider, resolve_context_window, ChatMessage, ProviderRequest,
+    ToolCallOutcome, ToolChoice, ToolImageBlock,
 };
 use kumo_store::{NewMessage, QuotaView, UsageRecord};
-use super::usage_meter::{MeterSource, TurnUsage};
-use super::{AgentError, AgentLoop, AgentResult, TurnContext, InterruptCause};
-use super::support::{turn_usage_json, tool_batch_signature, estimate_tokens, journal_step_index};
+use serde_json::json;
+
+/// Wire form of a turn's accumulated usage for `TurnCompleted`.
+///
+/// Returns `None` when the turn produced no token buckets at all (an external
+/// runtime that reported only context fill or quota): publishing an all-zero
+/// DTO would read as a measured zero, which the usage meter explicitly avoids.
+/// Otherwise the buckets mirror the recorded usage row, cache axes included
+/// as reported zeros, and `estimated` carries the local-estimate flag.
+pub(crate) fn turn_completed_usage(turn: &TurnUsage) -> Option<TurnUsageDto> {
+    if turn.normalized.is_empty() && !turn.estimated {
+        return None;
+    }
+    Some(TurnUsageDto {
+        uncached_input: turn.normalized.uncached_input,
+        cache_read: Some(turn.normalized.cache_read),
+        cache_write: Some(turn.normalized.cache_write),
+        output: turn.normalized.output,
+        estimated: turn.estimated,
+    })
+}
+
+/// Default number of consecutive failing tool results before the
+/// non-progress breaker closes the turn.
+pub(crate) const DEFAULT_MAX_NON_PROGRESS_FAILURES: usize = 3;
+/// Environment fallback for the non-progress threshold, used only when
+/// `AgentConfig::max_non_progress_failures` is unset. Read once per turn; an
+/// unparsable value falls back to the default.
+pub(crate) const NON_PROGRESS_FAILURES_ENV: &str = "KUMO_MAX_NON_PROGRESS_FAILURES";
+
+/// Clamps the non-progress threshold into the range the loop can actually
+/// reach: below 2 a single transient failure would close the turn, and above
+/// `max_iterations` the breaker could never trip before the step limit.
+pub(crate) fn effective_non_progress_threshold(
+    requested: usize,
+    max_iterations: usize,
+) -> usize {
+    requested.clamp(2, max_iterations.max(2))
+}
+
+/// The threshold requested by the environment fallback, if any.
+pub(crate) fn env_non_progress_threshold() -> Option<usize> {
+    std::env::var(NON_PROGRESS_FAILURES_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+}
+
+/// Resolves the effective threshold: `AgentConfig` wins, the environment is
+/// only the fallback, and the constant is the last resort. Pure so the
+/// precedence is testable without touching process-global state.
+pub(crate) fn resolve_non_progress_threshold(
+    config_value: Option<usize>,
+    env_value: Option<usize>,
+    max_iterations: usize,
+) -> usize {
+    let requested = config_value
+        .or(env_value)
+        .unwrap_or(DEFAULT_MAX_NON_PROGRESS_FAILURES);
+    effective_non_progress_threshold(requested, max_iterations)
+}
+
+/// Counts **consecutive failing** tool results across the turn.
+///
+/// The identical-batch breaker above counts requests; this one counts
+/// outcomes, which is the signal a model stuck on one broken action emits:
+/// the same edit rejected the same way, the same command exiting non-zero
+/// again. Any successful result — a successful edit, a listing that worked —
+/// is progress and resets the count, so a retry loop that starts working is
+/// never broken; consecutive failures are counted even across different
+/// targets, because three dead calls in a row with nothing working is the
+/// stuck state, not exploration.
+#[derive(Debug, Default)]
+pub(crate) struct NonProgressTracker {
+    threshold: usize,
+    consecutive_failures: usize,
+    last_key: Option<String>,
+    tripped: Option<(String, usize)>,
+}
+
+impl NonProgressTracker {
+    pub(crate) fn new(threshold: usize) -> Self {
+        Self {
+            threshold: threshold.max(2),
+            ..Default::default()
+        }
+    }
+
+    /// Records one executed call's outcome. `is_error` is the tool's own
+    /// failure report (`ToolCallOutcome::is_error`), never a protocol-level
+    /// interrupt: synthetic stubs for calls that never ran are not progress
+    /// signals and must not be recorded here.
+    pub(crate) fn record(&mut self, tc: &ToolCallDto, is_error: bool) {
+        if !is_error {
+            self.consecutive_failures = 0;
+            self.last_key = None;
+            return;
+        }
+        let key = failure_key(tc);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.last_key = Some(key);
+        if self.threshold > 0
+            && self.consecutive_failures >= self.threshold
+            && self.tripped.is_none()
+        {
+            if let Some(key) = self.last_key.clone() {
+                self.tripped = Some((key, self.consecutive_failures));
+            }
+        }
+    }
+
+    /// The trip, once: the last failing target's key and how many consecutive
+    /// failures it took.
+    pub(crate) fn tripped(&self) -> Option<(&str, usize)> {
+        self.tripped
+            .as_ref()
+            .map(|(key, count)| (key.as_str(), *count))
+    }
+}
+
+/// Stable identity for a failed tool call: the tool plus the argument that
+/// names its target, so "the same edit keeps failing" is distinguishable from
+/// "several different edits failed once each".
+pub(crate) fn failure_key(tc: &ToolCallDto) -> String {
+    const TARGET_ARG_KEYS: &[&str] = &[
+        "path", "file", "file_path", "target", "command", "query", "pattern", "job_id", "url",
+        "name",
+    ];
+    for key in TARGET_ARG_KEYS {
+        if let Some(value) = tc
+            .arguments
+            .get(key)
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return format!("{} {}={}", tc.name, key, clip_chars(value, 120));
+        }
+    }
+    let raw = serde_json::to_string(&tc.arguments).unwrap_or_default();
+    format!("{} args={}", tc.name, clip_chars(&raw, 120))
+}
+
+fn clip_chars(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_string();
+    }
+    text.chars().take(max).collect()
+}
+
+/// Whether this turn's close left persisted state worth verifying.
+///
+/// A completed turn claims work; a turn closed by a loop breaker persisted its
+/// failing tool results and may have left a half-done edit behind — both are
+/// exactly what a verification receipt is for. A cancelled, timed-out or
+/// hook-blocked turn claimed nothing, so it is not verified.
+pub(crate) fn turn_leaves_verifiable_state(result: &AgentResult<String>) -> bool {
+    matches!(result, Ok(_) | Err(AgentError::LoopBroken(_)))
+}
+
+/// The persisted tool message for one executed call: text only, by
+/// construction (Faz D §4.2). Ephemeral images live solely in the
+/// turn-local side table below and never enter `NewMessage`, so the
+/// next turn rebuilds the message without pixels.
+fn tool_result_message(bot_id: &str, tc: &ToolCallDto, outcome: &ToolCallOutcome) -> NewMessage {
+    NewMessage {
+        id: None,
+        bot_id: bot_id.to_string(),
+        role: MessageRole::Tool,
+        content_text: outcome.text.clone(),
+        tool_calls: Vec::new(),
+        tool_call_id: Some(tc.id.clone()),
+        token_count: estimate_tokens(&outcome.text),
+        raw_artifact_path: None,
+    }
+}
+
+/// Records one ephemeral image in the turn side table, deduped by
+/// frame fingerprint (§4.2): the same frame is never sent twice in
+/// one turn, even across different tool calls.
+fn note_turn_image(
+    table: &mut HashMap<String, ToolImageBlock>,
+    seen: &mut HashSet<u64>,
+    tool_call_id: &str,
+    image: ToolImageBlock,
+) {
+    let mut bytes = image.mime.as_bytes().to_vec();
+    bytes.extend_from_slice(image.data_base64.as_bytes());
+    if !seen.insert(frame_fingerprint(&bytes)) {
+        return;
+    }
+    table.entry(tool_call_id.to_string()).or_insert(image);
+}
+
+/// Attaches the turn's ephemeral images onto the matching tool
+/// messages of the next request (§4.2). Messages rebuilt from the
+/// store carry no images, so this only ever fills the entries the
+/// side table holds for this turn; everything else is untouched.
+fn attach_turn_images(messages: &mut [ChatMessage], table: &HashMap<String, ToolImageBlock>) {
+    if table.is_empty() {
+        return;
+    }
+    for msg in messages.iter_mut() {
+        let Some(id) = msg.tool_call_id.as_deref() else {
+            continue;
+        };
+        if let Some(image) = table.get(id) {
+            msg.images = vec![image.clone()];
+        }
+    }
+}
+
+/// Hook-facing view of the request messages (ORTA #2): ephemeral image
+/// pixels are stripped before `on_before_model` sees them, so a plugin
+/// can never persist the 1 MiB base64 it was never supposed to hold
+/// (§4.2 ephemeral). Only metadata crosses: per-image mime + base64
+/// length, under `images_metadata` (the `images` key itself is removed).
+fn hook_messages_view(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+    messages
+        .iter()
+        .map(|msg| {
+            let mut value = serde_json::to_value(msg).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(object) = value.as_object_mut() {
+                object.remove("images");
+                if !msg.images.is_empty() {
+                    object.insert(
+                        "images_metadata".to_string(),
+                        serde_json::json!(msg
+                            .images
+                            .iter()
+                            .map(|image| json!({
+                                "mime": image.mime,
+                                "data_base64_len": image.data_base64.len(),
+                            }))
+                            .collect::<Vec<_>>()),
+                    );
+                }
+            }
+            value
+        })
+        .collect()
+}
+
+/// Restores turn images onto hook-`Modify`d messages that came back
+/// without pixels (the hook only ever saw metadata): a plugin editing
+/// text must not silently drop the frame, and pixels a plugin put
+/// there itself are left alone.
+fn restore_hook_images(messages: &mut [ChatMessage], table: &HashMap<String, ToolImageBlock>) {
+    if table.is_empty() {
+        return;
+    }
+    for msg in messages.iter_mut() {
+        if !msg.images.is_empty() {
+            continue;
+        }
+        let Some(id) = msg.tool_call_id.as_deref() else {
+            continue;
+        };
+        if let Some(image) = table.get(id) {
+            msg.images = vec![image.clone()];
+        }
+    }
+}
 
 impl AgentLoop {
     pub(crate) async fn execute_turn_loop(
@@ -56,6 +319,18 @@ impl AgentLoop {
                 .await;
         }
 
+        // Workspace verification receipt: scheduled only for a top-level turn
+        // that left persisted state (completed, or closed by a loop breaker),
+        // and only when the workspace opted in (`.kumo/verify.txt`). It runs on
+        // a spawned task, so the answer the user is waiting for is never held
+        // behind a test suite; the receipt is queued at the message tail of the
+        // next request (ADR 0004: the system-prompt prefix stays untouched).
+        self.schedule_verify_receipt(
+            &ctx.bot_id,
+            turn_leaves_verifiable_state(&result),
+            ctx.delegation_depth,
+        );
+
         result
     }
 
@@ -71,6 +346,18 @@ impl AgentLoop {
         let mut prev_call_signature: Option<String> = None;
         let mut consecutive_identical: usize = 0;
         let max_iterations = self.inner.config.max_iterations.max(1);
+        // Outcome-based breaker (companion to the identical-batch one below):
+        // repeated *failing* results mean the model is retrying broken actions,
+        // which the request signature cannot see when arguments drift. The
+        // threshold comes from `AgentConfig` (env only as fallback) and is
+        // clamped against the iteration budget so the two limits never
+        // contradict each other.
+        let non_progress_threshold = resolve_non_progress_threshold(
+            self.inner.config.max_non_progress_failures,
+            env_non_progress_threshold(),
+            max_iterations,
+        );
+        let mut non_progress = NonProgressTracker::new(non_progress_threshold);
         // Optional turn-level deadline. Off by default: a legitimate turn may run a long
         // build, and killing it for elapsed time punishes work that is progressing. Each
         // individual call still has its own limit, chosen by the model where it matters.
@@ -88,6 +375,11 @@ impl AgentLoop {
         // empty-completion guard below distinguishes a silent empty answer
         // from a legitimate tool-only turn.
         let mut turn_had_tool_call = false;
+        // Faz D §4.2 ephemeral side table: `tool_call_id -> image` for
+        // this turn only. Dropped with the turn — never persisted, so
+        // a later turn sees the text (and the post-state line) only.
+        let mut turn_images: HashMap<String, ToolImageBlock> = HashMap::new();
+        let mut seen_frame_fingerprints: HashSet<u64> = HashSet::new();
 
         // Report this bot's background jobs once, at the top of the turn. Doing it per
         // iteration would repeat the same line every step and waste context.
@@ -123,11 +415,18 @@ impl AgentLoop {
             // A stored bot route (`switch_model` earlier in this turn, or
             // the host reroute) takes effect at this iteration boundary: the
             // provider, model and tool set below re-resolve from the new bot.
-            // The system prompt prefix is never touched (prompt cache).
+            // Only routing fields overlay the turn's bot snapshot
+            // (`apply_route_overlay`): the system prompt prefix is never
+            // touched (prompt cache) and neither is `computer`, which stays
+            // the turn-start DB snapshot the first call already saw (F4).
             if let Some(route) = self.bot_route(&ctx.bot_id) {
                 if route.id == ctx.bot.id {
-                    ctx.bot = route;
+                    apply_route_overlay(&mut ctx.bot, &route);
                 }
+            }
+            if iteration == 0 {
+                self.ensure_computer_bootstrapped(&ctx.bot_id, &mut ctx.bot)
+                    .await;
             }
             if is_external_provider(ctx.bot.provider) {
                 // The route switched to an external rail mid-turn. The native
@@ -136,11 +435,16 @@ impl AgentLoop {
                 // prompt) instead of failing provider resolution next step.
                 return self.execute_external_turn(ctx, initial_user_text).await;
             }
+            // Queue the computer-status block before the drain so the cold first
+            // call already carries it. This is the single push site: the block is
+            // refreshed here each iteration with replace semantics (at most one
+            // queued copy), and nothing re-pushes after the drain.
+            self.push_computer_status_for(&ctx.bot_id, &ctx.bot);
             let queued_updates = self.drain_system_updates(&ctx.bot_id);
             // Budget against the model's real window so a small-context model compacts
             // sooner instead of failing the request with a provider 400.
             let context_window = resolve_context_window(&ctx.bot.model, None);
-            let built = self
+            let mut built = self
                 .inner
                 .memory
                 .build_context_with_window(
@@ -153,6 +457,10 @@ impl AgentLoop {
 
             let tools = self.collect_tools_for_bot(&ctx.bot).await;
             let provider = self.resolve_provider(&ctx.bot)?;
+
+            // Faz D §4.2: iliştirme store'dan kurulan mesajların üstüne,
+            // yalnız bu turun yan tablosundaki kareler için yapılır.
+            attach_turn_images(&mut built.messages, &turn_images);
 
             // Fallback prompt size, used only when the provider reports no usage at all.
             let estimated_prompt_tokens = estimate_tokens(&ctx.bot.system_prompt) as u64
@@ -186,13 +494,14 @@ impl AgentLoop {
                     .map(str::to_string),
             };
 
-            // on_before_model hook
+            // on_before_model hook: metadata-only view — ephemeral
+            // image pixels never cross into the plugin layer (§4.2).
             let before_payload = serde_json::json!({
                 "bot_id": ctx.bot_id,
                 "bot_id": ctx.bot.id,
                 "turn_id": ctx.turn_id,
                 "model": req.model,
-                "messages": req.messages,
+                "messages": hook_messages_view(&req.messages),
             });
             // Recorded so a resumed turn can tell which requests were already paid for.
             let _ = self
@@ -236,9 +545,12 @@ impl AgentLoop {
                 }
                 HookDecision::Modify { payload } => {
                     if let Some(msgs_val) = payload.get("messages") {
-                        if let Ok(msgs) =
+                        if let Ok(mut msgs) =
                             serde_json::from_value::<Vec<ChatMessage>>(msgs_val.clone())
                         {
+                            // The hook saw metadata only; put this
+                            // turn's pixels back where it left none.
+                            restore_hook_images(&mut msgs, &turn_images);
                             req.messages = msgs;
                         }
                     }
@@ -512,6 +824,7 @@ impl AgentLoop {
                     &EventKind::TurnCompleted {
                         turn_id: ctx.turn_id.clone(),
                         message: assistant_msg,
+                        usage: turn_completed_usage(&turn_usage),
                     },
                 )
                 .await;
@@ -553,6 +866,7 @@ impl AgentLoop {
                     &EventKind::TurnCompleted {
                         turn_id: ctx.turn_id.clone(),
                         message: followup,
+                        usage: turn_completed_usage(&turn_usage),
                     },
                 )
                 .await;
@@ -610,17 +924,24 @@ impl AgentLoop {
                 .await;
 
                 match self.execute_single_tool(&ctx, tc).await {
-                    Ok((output, is_error)) => {
-                        tool_results.push(NewMessage {
-                            id: None,
-                            bot_id: ctx.bot_id.clone(),
-                            role: MessageRole::Tool,
-                            content_text: output.clone(),
-                            tool_calls: Vec::new(),
-                            tool_call_id: Some(tc.id.clone()),
-                            token_count: estimate_tokens(&output),
-                            raw_artifact_path: None,
-                        });
+                    Ok(outcome) => {
+                        // Faz D §4.2: görsel yalnız yan tabloya girer;
+                        // kalıcı mesaj metin özetini taşır.
+                        for image in &outcome.images {
+                            note_turn_image(
+                                &mut turn_images,
+                                &mut seen_frame_fingerprints,
+                                &tc.id,
+                                image.clone(),
+                            );
+                        }
+                        let message = tool_result_message(&ctx.bot_id, tc, &outcome);
+                        let output = message.content_text.clone();
+                        let is_error = outcome.is_error;
+                        // Only real outcomes count: a failure here is the
+                        // tool's own report, and a success is progress.
+                        non_progress.record(tc, is_error);
+                        tool_results.push(message);
 
                         let preview: String = output.chars().take(280).collect();
                         self.emit_persisted_event(
@@ -689,6 +1010,31 @@ impl AgentLoop {
                     return Err(AgentError::LoopBroken(err));
                 }
                 None => {}
+            }
+
+            // Non-progress trip is checked *after* the batch transaction, so
+            // every call in it already has a real result: the history stays
+            // structurally valid without a synthetic stub, and the model reads
+            // its own last error before the turn closes.
+            if let Some((key, count)) = non_progress.tripped() {
+                let err_msg = format!(
+                    "non-progress loop breaker tripped: {count} consecutive failing tool results with no successful result in between (last failure: `{key}`)"
+                );
+                self.push_system_update(
+                    &ctx.bot_id,
+                    format!(
+                        "<system-update type=\"loop_breaker\">\nturn closed after {count} consecutive failing results with nothing succeeding in between (last failure on `{key}`). Do not repeat that call unchanged: read the last error, change the target or the approach, or ask the user. A new turn starts from the persisted results above.\n</system-update>"
+                    ),
+                );
+                self.emit_persisted_event(
+                    Some(&ctx.bot_id),
+                    &EventKind::TurnError {
+                        turn_id: ctx.turn_id.clone(),
+                        error: err_msg.clone(),
+                    },
+                )
+                .await;
+                return Err(AgentError::LoopBroken(err_msg));
             }
 
             let _ = assistant_msg;
@@ -787,5 +1133,548 @@ impl AgentLoop {
             },
         )
         .await;
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::AgentConfig;
+    use kumo_provider::{NormalizedUsage, ToolCallOutcome, ToolImageBlock};
+    use std::collections::{HashMap, HashSet};
+    use std::path::PathBuf;
+
+    fn reported_turn() -> TurnUsage {
+        TurnUsage {
+            normalized: NormalizedUsage {
+                uncached_input: 1200,
+                cache_read: 8000,
+                cache_write: 200,
+                output: 340,
+            },
+            estimated: false,
+            calls: 2,
+            source: MeterSource::ApiPriced,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reported_buckets_map_to_some_dto() {
+        let dto = turn_completed_usage(&reported_turn()).expect("reported buckets");
+        assert_eq!(dto.uncached_input, 1200);
+        assert_eq!(dto.cache_read, Some(8000));
+        assert_eq!(dto.cache_write, Some(200));
+        assert_eq!(dto.output, 340);
+        assert!(!dto.estimated);
+    }
+
+    #[test]
+    fn context_only_turn_maps_to_none_not_a_fake_zero() {
+        // ACP context-fill shape: used/size reported, no token buckets.
+        let turn = TurnUsage {
+            used_context: Some(4210),
+            context_size: Some(200_000),
+            source: MeterSource::AgentReported,
+            ..Default::default()
+        };
+        assert_eq!(turn_completed_usage(&turn), None);
+    }
+
+    #[test]
+    fn estimated_fallback_maps_to_some_flagged_dto() {
+        let turn = TurnUsage {
+            normalized: NormalizedUsage {
+                uncached_input: 900,
+                cache_read: 0,
+                cache_write: 0,
+                output: 25,
+            },
+            estimated: true,
+            calls: 1,
+            source: MeterSource::Unpriced,
+            ..Default::default()
+        };
+        let dto = turn_completed_usage(&turn).expect("estimated buckets");
+        assert!(dto.estimated);
+        assert_eq!(dto.cache_read, Some(0));
+    }
+
+    #[test]
+    fn turn_completed_event_carries_usage_and_tolerates_older_payloads() {
+        let message = kumo_proto::MessageDto {
+            id: "m1".into(),
+            bot_id: "bot_1".into(),
+            role: MessageRole::Assistant,
+            content_text: "done".into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            token_count: 1,
+            is_pruned: false,
+            raw_artifact_path: None,
+            attachments: Vec::new(),
+            created_at: String::new(),
+        };
+        let kind = EventKind::TurnCompleted {
+            turn_id: "t1".into(),
+            message,
+            usage: turn_completed_usage(&reported_turn()),
+        };
+        let value = serde_json::to_value(&kind).unwrap();
+        assert_eq!(
+            value["data"]["usage"]["uncached_input"],
+            serde_json::json!(1200)
+        );
+        assert_eq!(
+            value["data"]["usage"]["cache_read"],
+            serde_json::json!(8000)
+        );
+        assert_eq!(value["data"]["usage"]["output"], serde_json::json!(340));
+
+        let decoded: EventKind = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(decoded, kind);
+
+        // Payloads written before the field existed still read, as `None`.
+        let mut legacy = value;
+        legacy["data"]
+            .as_object_mut()
+            .expect("data object")
+            .remove("usage");
+        let decoded: EventKind = serde_json::from_value(legacy).unwrap();
+        match decoded {
+            EventKind::TurnCompleted { usage, .. } => assert_eq!(usage, None),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    fn frame_image(data_base64: &str) -> ToolImageBlock {
+        ToolImageBlock {
+            mime: "image/png".into(),
+            data_base64: data_base64.into(),
+        }
+    }
+
+    fn tool_call(id: &str) -> ToolCallDto {
+        ToolCallDto {
+            id: id.into(),
+            name: "mcp__computer-ccddeeff__get_desktop_state".into(),
+            arguments: serde_json::json!({}),
+        }
+    }
+
+    #[test]
+    fn multi_part_tool_message_carries_text_and_image() {
+        // Faz D §4.2: yan tablodaki görsel, bir sonraki isteğin tool
+        // mesajına metinle birlikte (çok parçalı) iliştirilir.
+        let mut table = HashMap::new();
+        let mut seen = HashSet::new();
+        note_turn_image(&mut table, &mut seen, "c1", frame_image("aW1nLWZyYW1l"));
+        let mut messages = vec![
+            ChatMessage::tool_result("c1", "desktop tree"),
+            ChatMessage::tool_result("other", "plain"),
+        ];
+        attach_turn_images(&mut messages, &table);
+        assert_eq!(messages[0].content, "desktop tree");
+        assert_eq!(messages[0].images.len(), 1);
+        assert_eq!(messages[0].images[0].data_base64, "aW1nLWZyYW1l");
+        assert_eq!(messages[0].images[0].mime, "image/png");
+        // Eşleşmeyen mesaj metin yolu olarak kalır.
+        assert_eq!(messages[1].content, "plain");
+        assert!(messages[1].images.is_empty());
+    }
+
+    #[test]
+    fn text_path_unchanged_when_no_turn_images() {
+        // Yan tablo boşken iliştirme hiçbir şeyi değiştirmez (eski
+        // metin yolu regresyonsuz).
+        let messages = vec![ChatMessage::tool_result("c1", "tree")];
+        let mut messages = messages;
+        attach_turn_images(&mut messages, &HashMap::new());
+        assert_eq!(messages[0].content, "tree");
+        assert!(messages[0].images.is_empty());
+    }
+
+    #[test]
+    fn images_never_persisted_to_store_message() {
+        // Faz D §4.2 ephemeral kuralı: kalıcı NewMessage yalnız metni
+        // taşır; piksel verisi metne de sızmaz.
+        let outcome = ToolCallOutcome {
+            text: "clicked\npost-state: unverified (no visible change)".into(),
+            is_error: false,
+            images: vec![frame_image("U0VDUkVUX0J5VEVT")],
+        };
+        let message = tool_result_message("bot_1", &tool_call("c1"), &outcome);
+        assert_eq!(message.role, MessageRole::Tool);
+        assert_eq!(message.tool_call_id.as_deref(), Some("c1"));
+        assert_eq!(
+            message.content_text,
+            "clicked\npost-state: unverified (no visible change)"
+        );
+        assert!(
+            !message.content_text.contains("U0VDUkVUX0J5VEVT"),
+            "image bytes must never reach the persisted text"
+        );
+    }
+
+    #[test]
+    fn same_frame_fingerprint_not_sent_twice() {
+        // Faz D §4.2 dedupe: aynı kare ikinci kez tabloya girmez;
+        // farklı kare girer.
+        let mut table = HashMap::new();
+        let mut seen = HashSet::new();
+        note_turn_image(&mut table, &mut seen, "c1", frame_image("aW1nLWEtYnl0ZXM="));
+        note_turn_image(&mut table, &mut seen, "c2", frame_image("aW1nLWEtYnl0ZXM="));
+        assert_eq!(table.len(), 1);
+        assert!(table.contains_key("c1"));
+        note_turn_image(&mut table, &mut seen, "c3", frame_image("aW1nLWItYnl0ZXM="));
+        assert_eq!(table.len(), 2);
+
+        let mut messages = vec![
+            ChatMessage::tool_result("c2", "same frame again"),
+            ChatMessage::tool_result("c3", "new frame"),
+        ];
+        attach_turn_images(&mut messages, &table);
+        assert!(
+            messages[0].images.is_empty(),
+            "the duplicate frame is not attached again"
+        );
+        assert_eq!(messages[1].images.len(), 1);
+    }
+
+    #[test]
+    fn hook_messages_view_strips_pixels_but_keeps_metadata() {
+        // ORTA #2: `on_before_model` payload'ı piksel taşımaz; yalnız
+        // adet/boyut metadata'sı gider ve asıl mesajlar dokunulmaz.
+        let messages = vec![
+            ChatMessage::tool_result_with_images(
+                "c1",
+                "desktop tree",
+                vec![frame_image("U0VDUkVUX0J5VEVT")],
+            ),
+            ChatMessage::tool_result("c2", "plain"),
+        ];
+        let view = hook_messages_view(&messages);
+        let serialized = serde_json::to_string(&view).unwrap();
+        assert!(
+            !serialized.contains("U0VDUkVUX0J5VEVT"),
+            "hook payload must never carry pixels: {serialized}"
+        );
+        assert!(view[0].get("images").is_none(), "images key stripped");
+        assert_eq!(
+            view[0]["images_metadata"],
+            serde_json::json!([{ "mime": "image/png", "data_base64_len": 16 }])
+        );
+        assert!(view[1].get("images_metadata").is_none());
+        assert_eq!(view[0]["content"], "desktop tree");
+        // Asıl istek mesajları pikselini korur (model hâlâ görecek).
+        assert_eq!(messages[0].images.len(), 1);
+        assert_eq!(messages[0].images[0].data_base64, "U0VDUkVUX0J5VEVT");
+    }
+
+    #[test]
+    fn hook_modify_round_trip_restores_turn_images() {
+        // Plugin metadata-only mesajları aynen geri gönderirse (Modify
+        // yankısı) kare düşmesin; plugin'in kendi koyduğu görsel de
+        // üzerine yazılmasın.
+        let secret = "U0VDUkVUX0J5VEVT";
+        let mut table = HashMap::new();
+        let mut seen = HashSet::new();
+        note_turn_image(&mut table, &mut seen, "c1", frame_image(secret));
+        let messages = vec![ChatMessage::tool_result_with_images(
+            "c1",
+            "desktop tree",
+            vec![frame_image(secret)],
+        )];
+        let mut decoded: Vec<ChatMessage> =
+            serde_json::from_value(serde_json::json!(hook_messages_view(&messages))).unwrap();
+        assert!(decoded[0].images.is_empty(), "hook view carries no pixels");
+        restore_hook_images(&mut decoded, &table);
+        assert_eq!(decoded[0].images.len(), 1);
+        assert_eq!(decoded[0].images[0].data_base64, secret);
+
+        decoded[0].images = vec![frame_image("cGx1Z2luLWltYWdl")];
+        restore_hook_images(&mut decoded, &table);
+        assert_eq!(
+            decoded[0].images[0].data_base64, "cGx1Z2luLWltYWdl",
+            "plugin-supplied images are not overwritten"
+        );
+    }
+
+    // ---- non-progress loop breaker -------------------------------------
+
+    fn call_on(name: &str, key: &str, value: &str) -> ToolCallDto {
+        ToolCallDto {
+            id: format!("call_{key}"),
+            name: name.to_string(),
+            arguments: serde_json::json!({ key: value }),
+        }
+    }
+
+    #[test]
+    fn non_progress_breaker_trips_after_threshold_failures_on_one_target() {
+        // Positive: the same failing edit three times closes the turn.
+        let mut tracker = NonProgressTracker::new(DEFAULT_MAX_NON_PROGRESS_FAILURES);
+        let call = call_on("fs_edit", "path", "src/lib.rs");
+        tracker.record(&call, true);
+        tracker.record(&call, true);
+        assert!(tracker.tripped().is_none(), "two failures are not a loop");
+        tracker.record(&call, true);
+        let (key, count) = tracker.tripped().expect("third failure trips");
+        assert_eq!(count, 3);
+        assert!(key.contains("fs_edit"), "key names the tool: {key}");
+        assert!(key.contains("src/lib.rs"), "key names the target: {key}");
+    }
+
+    #[test]
+    fn non_progress_breaker_never_trips_when_a_success_separates_the_failures() {
+        // Reverse: any successful result is progress and resets the counter,
+        // so fail -> success -> fail -> fail never reaches the threshold even
+        // though three failures happened in the turn.
+        let mut tracker = NonProgressTracker::new(DEFAULT_MAX_NON_PROGRESS_FAILURES);
+        let failing = call_on("fs_edit", "path", "src/main.rs");
+        let succeeding = call_on("fs_read", "path", "src/lib.rs");
+        tracker.record(&failing, true);
+        tracker.record(&failing, true);
+        tracker.record(&succeeding, false);
+        tracker.record(&failing, true);
+        tracker.record(&failing, true);
+        assert!(tracker.tripped().is_none(), "a success breaks the run");
+    }
+
+    #[test]
+    fn non_progress_counts_consecutive_failures_across_different_targets() {
+        // Positive: three dead calls in a row with nothing working is the
+        // stuck state, even when the model keeps changing the target.
+        let mut tracker = NonProgressTracker::new(DEFAULT_MAX_NON_PROGRESS_FAILURES);
+        for path in ["a.rs", "b.rs", "c.rs"] {
+            tracker.record(&call_on("fs_edit", "path", path), true);
+        }
+        let (key, count) = tracker.tripped().expect("serial failures trip");
+        assert_eq!(count, 3);
+        assert!(key.contains("c.rs"), "the last failure is named: {key}");
+    }
+
+    #[test]
+    fn non_progress_threshold_stays_inside_the_iteration_budget() {
+        // A threshold of 1 would close the turn on a single transient failure;
+        // one above max_iterations could never be reached before the step limit.
+        assert_eq!(effective_non_progress_threshold(0, 25), 2);
+        assert_eq!(effective_non_progress_threshold(1, 25), 2);
+        assert_eq!(
+            effective_non_progress_threshold(DEFAULT_MAX_NON_PROGRESS_FAILURES, 25),
+            DEFAULT_MAX_NON_PROGRESS_FAILURES
+        );
+        assert_eq!(effective_non_progress_threshold(9, 5), 5);
+        assert_eq!(effective_non_progress_threshold(3, 1), 2);
+    }
+
+    #[test]
+    fn non_progress_threshold_prefers_config_over_the_environment() {
+        // `AgentConfig::max_non_progress_failures` wins; the env var is only
+        // the fallback, and the constant the last resort.
+        assert_eq!(resolve_non_progress_threshold(Some(10), Some(3), 25), 10);
+        assert_eq!(resolve_non_progress_threshold(Some(3), None, 25), 3);
+        assert_eq!(resolve_non_progress_threshold(None, Some(4), 25), 4);
+        assert_eq!(
+            resolve_non_progress_threshold(None, None, 25),
+            DEFAULT_MAX_NON_PROGRESS_FAILURES
+        );
+        // The iteration budget still caps a config that asks for more steps
+        // than the loop can run.
+        assert_eq!(resolve_non_progress_threshold(Some(40), None, 25), 25);
+    }
+
+    #[test]
+    fn loop_breaker_closures_are_verifiable_turns() {
+        // A breaker-closed turn persisted its failing results and may have left
+        // a half-done edit: it is exactly what a receipt is for. Cancellation
+        // and timeouts claimed nothing, so they are not verified.
+        assert!(turn_leaves_verifiable_state(&Ok("done".to_string())));
+        assert!(turn_leaves_verifiable_state(&Err(AgentError::LoopBroken(
+            "non-progress".into()
+        ))));
+        assert!(!turn_leaves_verifiable_state(&Err(AgentError::Cancelled(
+            "turn_1".into()
+        ))));
+        assert!(!turn_leaves_verifiable_state(&Err(
+            AgentError::TurnTimeout("late".into())
+        )));
+    }
+
+    #[test]
+    fn failure_key_prefers_the_named_target_and_falls_back_to_arguments() {
+        // A shell call is identified by its command; an MCP call with no
+        // known target argument still gets a stable, bounded key.
+        let shell = call_on("shell_exec", "command", "cargo test -p kumo-agent");
+        assert!(failure_key(&shell).starts_with("shell_exec command="));
+
+        let opaque = ToolCallDto {
+            id: "c_opaque".into(),
+            name: "mcp__server__tool".into(),
+            arguments: serde_json::json!({ "alpha": 1, "beta": "two" }),
+        };
+        let key = failure_key(&opaque);
+        assert!(key.starts_with("mcp__server__tool args="), "got {key}");
+        assert!(
+            key.chars().count() <= "mcp__server__tool args=".chars().count() + 120,
+            "the key stays bounded so it cannot flood the context"
+        );
+
+        let long = call_on("fs_edit", "path", &"x".repeat(400));
+        assert!(failure_key(&long).chars().count() <= "fs_edit path=".chars().count() + 120);
+    }
+
+    // ---- live turns: the breaker and its reset are actually wired ----------
+
+    /// Minimal agent harness for the two turn-level tests below.
+    ///
+    /// It mirrors the shared test env's construction (in-memory store, temp
+    /// workspace, one primary bot) because the turn loop needs a real agent.
+    /// `pub(crate)` so the receipt tests in `verify` can drive the same
+    /// harness instead of duplicating it.
+    pub(crate) struct LoopEnv {
+        pub(crate) dir: PathBuf,
+        pub(crate) workspace: PathBuf,
+        pub(crate) agent: AgentLoop,
+        pub(crate) bot_id: String,
+    }
+
+    impl Drop for LoopEnv {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl LoopEnv {
+        pub(crate) async fn new(label: &str, config: AgentConfig) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "kumo_loop_{label}_{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let workspace = dir.join("workspace");
+            let plugins_dir = dir.join("plugins");
+            std::fs::create_dir_all(&workspace).expect("workspace dir");
+            std::fs::create_dir_all(&plugins_dir).expect("plugins dir");
+
+            let db = kumo_store::Db::open_in_memory().expect("in-memory db");
+            let vault = kumo_security::Vault::open(dir.join("vault.json"), Some("loop-test-key"))
+                .expect("vault");
+            let (event_tx, _rx) = tokio::sync::broadcast::channel(128);
+            let gate = kumo_security::ApprovalGate::with_broadcaster(db.clone(), event_tx.clone());
+            let plugins = kumo_hooks::PluginManager::new(
+                &plugins_dir,
+                db.clone(),
+                vault.clone(),
+                gate.clone(),
+                event_tx.clone(),
+            );
+            let memory = kumo_memory::MemoryEngine::new(
+                db.clone(),
+                plugins.clone(),
+                event_tx.clone(),
+                kumo_memory::MemoryConfig::default(),
+            );
+            let bots = kumo_bots::BotManager::new(db.clone(), event_tx.clone());
+            let bot = bots
+                .create_bot(kumo_proto::CreateBotRequest {
+                    name: "Loop Probe".into(),
+                    role: Some(kumo_proto::BotRole::Primary),
+                    provider: kumo_proto::ProviderKind::OpenAiCompat,
+                    model: "test-default".into(),
+                    base_url: Some("http://localhost:11434/v1".into()),
+                    provider_config: None,
+                    system_prompt: "You are a loop-probe bot for tests.".to_string(),
+                    is_primary: Some(true),
+                    enabled_plugins: Some(Vec::new()),
+                    max_delegation_depth: Some(3),
+                    appearance: None,
+                    computer: None,
+                })
+                .await
+                .expect("bot");
+            let bot_id = bot.id.clone();
+            let agent = AgentLoop::new(
+                db,
+                vault,
+                gate,
+                plugins,
+                memory,
+                bots,
+                event_tx,
+                workspace.clone(),
+                config,
+            );
+            Self {
+                dir,
+                workspace,
+                agent,
+                bot_id,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn non_progress_breaker_closes_a_real_turn_after_three_failing_calls() {
+        use kumo_provider::{MockProvider, MockTurn};
+        let env = LoopEnv::new("non_progress", AgentConfig::default()).await;
+        let mock = MockProvider::from_turns([
+            MockTurn::tool_call("c1", "fs_read", serde_json::json!({ "path": "missing-a.txt" })),
+            MockTurn::tool_call("c2", "fs_read", serde_json::json!({ "path": "missing-b.txt" })),
+            MockTurn::tool_call("c3", "fs_read", serde_json::json!({ "path": "missing-c.txt" })),
+        ]);
+        env.agent
+            .register_provider(&env.bot_id, std::sync::Arc::new(mock));
+
+        let err = env
+            .agent
+            .run_turn(&env.bot_id, "read three missing files")
+            .await
+            .expect_err("three serial failures must close the turn");
+        match &err {
+            AgentError::LoopBroken(msg) => {
+                assert!(msg.contains("non-progress"), "got {msg}");
+                assert!(
+                    msg.contains("missing-c.txt"),
+                    "the last failing target is named: {msg}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        let queued = env.agent.drain_system_updates(&env.bot_id);
+        assert!(
+            queued
+                .iter()
+                .any(|update| update.contains("type=\"loop_breaker\"")),
+            "the model must be told why the turn closed: {queued:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_successful_call_keeps_a_real_turn_open_between_failures() {
+        use kumo_provider::{MockProvider, MockTurn};
+        let env = LoopEnv::new("progress", AgentConfig::default()).await;
+        std::fs::write(env.workspace.join("present.txt"), "readable").expect("fixture file");
+        let mock = MockProvider::from_turns([
+            MockTurn::tool_call("c1", "fs_read", serde_json::json!({ "path": "missing-a.txt" })),
+            MockTurn::tool_call("c2", "fs_read", serde_json::json!({ "path": "present.txt" })),
+            MockTurn::tool_call("c3", "fs_read", serde_json::json!({ "path": "missing-b.txt" })),
+            MockTurn::tool_call("c4", "fs_read", serde_json::json!({ "path": "missing-c.txt" })),
+        ]);
+        env.agent
+            .register_provider(&env.bot_id, std::sync::Arc::new(mock));
+
+        let result = env.agent.run_turn(&env.bot_id, "read, then read again").await;
+        assert!(
+            result.is_ok(),
+            "fail -> success -> fail -> fail is progress, not a loop: {result:?}"
+        );
+        let queued = env.agent.drain_system_updates(&env.bot_id);
+        assert!(
+            !queued
+                .iter()
+                .any(|update| update.contains("type=\"loop_breaker\"")),
+            "no loop break may be claimed: {queued:?}"
+        );
     }
 }

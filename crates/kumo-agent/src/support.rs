@@ -1,31 +1,31 @@
 //! Shared support for the loop phases: tool collection, provider resolution,
 //! secret lookup, system-update draining, event emission, and pure helpers.
 
+use super::mcp_surface;
+use super::tools;
+use super::tools::{ToolRegistry, ToolSource};
+use super::usage_meter::TurnUsage;
+use super::{AgentError, AgentLoop, AgentResult};
+use chrono::Utc;
+use kumo_bots::primary_management_tool_defs;
+use kumo_proto::{BotProfile, BotRole, EventEnvelope, EventKind, ProviderKind, ToolCallDto};
+use kumo_provider::{
+    build_tokenharbor_provider, vault_candidates_for_openai_base, vault_candidates_for_provider,
+    vault_key_for_openai_base, AnthropicProvider, ChatToolDef, ModelProvider, OpenAiCompatProvider,
+    ProviderError, DEFAULT_OPENAI_BASE_URL,
+};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
-use chrono::Utc;
-use kumo_proto::{BotProfile, BotRole, EventEnvelope, EventKind, ProviderKind, ToolCallDto};
-use kumo_bots::primary_management_tool_defs;
-use kumo_provider::{
-    build_tokenharbor_provider,
-    vault_candidates_for_openai_base,
-    vault_candidates_for_provider,
-    vault_key_for_openai_base,
-    AnthropicProvider,
-    ChatToolDef,
-    DEFAULT_OPENAI_BASE_URL,
-    ModelProvider,
-    OpenAiCompatProvider,
-    ProviderError,
-};
-use super::usage_meter::TurnUsage;
-use super::tools::{ToolRegistry, ToolSource};
-use super::{AgentError, AgentLoop, AgentResult};
-use super::tools;
 
 impl AgentLoop {
     pub(crate) async fn collect_tools_for_bot(&self, bot: &BotProfile) -> Vec<ChatToolDef> {
+        // The computer-status block is queued by the turn loop immediately
+        // before it drains (`turn_loop::execute_turn_loop`, and the external
+        // turn path), which is the single push site. This collector only
+        // assembles tools: pushing here would leave a second block queued
+        // after the drain, and consecutive pushes must never stack the same
+        // block within one drained message.
         let mut registry = ToolRegistry::new();
 
         for def in tools::builtin_tool_defs_including_fs_edit() {
@@ -71,6 +71,40 @@ impl AgentLoop {
             .and_then(|g| g.clone());
         if let Some(provider) = ext {
             for def in provider.list_tools().await {
+                // One decision for both sides of the gate: a tool the
+                // dispatch gate would refuse is never advertised (the model
+                // is never shown an uncallable tool, and is never denied a
+                // tool it was shown). `mcp_tool_advertised` is that gate,
+                // single-sourced, so advertise and dispatch cannot drift
+                // apart — it covers the forbidden code-executing tools
+                // (`browser_run_code_unsafe`, `browser_evaluate` and the
+                // name-pattern class), the computer-surface mode/allowlist
+                // rule, the F14 malformed-claim tripwire and (N1) an
+                // unverifiable surface name: a raw name carrying
+                // non-ASCII/control characters, or the format stage's
+                // marker for one, is hidden here exactly as the dispatch
+                // gate refuses it with `FORBIDDEN_TOOL_UNVERIFIABLE_NAME`.
+                if !mcp_surface::mcp_tool_advertised(&bot.computer, &def.name) {
+                    // Only hostile input (a name the formatter cannot
+                    // produce, or an unverifiable surface name) is worth a
+                    // WARN; a forbidden tool, `Off` mode or a missing
+                    // allowlist entry is a persistent configuration state,
+                    // so it logs at DEBUG instead of re-warning every turn.
+                    if mcp_surface::is_surface_claim_tripwire(&def.name) {
+                        tracing::warn!(
+                            bot_id = %bot.id,
+                            tool = %mcp_surface::single_line_echo(&def.name),
+                            "hiding malformed or unverifiable computer-surface MCP tool name"
+                        );
+                    } else {
+                        tracing::debug!(
+                            bot_id = %bot.id,
+                            tool = %mcp_surface::single_line_echo(&def.name),
+                            "hiding MCP tool the dispatch gate would refuse"
+                        );
+                    }
+                    continue;
+                }
                 if let Err(reason) = registry.insert(def, ToolSource::Mcp("mcp".to_string())) {
                     tracing::warn!(reason = %reason, "skipping MCP tool that collides");
                 }
@@ -126,14 +160,11 @@ impl AgentLoop {
                 )))
             }
             ProviderKind::Anthropic => {
-                let candidates =
-                    vault_candidates_for_provider(bot.provider, Some(&bot.id));
+                let candidates = vault_candidates_for_provider(bot.provider, Some(&bot.id));
                 let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
-                let api_key = self
-                    .find_first_secret(&candidate_refs)?
-                    .ok_or_else(|| {
-                        AgentError::MissingProviderKey("anthropic_api_key".to_string())
-                    })?;
+                let api_key = self.find_first_secret(&candidate_refs)?.ok_or_else(|| {
+                    AgentError::MissingProviderKey("anthropic_api_key".to_string())
+                })?;
                 let base_url = bot
                     .base_url
                     .as_deref()
@@ -143,14 +174,11 @@ impl AgentLoop {
                 Ok(Arc::new(AnthropicProvider::new(api_key, base_url)))
             }
             ProviderKind::TokenHarbor => {
-                let candidates =
-                    vault_candidates_for_provider(bot.provider, Some(&bot.id));
+                let candidates = vault_candidates_for_provider(bot.provider, Some(&bot.id));
                 let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
-                let api_key = self
-                    .find_first_secret(&candidate_refs)?
-                    .ok_or_else(|| {
-                        AgentError::MissingProviderKey("tokenharbor_api_key".to_string())
-                    })?;
+                let api_key = self.find_first_secret(&candidate_refs)?.ok_or_else(|| {
+                    AgentError::MissingProviderKey("tokenharbor_api_key".to_string())
+                })?;
                 let base_url = bot
                     .base_url
                     .as_deref()
@@ -174,7 +202,10 @@ impl AgentLoop {
     pub(crate) fn find_first_secret(&self, candidates: &[&str]) -> AgentResult<Option<String>> {
         // The provider-crate helper is the single read point (m3): it skips
         // empty values and trims, which this loop previously did not.
-        Ok(kumo_provider::find_first_secret(&self.inner.vault, candidates)?)
+        Ok(kumo_provider::find_first_secret(
+            &self.inner.vault,
+            candidates,
+        )?)
     }
 
     pub(crate) fn drain_system_updates(&self, bot_id: &str) -> Vec<String> {
@@ -184,12 +215,25 @@ impl AgentLoop {
         let Some(queue) = guard.get_mut(bot_id) else {
             return Vec::new();
         };
-        // The usage meter deliberately goes last so the model reads live spend after any
+        // Order invariant: ordinary updates keep queue order, the computer
+        // block sits immediately ahead of the usage meter, and the usage
+        // meter deliberately goes last so the model reads live spend after any
         // other update, and so the tail block is always the freshest meter.
-        let (mut rest, mut meters): (Vec<String>, Vec<String>) = queue
-            .drain(..)
-            .partition(|update| !is_usage_meter_block(update));
-        rest.append(&mut meters);
+        // With no computer block queued this is exactly the previous order.
+        let mut rest: Vec<String> = Vec::new();
+        let mut computers: Vec<String> = Vec::new();
+        let mut meters: Vec<String> = Vec::new();
+        for update in queue.drain(..) {
+            if is_usage_meter_block(&update) {
+                meters.push(update);
+            } else if is_computer_block(&update) {
+                computers.push(update);
+            } else {
+                rest.push(update);
+            }
+        }
+        rest.extend(computers);
+        rest.extend(meters);
         rest
     }
 
@@ -227,6 +271,12 @@ impl AgentLoop {
 pub(crate) fn is_usage_meter_block(text: &str) -> bool {
     text.trim_start()
         .starts_with("<system-update type=\"usage_meter\">")
+}
+
+/// True when a queued system update is a computer-status block (and so may be replaced).
+pub(crate) fn is_computer_block(text: &str) -> bool {
+    text.trim_start()
+        .starts_with("<system-update type=\"computer\">")
 }
 
 /// Hook payload shape for turn usage. Plain JSON so Luau meters need no `kumo-proto` change.

@@ -18,9 +18,8 @@ pub use command::{
     build_acp_command, build_acp_command_with, plan_acp_command, spawn_acp_child, AcpCommandPlan,
 };
 pub(crate) use command::{build_os_command, normalize_absolute_cwd};
-pub use models::{
-    probe_acp_model_efforts, probe_acp_models, probe_acp_models_with_efforts,
-};
+pub use models::{probe_acp_model_efforts, probe_acp_models, probe_acp_models_with_efforts};
 pub use permission::AcpPermissionContext;
+pub(crate) use reverse::set_protected_roots;
 pub use session::{AcpModeInfo, AcpSessionInfo, InitializeInfo, PromptOutcome, SessionNewParams};
 pub use transport::AcpClient;

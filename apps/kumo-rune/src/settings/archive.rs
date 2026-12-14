@@ -4,7 +4,12 @@ use super::*;
 /// two-step inline confirm keyed by bot id in
 /// AppState::archived_delete_confirm; the confirmed press goes through
 /// request_archived_bot_delete (clears the confirm, sends the command).
-fn archive_delete_controls(entry: &ArchivedBotSummary, s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
+fn archive_delete_controls(
+    entry: &ArchivedBotSummary,
+    s: &AppState,
+    kit: &Kit,
+    theme: &UiTheme,
+) -> El {
     if s.archived_delete_confirm.as_deref() == Some(entry.id.as_str()) {
         let id = entry.id.clone();
         row()
@@ -38,6 +43,7 @@ fn archive_delete_controls(entry: &ArchivedBotSummary, s: &AppState, kit: &Kit, 
                 st.archived_delete_confirm = Some(id.clone());
             })
             .build(kit)
+            .shrink_by(0.0)
     }
 }
 
@@ -45,8 +51,8 @@ fn archive_row(entry: &ArchivedBotSummary, s: &AppState, kit: &Kit, theme: &UiTh
     col()
         .key(format!("archive-{}", entry.id))
         .w_full()
-        .gap(4.0)
-        .padding(10.0)
+        .gap(6.0)
+        .padding(12.0)
         .radius(radius::ROW)
         .fill(theme.inset)
         .border(1.0, theme.border)
@@ -59,6 +65,7 @@ fn archive_row(entry: &ArchivedBotSummary, s: &AppState, kit: &Kit, theme: &UiTh
                 .child(
                     col()
                         .grow(1.0)
+                        .min_w(0.0)
                         .gap(2.0)
                         .child(
                             text(entry.name.clone())
@@ -76,7 +83,7 @@ fn archive_row(entry: &ArchivedBotSummary, s: &AppState, kit: &Kit, theme: &UiTh
                             .wrap(),
                         ),
                 )
-                .child(archive_delete_controls(entry, s, kit, theme)),
+                .child(archive_delete_controls(entry, s, kit, theme).shrink_by(0.0)),
         )
 }
 
@@ -91,27 +98,28 @@ pub(super) fn archive_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .w_full()
                 .gap(8.0)
                 .center_y()
-                .child(col().grow(1.0).child(section_header_with_icon(
-                    &icons::CHAT,
-                    "Arşiv",
-                    "Silinen botlar burada saklanır; kalıcı silme botu ve arşivlenmiş geçmişini siler.",
-                    theme,
-                )))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(section_header_with_icon(
+                            &icons::CHAT,
+                            "Arşiv",
+                            "Silinen botlar burada saklanır; kalıcı silme botu ve arşivlenmiş geçmişini siler.",
+                            theme,
+                        )),
+                )
                 .child(
                     Button::new("Yenile")
                         .variant(ButtonVariant::Ghost)
                         .on_press(|st: &mut AppState| st.refresh_archived_bots())
-                        .build(kit),
+                        .build(kit)
+                        .shrink_by(0.0),
                 ),
         )
         .child(card_divider("settings-archive-divider", theme));
     if let Some(e) = &s.archived_error {
-        out = out.child(
-            text(e.clone())
-                .font(ts::LABEL)
-                .color(theme.danger)
-                .wrap(),
-        );
+        out = out.child(text(e.clone()).font(ts::LABEL).color(theme.danger).wrap());
     }
     if s.archived_bots.is_empty() && s.archived_error.is_none() {
         out = out.child(empty_note("archive-empty-note", "Arşivde bot yok.", theme));

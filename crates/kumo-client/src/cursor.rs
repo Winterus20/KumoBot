@@ -258,7 +258,10 @@ mod tests {
     fn cursor_key_uses_same_origin_for_empty_base() {
         assert_eq!(cursor_key(""), "same-origin");
         assert_eq!(cursor_key("  "), "same-origin");
-        assert_eq!(cursor_key("http://127.0.0.1:8787/"), "http://127.0.0.1:8787");
+        assert_eq!(
+            cursor_key("http://127.0.0.1:8787/"),
+            "http://127.0.0.1:8787"
+        );
     }
 
     #[test]

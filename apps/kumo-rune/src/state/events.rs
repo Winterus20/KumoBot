@@ -123,7 +123,12 @@ impl AppState {
                 self.busy_bot = Some(bot_id);
                 self.busy_turn = Some(turn_id);
             }
-            ClientEvent::SendFailed { bot_id, content, attachment_ids, error } => {
+            ClientEvent::SendFailed {
+                bot_id,
+                content,
+                attachment_ids,
+                error,
+            } => {
                 // Mark the optimistic row, unstick the busy flag the send
                 // set, retain the payload for retry_failed_send, and
                 // drain the queue (TurnError parity): the failed send
@@ -194,8 +199,21 @@ impl AppState {
                 self.daemon_health_error = None;
             }
             ClientEvent::Envelope(env) => self.apply_envelope(*env),
+            // The decide response's policy outcome lands before the resolved
+            // envelope; reconcile now, while the pending marker still exists
+            // (apply_approval clears it, taking the rollback evidence with it).
+            ClientEvent::ApprovalPolicyOutcome {
+                id,
+                policy_recorded,
+            } => {
+                self.reconcile_always_outcome(&id, policy_recorded);
+                self.rebuild_timeline();
+            }
             ClientEvent::WsStatus(status) => {
-                #[cfg(target_arch = "wasm32")] web_sys::console::log_1(&wasm_bindgen::JsValue::from_str("WSDBG2 state wsstatus applied"));
+                #[cfg(target_arch = "wasm32")]
+                web_sys::console::log_1(&wasm_bindgen::JsValue::from_str(
+                    "WSDBG2 state wsstatus applied",
+                ));
                 self.connection = status;
             }
             ClientEvent::PanelsLoaded(panels) => {
@@ -254,11 +272,12 @@ impl AppState {
             ClientEvent::ProviderLoginDone { rail_id, response } => {
                 self.provider_busy.remove(&rail_id);
                 if let Some(err) = &response.error {
-                    self.provider_errors
-                        .insert(rail_id.clone(), err.clone());
+                    self.provider_errors.insert(rail_id.clone(), err.clone());
                 }
-                if matches!(response.phase, ProviderLoginPhase::Completed | ProviderLoginPhase::Cancelled)
-                {
+                if matches!(
+                    response.phase,
+                    ProviderLoginPhase::Completed | ProviderLoginPhase::Cancelled
+                ) {
                     self.provider_login_sessions.remove(&rail_id);
                     if self.provider_code_target.as_deref() == Some(rail_id.as_str()) {
                         self.provider_code_target = None;
@@ -273,19 +292,25 @@ impl AppState {
                     self.queue_header_model_loads();
                 }
             }
-            ClientEvent::ProviderInstallProgress { rail_id, session_id, phase, tail } => {
+            ClientEvent::ProviderInstallProgress {
+                rail_id,
+                session_id,
+                phase,
+                tail,
+            } => {
                 // Worker poll of the daemon job: refresh the live job
                 // view in place (creating it if a failure cleared it
                 // and the poll is still running).
-                let job = self.provider_install_jobs.entry(rail_id.clone()).or_insert_with(|| {
-                    ProviderInstallJobView {
+                let job = self
+                    .provider_install_jobs
+                    .entry(rail_id.clone())
+                    .or_insert_with(|| ProviderInstallJobView {
                         session_id: String::new(),
                         phase: ProviderInstallPhase::Pending,
                         tail: String::new(),
                         action: ProviderInstallAction::Install,
                         started_at: Instant::now(),
-                    }
-                });
+                    });
                 if !session_id.is_empty() {
                     job.session_id = session_id;
                 }
@@ -294,10 +319,25 @@ impl AppState {
             }
             ClientEvent::ProviderInstallDone { rail_id, response } => {
                 self.provider_busy.remove(&rail_id);
+                // The terminal response carries no action, so read the
+                // job view before dropping it: a finished removal (the
+                // CLI is gone) must not leave the old account's cached
+                // models pickable, logout parity. Install/update keep
+                // their cache.
+                let was_uninstall = self
+                    .provider_install_jobs
+                    .get(&rail_id)
+                    .is_some_and(|job| job.action == ProviderInstallAction::Uninstall);
                 self.provider_install_jobs.remove(&rail_id);
+                // Cached models belong to the CLI account that just went
+                // away. Drop them when the removal landed, or whenever the
+                // terminal job reports the CLI is gone even though it
+                // failed/partially succeeded.
+                if !response.installed || (was_uninstall && response.ok) {
+                    self.invalidate_provider_models(&rail_id);
+                }
                 if let Some(err) = &response.error {
-                    self.provider_errors
-                        .insert(rail_id.clone(), err.clone());
+                    self.provider_errors.insert(rail_id.clone(), err.clone());
                 }
                 self.provider_install_results.insert(rail_id, response);
                 if self.header_model_menu_open {
@@ -310,7 +350,8 @@ impl AppState {
             ClientEvent::ProviderLogoutDone { rail_id, response } => {
                 self.provider_busy.remove(&rail_id);
                 let signed_out = response.ok;
-                self.provider_logout_results.insert(rail_id.clone(), response);
+                self.provider_logout_results
+                    .insert(rail_id.clone(), response);
                 if signed_out {
                     // The catalog reload (worker-side on success) flips
                     // the card to its login state; drop any stale
@@ -394,8 +435,7 @@ impl AppState {
                 // A landed save (deleted == false) clears the token
                 // input; a failed save never reaches this event, so
                 // the typed secret survives for a retry.
-                if !deleted && self.provider_token_target.as_deref() == Some(rail_id.as_str())
-                {
+                if !deleted && self.provider_token_target.as_deref() == Some(rail_id.as_str()) {
                     self.provider_token_target = None;
                     clear_edit(&mut self.provider_token_edit);
                 }
@@ -454,9 +494,7 @@ impl AppState {
                 // of being discarded behind the Offline flip. The
                 // next successful envelope/snapshot clears it and
                 // returns the connection to Live (note_transport_success).
-                self.bench_note = Some(format!(
-                    "Hata: {message} — Yeniden bağlanmayı deneyin."
-                ));
+                self.bench_note = Some(format!("Hata: {message} — Yeniden bağlanmayı deneyin."));
                 // A failed decide call surfaces only as this generic
                 // failure: roll its optimistic card back to Pending
                 // (and the approval mode it flipped) so the decision
@@ -467,7 +505,11 @@ impl AppState {
                 }
                 self.rebuild_timeline();
             }
-            ClientEvent::DaemonStatusLoaded { health, cursor, base_url } => {
+            ClientEvent::DaemonStatusLoaded {
+                health,
+                cursor,
+                base_url,
+            } => {
                 self.daemon_loading = false;
                 self.daemon_base_url = base_url;
                 self.daemon_cursor = cursor;
@@ -536,6 +578,41 @@ impl AppState {
                     Err(e) => self.vault_error = Some(e),
                 }
             }
+            ClientEvent::ToolPoliciesLoaded { bot_id, result } => {
+                // A response for a bot the pane no longer lists is stale
+                // (the user switched bots before it landed): drop it whole,
+                // including its loading flag, so the newer request keeps
+                // owning the pane.
+                if self.tool_policies_bot.as_deref() != Some(bot_id.as_str()) {
+                    return;
+                }
+                self.tool_policies_loading = false;
+                self.tool_policies_revoking = None;
+                match result {
+                    Ok(list) => {
+                        self.tool_policies = list;
+                        self.tool_policies_error = None;
+                    }
+                    Err(e) => self.tool_policies_error = Some(e),
+                }
+            }
+            ClientEvent::ToolPolicyRevoked(result) => {
+                self.tool_policies_revoking = None;
+                match result {
+                    Ok(removed) => {
+                        self.tool_policies_note = Some(if removed > 0 {
+                            "İzin geri alındı.".to_string()
+                        } else {
+                            "İzin zaten kaldırılmıştı.".to_string()
+                        });
+                        self.tool_policies_error = None;
+                    }
+                    Err(e) => {
+                        self.tool_policies_note = None;
+                        self.tool_policies_error = Some(e);
+                    }
+                }
+            }
             ClientEvent::PluginsLoaded(list) => {
                 self.plugins = list;
                 self.plugins_loading = false;
@@ -573,8 +650,8 @@ impl AppState {
                     if self.bot_edit.bot_pending_deadline.is_none() {
                         self.bot_edit.bot_pending_field = None;
                     }
-                    let appearance_saved = was_appearance_saving
-                        || committed_field.as_deref() == Some("appearance");
+                    let appearance_saved =
+                        was_appearance_saving || committed_field.as_deref() == Some("appearance");
                     if appearance_saved {
                         self.appearance_saved_note = Some("Görünüm kaydedildi.".to_string());
                     }
@@ -602,6 +679,23 @@ impl AppState {
                         "provider_config".to_string()
                     }
                 });
+                if key == "computer" {
+                    // The computer draft shows the pick before the server
+                    // confirms it; a rejected commit restores the
+                    // pre-commit snapshot taken by commit_computer_config
+                    // so the chips stop looking saved. The profile was
+                    // never written optimistically, so the draft is the
+                    // only copy that needs the rollback. Clearing the
+                    // pending marker lets the next echo seed the draft
+                    // from the server's confirmed copy again.
+                    if self.bot_edit.bot_pending_field.as_deref() == Some("computer") {
+                        self.bot_edit.bot_pending_field = None;
+                        self.bot_edit.bot_pending_deadline = None;
+                    }
+                    if let Some(prev) = self.bot_edit.computer_rollback.take() {
+                        self.bot_edit.computer = prev;
+                    }
+                }
                 if key == "appearance" {
                     self.appearance_error = Some(message.clone());
                 }
@@ -651,6 +745,84 @@ impl AppState {
                 self.archived_requested = false;
                 self.archived_error = Some(message);
             }
+            ClientEvent::ComputerSessionLoaded(session) => {
+                self.computer_loading.remove(&session.bot_id);
+                self.apply_computer_session(session);
+            }
+            ClientEvent::ComputerTakeoverSettled { bot_id, session } => {
+                self.computer_pending_takeover.remove(&bot_id);
+                self.apply_computer_session(session);
+            }
+            ClientEvent::ComputerStopSettled { bot_id, session } => {
+                self.computer_stopping.remove(&bot_id);
+                self.apply_computer_session(session);
+            }
+            ClientEvent::ComputerSessionFailed {
+                bot_id,
+                message,
+                status,
+                op,
+            } => {
+                match op {
+                    ComputerSessionOp::Load => {
+                        self.computer_loading.remove(&bot_id);
+                    }
+                    ComputerSessionOp::Takeover => {
+                        self.computer_pending_takeover.remove(&bot_id);
+                    }
+                    ComputerSessionOp::Stop => {
+                        self.computer_stopping.remove(&bot_id);
+                    }
+                }
+                // Raw server tokens ("driver unavailable:
+                // missing_binary") land as their Turkish line, so the
+                // error row and the NoDriver DTO reason never disagree
+                // in language. The next landed snapshot clears the
+                // line again (apply_computer_session).
+                let line = crate::computer_labels::computer_action_error_label(&message, status);
+                self.computer_action_error.insert(bot_id, line);
+            }
+            ClientEvent::ComputerFrameLoaded {
+                bot_id,
+                seq,
+                age_ms,
+                width,
+                height,
+                bytes,
+                driver_reason,
+            } => {
+                self.apply_computer_frame_loaded(
+                    bot_id,
+                    seq,
+                    age_ms,
+                    width,
+                    height,
+                    bytes,
+                    driver_reason,
+                );
+            }
+            ClientEvent::ComputerFrameFailed { bot_id, .. } => {
+                self.note_computer_frame_failed(&bot_id);
+            }
+            ClientEvent::ComputerAuditLoaded { bot_id, result } => {
+                // An answer for a bot the list no longer shows is stale
+                // (the user switched bots before it landed): dropped whole,
+                // including its loading flag, so the newer request keeps
+                // owning the panel.
+                if self.computer_audit_bot.as_deref() != Some(bot_id.as_str()) {
+                    return;
+                }
+                self.computer_audit_loading = false;
+                match result {
+                    Ok(rows) => {
+                        self.computer_audit = rows;
+                        self.computer_audit_error = None;
+                    }
+                    Err(e) => {
+                        self.computer_audit_error = Some(e);
+                    }
+                }
+            }
             ClientEvent::ArchivedBotDeleted { bot_id } => {
                 self.archived_bots.retain(|b| b.id != bot_id);
                 if self.archived_delete_confirm.as_deref() == Some(bot_id.as_str()) {
@@ -693,8 +865,28 @@ impl AppState {
                     self.apply_tool_result(&b, &turn_id, &tool_name, &output_preview, is_error);
                 }
             }
-            EventKind::TurnCompleted { turn_id, message } => {
+            EventKind::TurnCompleted {
+                turn_id,
+                message,
+                usage,
+            } => {
                 let b = message.bot_id.clone();
+                // Per-turn usage feeds the composer token chip for this
+                // bot (uncached bucket + cache axes as reported); a
+                // turn without a report leaves the last reported usage
+                // untouched instead of fabricating a zero.
+                if let Some(u) = &usage {
+                    self.last_turn_usage.insert(
+                        b.clone(),
+                        LastTurnUsage {
+                            input: u.uncached_input,
+                            cache_read: u.cache_read,
+                            cache_write: u.cache_write,
+                            output: u.output,
+                            estimated: u.estimated,
+                        },
+                    );
+                }
                 if self.find_turn_idx(&turn_id).is_some() {
                     // Live path: feed this bot's poll-clock turn
                     // duration into the worked-for line (the stamp
@@ -748,12 +940,7 @@ impl AppState {
                 resolved_model,
             } => {
                 if let Some(b) = env_bot {
-                    self.apply_turn_model_resolved(
-                        &b,
-                        &turn_id,
-                        &requested_model,
-                        &resolved_model,
-                    );
+                    self.apply_turn_model_resolved(&b, &turn_id, &requested_model, &resolved_model);
                 }
             }
             EventKind::ApprovalRequested { approval }
@@ -787,13 +974,19 @@ impl AppState {
                     self.rebuild_timeline();
                 }
             }
-            EventKind::PluginReloaded { plugin } => self.apply_plugin(plugin),
+            EventKind::PluginReloaded { plugin } => self.apply_plugin(*plugin),
             EventKind::PluginLog { entry } => self.apply_plugin_log(entry),
             EventKind::UiPanelUpdated { panel } => {
                 self.upsert_panel(panel);
             }
             EventKind::BotCompacted { .. } => {
                 // No surface for this kind yet.
+            }
+            EventKind::ComputerSessionChanged { session } => {
+                // Faz C §2.3: low-frequency state transitions only
+                // (start/stop/devral/iade/NoDriver/Disconnected);
+                // frames never ride this envelope.
+                self.apply_computer_session(*session);
             }
         }
         self.last_sync_hhmm = Some(now_hhmm());
@@ -891,5 +1084,148 @@ impl AppState {
         if cleared {
             self.drain_queue(bot_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod usage_and_uninstall_tests {
+    use super::*;
+    use kumo_proto::{ProviderInstallResponse, TurnUsageDto};
+
+    fn completed_envelope(usage: Option<TurnUsageDto>) -> EventEnvelope {
+        EventEnvelope {
+            event_id: 1,
+            bot_id: Some("bot-1".to_string()),
+            kind: EventKind::TurnCompleted {
+                turn_id: "turn-1".to_string(),
+                message: MessageDto {
+                    id: "msg-1".to_string(),
+                    bot_id: "bot-1".to_string(),
+                    role: MessageRole::Assistant,
+                    content_text: "cevap".to_string(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    token_count: 0,
+                    is_pruned: false,
+                    raw_artifact_path: None,
+                    attachments: Vec::new(),
+                    created_at: "2026-12-12T09:00:00".to_string(),
+                },
+                usage,
+            },
+            created_at: "2026-12-12T09:00:00".to_string(),
+        }
+    }
+
+    #[test]
+    fn turn_completed_with_usage_stores_last_turn_usage_for_the_bot() {
+        let mut s = AppState::new();
+        s.apply_envelope(completed_envelope(Some(TurnUsageDto {
+            uncached_input: 12_400,
+            cache_read: Some(128_400),
+            cache_write: None,
+            output: 3_210,
+            estimated: true,
+        })));
+        assert_eq!(
+            s.last_turn_usage.get("bot-1"),
+            Some(&LastTurnUsage {
+                input: 12_400,
+                cache_read: Some(128_400),
+                cache_write: None,
+                estimated: true,
+                output: 3_210,
+            }),
+            "the composer chip reads this bot's last reported turn"
+        );
+    }
+
+    #[test]
+    fn turn_completed_without_usage_stores_nothing() {
+        let mut s = AppState::new();
+        s.apply_envelope(completed_envelope(None));
+        assert!(
+            s.last_turn_usage.is_empty(),
+            "no report means the chip stays hidden, never a fabricated zero"
+        );
+    }
+
+    fn install_done_event(ok: bool) -> ClientEvent {
+        ClientEvent::ProviderInstallDone {
+            rail_id: "acp_opencode".to_string(),
+            response: ProviderInstallResponse {
+                ok,
+                session_id: None,
+                installed: ok,
+                command: None,
+                output: None,
+                detail: None,
+                error: if ok {
+                    None
+                } else {
+                    Some("başarısız".to_string())
+                },
+                next_step: ProviderSetupStep::Ready,
+            },
+        }
+    }
+
+    #[test]
+    fn uninstall_done_invalidates_cached_models_install_done_keeps_them() {
+        let cached = vec![ProviderModelInfo {
+            id: "demo-model".to_string(),
+            display_name: None,
+            is_free: false,
+            context_window: None,
+            supported_efforts: Vec::new(),
+            default_effort: None,
+            price_input_micro_per_mtok: None,
+            price_output_micro_per_mtok: None,
+            supports_vision: None,
+            supports_tools: None,
+            supports_reasoning: false,
+        }];
+
+        // Uninstall success: the removed CLI's cached models drop
+        // everywhere, like a sign-out.
+        let mut s = AppState::new();
+        s.provider_models
+            .insert("acp_opencode".to_string(), cached.clone());
+        s.provider_install_jobs.insert(
+            "acp_opencode".to_string(),
+            ProviderInstallJobView {
+                session_id: "job-1".to_string(),
+                phase: ProviderInstallPhase::Completed,
+                tail: String::new(),
+                action: ProviderInstallAction::Uninstall,
+                started_at: Instant::now(),
+            },
+        );
+        s.apply_client_event(install_done_event(true));
+        assert!(
+            !s.provider_models.contains_key("acp_opencode"),
+            "a removed CLI leaves no pickable cached models"
+        );
+        assert!(!s.provider_install_jobs.contains_key("acp_opencode"));
+
+        // Install success: the decision differs only by action, and
+        // the refreshed cache survives.
+        let mut s = AppState::new();
+        s.provider_models.insert("acp_opencode".to_string(), cached);
+        s.provider_install_jobs.insert(
+            "acp_opencode".to_string(),
+            ProviderInstallJobView {
+                session_id: "job-1".to_string(),
+                phase: ProviderInstallPhase::Completed,
+                tail: String::new(),
+                action: ProviderInstallAction::Install,
+                started_at: Instant::now(),
+            },
+        );
+        s.apply_client_event(install_done_event(true));
+        assert!(
+            s.provider_models.contains_key("acp_opencode"),
+            "an install keeps the model cache"
+        );
     }
 }

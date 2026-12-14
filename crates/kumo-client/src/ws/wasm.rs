@@ -77,8 +77,14 @@ pub(super) async fn run_loop_wasm(
             match control_rx.recv().await {
                 Some(control) => {
                     let _ = handle_control(
-                        control, &shared, store.as_ref(), &mut base_url, &mut cursor,
-                        &mut stopped, &mut attempt, &status_tx,
+                        control,
+                        &shared,
+                        store.as_ref(),
+                        &mut base_url,
+                        &mut cursor,
+                        &mut stopped,
+                        &mut attempt,
+                        &status_tx,
                     );
                     continue 'outer;
                 }
@@ -113,21 +119,24 @@ pub(super) async fn run_loop_wasm(
                         };
                         let _ = tx.send(msg);
                     }
-                }) as Box<dyn FnMut(web_sys::MessageEvent)>);
+                })
+                    as Box<dyn FnMut(web_sys::MessageEvent)>);
                 socket.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
                 let onclose = Closure::wrap(Box::new({
                     let tx = socket_tx.clone();
                     move |_: web_sys::CloseEvent| {
                         let _ = tx.send(SocketEvent::Closed);
                     }
-                }) as Box<dyn FnMut(web_sys::CloseEvent)>);
+                })
+                    as Box<dyn FnMut(web_sys::CloseEvent)>);
                 socket.set_onclose(Some(onclose.as_ref().unchecked_ref()));
                 let onerror = Closure::wrap(Box::new({
                     let tx = socket_tx.clone();
                     move |_: web_sys::ErrorEvent| {
                         let _ = tx.send(SocketEvent::Error);
                     }
-                }) as Box<dyn FnMut(web_sys::ErrorEvent)>);
+                })
+                    as Box<dyn FnMut(web_sys::ErrorEvent)>);
                 socket.set_onerror(Some(onerror.as_ref().unchecked_ref()));
 
                 'inner: loop {
@@ -139,8 +148,14 @@ pub(super) async fn run_loop_wasm(
                     match futures_util::future::select(control_fut, socket_fut).await {
                         futures_util::future::Either::Left((Some(ctrl), _)) => {
                             let flow = handle_control(
-                                ctrl, &shared, store.as_ref(), &mut base_url, &mut cursor,
-                                &mut stopped, &mut attempt, &status_tx,
+                                ctrl,
+                                &shared,
+                                store.as_ref(),
+                                &mut base_url,
+                                &mut cursor,
+                                &mut stopped,
+                                &mut attempt,
+                                &status_tx,
                             );
                             if flow == Flow::Break {
                                 break 'inner;
@@ -148,40 +163,47 @@ pub(super) async fn run_loop_wasm(
                         }
                         futures_util::future::Either::Left((None, _)) => return,
                         futures_util::future::Either::Right((event, _)) => match event {
-                                Some(SocketEvent::Open) => {
-                                    attempt = 0;
-                                    let _ = status_tx.send((WsStatus::Connected, 0));
+                            Some(SocketEvent::Open) => {
+                                attempt = 0;
+                                let _ = status_tx.send((WsStatus::Connected, 0));
+                            }
+                            Some(SocketEvent::Text(text)) => {
+                                let outcome = parse_ws_frame(text.as_str());
+                                if outcome.malformed > 0 {
+                                    shared
+                                        .malformed
+                                        .fetch_add(outcome.malformed, Ordering::Relaxed);
+                                    tracing::warn!(
+                                        malformed = outcome.malformed,
+                                        "ignored malformed websocket frame(s)"
+                                    );
                                 }
-                                Some(SocketEvent::Text(text)) => {
-                                    let outcome = parse_ws_frame(text.as_str());
-                                    if outcome.malformed > 0 {
-                                        shared.malformed.fetch_add(outcome.malformed, Ordering::Relaxed);
-                                        tracing::warn!(
-                                            malformed = outcome.malformed,
-                                            "ignored malformed websocket frame(s)"
+                                for envelope in outcome.events {
+                                    // Same cursor-after-send contract as
+                                    // the native loop: advance only when
+                                    // the forward succeeded.
+                                    let event_id = envelope.event_id;
+                                    if events_tx.send(envelope).is_ok() {
+                                        advance_cursor(
+                                            &shared,
+                                            store.as_ref(),
+                                            &base_url,
+                                            &mut cursor,
+                                            event_id,
                                         );
                                     }
-                                    for envelope in outcome.events {
-                                        // Same cursor-after-send contract as
-                                        // the native loop: advance only when
-                                        // the forward succeeded.
-                                        let event_id = envelope.event_id;
-                                        if events_tx.send(envelope).is_ok() {
-                                            advance_cursor(
-                                                &shared, store.as_ref(), &base_url, &mut cursor,
-                                                event_id,
-                                            );
-                                        }
-                                    }
                                 }
-                                Some(SocketEvent::Binary) => {
-                                    shared.malformed.fetch_add(1, Ordering::Relaxed);
-                                    tracing::warn!("ignored binary websocket frame");
-                                }
-                                Some(SocketEvent::Closed) | Some(SocketEvent::Error) | None => break 'inner,
                             }
-                        }
+                            Some(SocketEvent::Binary) => {
+                                shared.malformed.fetch_add(1, Ordering::Relaxed);
+                                tracing::warn!("ignored binary websocket frame");
+                            }
+                            Some(SocketEvent::Closed) | Some(SocketEvent::Error) | None => {
+                                break 'inner
+                            }
+                        },
                     }
+                }
 
                 socket.set_onopen(None);
                 socket.set_onmessage(None);
@@ -213,21 +235,25 @@ pub(super) async fn run_loop_wasm(
             let control_fut = Box::pin(async { control_rx.recv().await });
             match futures_util::future::select(timer_fut, control_fut).await {
                 futures_util::future::Either::Left(((), _)) => break 'wait,
-                futures_util::future::Either::Right((control, _)) => {
-                    match control {
-                        Some(ctrl) => {
-                            let flow = handle_control(
-                                ctrl, &shared, store.as_ref(), &mut base_url, &mut cursor,
-                                &mut stopped, &mut attempt, &status_tx,
-                            );
-                            if flow == Flow::Continue {
-                                continue 'wait;
-                            }
-                            break 'wait;
+                futures_util::future::Either::Right((control, _)) => match control {
+                    Some(ctrl) => {
+                        let flow = handle_control(
+                            ctrl,
+                            &shared,
+                            store.as_ref(),
+                            &mut base_url,
+                            &mut cursor,
+                            &mut stopped,
+                            &mut attempt,
+                            &status_tx,
+                        );
+                        if flow == Flow::Continue {
+                            continue 'wait;
                         }
-                        None => return,
+                        break 'wait;
                     }
-                }
+                    None => return,
+                },
             }
         }
     }

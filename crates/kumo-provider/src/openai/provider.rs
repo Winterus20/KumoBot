@@ -190,6 +190,14 @@ impl ModelProvider for OpenAiCompatProvider {
 }
 
 /// Build the OpenAI-compatible `/chat/completions` JSON payload.
+///
+/// Prompt-cache breakpoints are deliberately not serialized. The rails this adapter serves
+/// (OpenAI, OpenRouter, TokenHarbor, Ollama, DeepSeek, Cline) cache prompt prefixes implicitly,
+/// and the explicit breakpoint fields (`prompt_cache_options` / `prompt_cache_breakpoint` on
+/// content parts, `prompt_cache_key` on the body) are newer-model / first-party-only additions:
+/// sending them unconditionally turns an unknown field into a 400 on strict proxies and drops
+/// caching on every rail. `ChatMessage::cache_control` is therefore ignored here: it neither
+/// reshapes message content nor adds a field to this body.
 pub fn build_openai_request_body(req: &ProviderRequest, send_stream_options: bool) -> Value {
     let mut messages = Vec::new();
     if !req.system_prompt.is_empty() {
@@ -251,10 +259,37 @@ pub fn build_openai_request_body(req: &ProviderRequest, send_stream_options: boo
                 }
             }
             MessageRole::Tool => {
+                // Faz D §4.3: with ephemeral images attached, the tool
+                // content becomes a part array (text + image_url data
+                // URIs); without them it stays the plain string exactly
+                // as before.
+                let content = if msg.images.is_empty() {
+                    json!(msg.content)
+                } else {
+                    let mut parts = Vec::with_capacity(msg.images.len() + 1);
+                    if !msg.content.is_empty() {
+                        parts.push(json!({
+                            "type": "text",
+                            "text": msg.content,
+                        }));
+                    }
+                    for image in &msg.images {
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": {
+                                "url": format!(
+                                    "data:{};base64,{}",
+                                    image.mime, image.data_base64
+                                ),
+                            },
+                        }));
+                    }
+                    Value::Array(parts)
+                };
                 messages.push(json!({
                     "role": "tool",
                     "tool_call_id": msg.tool_call_id.as_deref().unwrap_or(""),
-                    "content": msg.content,
+                    "content": content,
                 }));
             }
         }

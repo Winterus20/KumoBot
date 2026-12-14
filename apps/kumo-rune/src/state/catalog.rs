@@ -168,6 +168,7 @@ impl AppState {
         let label = match action {
             ProviderInstallAction::Install => "Kurulum sürüyor…",
             ProviderInstallAction::Update => "Güncelleme sürüyor…",
+            ProviderInstallAction::Uninstall => "Kaldırma sürüyor…",
         };
         if !self.begin_provider_action(rail_id, label) {
             return;

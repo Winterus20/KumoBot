@@ -261,7 +261,11 @@ impl MemoryEngine {
 /// the requested cut, `fallback_from_end` decides the failure mode: `true` scans forward for the
 /// next clean boundary (compacting more), `false` returns `0`, which callers read as "nothing to
 /// compact" — a malformed window is never split.
-pub(crate) fn safe_compact_boundary(active: &[MessageDto], keep: usize, fallback_from_end: bool) -> usize {
+pub(crate) fn safe_compact_boundary(
+    active: &[MessageDto],
+    keep: usize,
+    fallback_from_end: bool,
+) -> usize {
     // A single message is the whole window: there is nothing to compact and no boundary index
     // that could be valid.
     if active.len() < 2 {

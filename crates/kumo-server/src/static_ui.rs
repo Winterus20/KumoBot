@@ -37,7 +37,10 @@ pub(crate) fn parse_static_ui_dir(raw: Option<std::ffi::OsString>) -> Option<Pat
 /// matched by extension, so `.wasm` gets `application/wasm`, and unknown
 /// paths fall back to `index.html` for client-side routing), while every
 /// other method keeps the API-only 404.
-pub(crate) async fn static_ui_handler(Extension(dir): Extension<PathBuf>, req: Request) -> Response {
+pub(crate) async fn static_ui_handler(
+    Extension(dir): Extension<PathBuf>,
+    req: Request,
+) -> Response {
     if *req.method() != Method::GET && *req.method() != Method::HEAD {
         return StatusCode::NOT_FOUND.into_response();
     }

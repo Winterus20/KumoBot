@@ -22,13 +22,12 @@ struct TestEnv {
 
 impl TestEnv {
     fn new(label: &str) -> Self {
-        let dir = std::env::temp_dir()
-            .join(format!("kumo_hooks_{label}_{}", Uuid::new_v4().simple()));
+        let dir =
+            std::env::temp_dir().join(format!("kumo_hooks_{label}_{}", Uuid::new_v4().simple()));
         let plugins_dir = dir.join("plugins");
         std::fs::create_dir_all(&plugins_dir).unwrap();
         let db = Db::open_in_memory().unwrap();
-        let vault =
-            Vault::open(dir.join("vault.json"), Some("test-master-passphrase")).unwrap();
+        let vault = Vault::open(dir.join("vault.json"), Some("test-master-passphrase")).unwrap();
         let (tx, _rx) = broadcast::channel(64);
         let gate = ApprovalGate::with_broadcaster(db.clone(), tx.clone());
         let mgr = PluginManager::new(&plugins_dir, db.clone(), vault.clone(), gate.clone(), tx);

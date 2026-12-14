@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kumo_proto::{
-    BotProfile, BotRole, CreateBotRequest, EventEnvelope, EventKind, ProviderKind,
+    BotProfile, BotRole, ComputerConfig, ComputerPermissionLevel, CreateBotRequest, EventEnvelope,
+    EventKind, ProviderKind,
 };
 use kumo_provider::{MockTurn, ProviderStreamChunk, ProviderUsage};
 use kumod::{start_daemon, DaemonOptions, RunningDaemon};
@@ -76,6 +77,14 @@ async fn ensure_primary_bot(daemon: &RunningDaemon) -> BotProfile {
         .state
         .bot_manager
         .create_bot(CreateBotRequest {
+            // The approval-sync scenario drives `shell_exec`, which only asks
+            // at `AskAll`/`Automatic`; the shipped default is `Open` (ask
+            // nothing, audit everything), so a bare bot would never raise
+            // `approval_requested` and the scenario would wait forever.
+            computer: Some(ComputerConfig {
+                permission_level: ComputerPermissionLevel::AskAll,
+                ..ComputerConfig::default()
+            }),
             name: "Kumo Prime".to_string(),
             role: Some(BotRole::Primary),
             provider: ProviderKind::OpenAiCompat,

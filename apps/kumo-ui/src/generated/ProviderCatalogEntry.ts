@@ -42,6 +42,12 @@ update_available: boolean,
  */
 update_command: string | null, 
 /**
+ * Human-readable uninstall command, shown verbatim in the UI;
+ * `None` when the CLI is not installed or the daemon has no
+ * unattended removal path for it (manual-only rails).
+ */
+uninstall_command: string | null, 
+/**
  * Whether this rail's CLI dependency is installed, missing, or none
  * is required (see [`ProviderInstallState`]).
  */
