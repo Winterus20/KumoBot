@@ -368,6 +368,7 @@ impl ExternalAgentManager {
     /// bot is currently served by, so evict/reuse tests can prove reuse
     /// (same client object) and eviction (the old client is dead).
     #[cfg(test)]
+    #[allow(dead_code)] // provider-expansion lifecycle tests (pending port)
     pub(crate) fn cached_acp_client_for_test(&self, kumo_bot_id: &str) -> Option<AcpClient> {
         self.cached_acp(kumo_bot_id).map(|entry| entry.client)
     }
@@ -385,6 +386,7 @@ impl ExternalAgentManager {
     /// then has to bootstrap a **fresh** process from the stored session id,
     /// which is the path the resume/load fallback governs.
     #[cfg(test)]
+    #[allow(dead_code)] // provider-expansion lifecycle tests (pending port)
     pub(crate) async fn evict_acp_for_restart_for_test(&self, kumo_bot_id: &str) {
         if let Some(cached) = self.cached_acp(kumo_bot_id) {
             self.evict_persistent_acp(kumo_bot_id, &cached).await;
@@ -394,6 +396,7 @@ impl ExternalAgentManager {
     /// Test-only reader for the store the manager was built with, so lifecycle
     /// tests can assert what `persist_acp_session` actually wrote.
     #[cfg(test)]
+    #[allow(dead_code)] // provider-expansion lifecycle tests (pending port)
     pub(crate) fn db_for_test(&self) -> Db {
         self.db.clone()
     }

@@ -98,7 +98,7 @@ fn maps_copilot_permission_kinds_and_summarizes() {
 async fn copilot_permission_handler_bridges_approve_and_deny_via_approval_gate() {
     let db = Db::open_in_memory().unwrap();
     let (event_tx, mut event_rx) = broadcast::channel::<EventEnvelope>(32);
-    let gate = ApprovalGate::with_broadcaster(db, event_tx);
+    let gate = ApprovalGate::with_broadcaster(db.clone(), event_tx);
 
     let gate_for_decider = gate.clone();
     let decider = tokio::spawn(async move {
@@ -118,6 +118,7 @@ async fn copilot_permission_handler_bridges_approve_and_deny_via_approval_gate()
                             decision,
                             decided_by: "reviewer".into(),
                             reason: None,
+                            always: false,
                         },
                     )
                     .await
@@ -132,6 +133,8 @@ async fn copilot_permission_handler_bridges_approve_and_deny_via_approval_gate()
     let handler = KumoCopilotPermissionHandler {
         approval_gate: gate,
         bot_id: "bot_cp".into(),
+        permission_level: kumo_proto::ComputerPermissionLevel::AskAll,
+        db: db.clone(),
         timeout: Duration::from_secs(10),
         event_tx: None,
         cancel_notify: Arc::new(Notify::new()),
@@ -718,6 +721,7 @@ fn bot_with_model(model: &str) -> BotProfile {
         enabled_plugins: Vec::new(),
         max_delegation_depth: 3,
         appearance: kumo_proto::BotAppearance::default(),
+        computer: kumo_proto::ComputerConfig::default(),
         created_at: "2026-12-07T00:00:00Z".into(),
         updated_at: "2026-12-07T00:00:00Z".into(),
     }

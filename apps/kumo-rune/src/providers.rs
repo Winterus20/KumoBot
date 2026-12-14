@@ -2834,6 +2834,7 @@ mod tests {
             latest_cli_version: None,
             update_available: false,
             update_command: None,
+            uninstall_command: None,
             install_state: ProviderInstallState::NotRequired,
         }
     }

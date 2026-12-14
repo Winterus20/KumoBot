@@ -316,7 +316,7 @@ rl.on("line", (line) => {
 
     let db = Db::open_in_memory().unwrap();
     let (event_tx, mut event_rx) = broadcast::channel::<EventEnvelope>(64);
-    let gate = ApprovalGate::with_broadcaster(db, event_tx);
+    let gate = ApprovalGate::with_broadcaster(db.clone(), event_tx);
 
     // Auto-approve the incoming approval request from the mock ACP agent
     let gate_approver = gate.clone();
@@ -330,6 +330,7 @@ rl.on("line", (line) => {
                             decision: ApprovalDecision::Approve,
                             decided_by: "test-user".into(),
                             reason: None,
+                            always: false,
                         },
                     )
                     .await
@@ -351,6 +352,8 @@ rl.on("line", (line) => {
         Some(AcpPermissionContext {
             approval_gate: gate.clone(),
             bot_id: "bot_acp_1".into(),
+            permission_level: kumo_proto::ComputerPermissionLevel::AskAll,
+            db: db.clone(),
             timeout: Duration::from_secs(10),
             workspace_root: temp_dir.clone(),
         }),
