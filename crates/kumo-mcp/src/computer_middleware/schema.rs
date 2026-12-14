@@ -56,7 +56,7 @@ const RISK_PARAM_DESCRIPTION: &str =
 
 /// One-line default-path note appended to every tool `batch_actions` can
 /// wrap: multi-step work belongs in a batch, not in a call per step.
-const MULTI_STEP_HINT: &str = "MULTI-STEP: for two or more UI steps on the same window, call `batch_actions` once (same gated steps, one tool call, and `observe_after: true` ends it with a single observation) instead of issuing one call per step.";
+const MULTI_STEP_HINT: &str = "MULTI-STEP: for two or more UI steps on the same window, call `batch_actions` once (same gated steps, one tool call, and it ends with a single observation by default — `observe_after` defaults to true — instead of a follow-up `get_window_state`) instead of issuing one call per step. A cheap between-step check stops the batch at the first step whose assumed window/target no longer holds and returns partial results.";
 
 /// Augment a single `cua-driver` tool's `description` and `inputSchema` in place.
 pub fn augment_computer_tool_schema(
@@ -287,7 +287,7 @@ pub fn augment_computer_tool_schema(
 pub fn synthetic_batch_actions_tool_json() -> Value {
     json!({
         "name": "batch_actions",
-        "description": "FIRST CHOICE for any task that needs two or more UI steps on the same window: execute a whole sequence (click, double_click, right_click, drag, scroll, type_text, press_key, hotkey, set_value, move_cursor, bring_to_front) in ONE tool call instead of one call per step. Every step enforces KumoBot's takeover, offscreen/chrome-overlap, and sensitive-form guards. Maximum 20 steps (25 total expanded actions with repeat). Pass `observe_after: true` to end the batch with a single fresh observation (`content_only` tree + revision) instead of a separate follow-up `get_window_state`: the batch's own read IS the post-state read (the dispatch gate skips its own post-read when the batch already observed), so a batch costs exactly ONE tree walk, not two. A batch is itself an action: declare its `risk` at the top level (required in the automatic approval mode, same rule as the single action tools).",
+        "description": "FIRST CHOICE for any task that needs two or more UI steps on the same window: execute a whole sequence (click, double_click, right_click, drag, scroll, type_text, press_key, hotkey, set_value, move_cursor, bring_to_front) in ONE tool call instead of one call per step. Every step enforces KumoBot's takeover, offscreen/chrome-overlap, and sensitive-form guards. Maximum 20 steps (25 total expanded actions with repeat). The batch ends with a single fresh observation (`content_only` tree + revision) unless `observe_after: false`: that read IS the post-state read (the dispatch gate skips its own post-read when the batch already observed), so a batch costs exactly ONE tree walk rather than a walk plus a follow-up `get_window_state`. Before each step one cheap check confirms that step's own assumed window/target still holds: a `list_windows` enumeration (window list only, no tree walk) plus at most one OS window-visibility probe per window per batch; if the picture no longer holds, the batch stops there and returns partial results with `aborted_at_step` and `abort_reason` instead of firing the remaining steps on a stale picture. `executed` counts only actions that actually fired; a step a guard refused is reported in `rejected`. A batch is itself an action: declare its `risk` at the top level (required in the automatic approval mode, same rule as the single action tools).",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -297,10 +297,10 @@ pub fn synthetic_batch_actions_tool_json() -> Value {
                 "window_id": { "type": "integer", "description": "Default target HWND for steps that omit window_id/element_token." },
                 "session": { "type": "string", "description": "Optional session label passed through to steps." },
                 "delay_ms": { "type": "integer", "minimum": 0, "maximum": MAX_STEP_DELAY_MS, "default": DEFAULT_BATCH_STEP_DELAY_MS, "description": "Default pause in milliseconds between expanded steps (0-2000)." },
-                "stop_on_error": { "type": "boolean", "default": true, "description": "Stop immediately when a step fails (default true)." },
+                "stop_on_error": { "type": "boolean", "default": true, "description": "Stop immediately when a step fails (default true). A between-step predicate mismatch stops the batch regardless of this flag: the remaining steps were planned against a picture that no longer holds." },
                 "risk": { "type": "string", "enum": ["low", "high"], "description": RISK_PARAM_DESCRIPTION },
                 "foreground_fallback": { "type": "boolean", "default": false, "description": "If a step fails with `background_unavailable`, retry that step with `delivery_mode: \"foreground\"`." },
-                "observe_after": { "type": "boolean", "default": false, "description": "If true, ends the batch with exactly ONE `get_window_state` (`content_only: true`; `include_screenshot` follows `observe_screenshot`) and returns the fresh revision and tree. This read is also the gate's post-state read, so the batch then costs one tree walk total; prefer it over a separate `get_window_state` after the batch." },
+                "observe_after": { "type": "boolean", "default": true, "description": "Defaults to true: the batch ends with exactly ONE `get_window_state` (`content_only: true`; `include_screenshot` follows `observe_screenshot`) and returns the fresh revision and tree. This read is also the gate's post-state read, so the batch costs one tree walk total; that is why it is on by default and why a follow-up `get_window_state` is unnecessary. Set false only when no observation is wanted at all." },
                 "observe_screenshot": { "type": "boolean", "default": false, "description": "If true and `observe_after` is true, the post-batch `get_window_state` also requests a screenshot (`include_screenshot: true`), pre-downscaled to the 1280x720 class (`max_width`/`max_height` override) so a following `zoom` can still use this read. Default false keeps the screenshot-free observe read." },
                 "observe_max_width": { "type": "integer", "minimum": 320, "maximum": 3840, "description": "Pre-downscale width bound of the `observe_screenshot` frame (default 1280); the driver applies the longer of width/height as its long-edge bound." },
                 "observe_max_height": { "type": "integer", "minimum": 320, "maximum": 2160, "description": "Pre-downscale height bound of the `observe_screenshot` frame (default 720); the driver applies the longer of width/height as its long-edge bound." },
@@ -718,7 +718,10 @@ mod tests {
             "the single-walk guarantee must be stated: {desc}"
         );
         let props = &def["inputSchema"]["properties"];
-        assert_eq!(props["observe_after"]["default"], false);
+        assert_eq!(
+            props["observe_after"]["default"], true,
+            "a batch observes by default: one walk per batch, not a walk + a follow-up read"
+        );
         assert_eq!(props["observe_screenshot"]["default"], false);
         assert!(
             props["observe_after"]["description"]

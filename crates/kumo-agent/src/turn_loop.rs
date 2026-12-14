@@ -2,6 +2,7 @@
 //! thought flushing.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use super::control::apply_route_overlay;
 use super::support::{estimate_tokens, journal_step_index, tool_batch_signature, turn_usage_json};
@@ -35,6 +36,88 @@ pub(crate) fn turn_completed_usage(turn: &TurnUsage) -> Option<TurnUsageDto> {
         output: turn.normalized.output,
         estimated: turn.estimated,
     })
+}
+
+/// Per-turn timing accumulators (measurement only; control flow untouched).
+///
+/// The split answers "where did the turn's wall clock go": `model_ms` is the
+/// provider round-trip alone (the request — context build, hooks, journal —
+/// is fully assembled before the timer starts), `tool_ms` is every
+/// `execute_single_tool` dispatch summed (approval waiting included, since the
+/// approval gate lives inside the tool call), and `tool_calls` is how many
+/// calls were actually dispatched.
+///
+/// Division of labour with the bench report: the middleware-side read-cost
+/// counters (`full_tree_reads`/`light_polls`) live in `kumo-mcp`, which this
+/// crate does not reach, so they are logged there (one line per dispatch, plus
+/// the cumulative total) and stay `null` in the bench report rather than being
+/// invented here.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TurnTimingTotals {
+    pub model_ms: u64,
+    pub tool_ms: u64,
+    pub tool_calls: u64,
+}
+
+/// Emits the per-turn timing line exactly once, on **every** exit path.
+///
+/// A guard is what makes "once per turn" true without an emit at each
+/// `return`: normal completion, hook block, loop breaker, truncation and
+/// cancellation all drop it. The identifiers are cloned (two small strings per
+/// turn) so the guard never borrows `ctx`, which the loop mutates while it
+/// applies a route overlay.
+///
+/// The numbers are honest as measured: a turn that fails before its first
+/// model call reports zeros, and a turn dropped mid-flight reports what it had
+/// reached.
+pub(crate) struct TurnTimingReporter {
+    bot_id: String,
+    turn_id: String,
+    totals: TurnTimingTotals,
+}
+
+impl TurnTimingReporter {
+    pub(crate) fn new(bot_id: &str, turn_id: &str) -> Self {
+        Self {
+            bot_id: bot_id.to_string(),
+            turn_id: turn_id.to_string(),
+            totals: TurnTimingTotals::default(),
+        }
+    }
+
+    /// Saturating (never panicking) elapsed accumulation in milliseconds.
+    pub(crate) fn add_model_ms(&mut self, ms: u64) {
+        self.totals.model_ms = self.totals.model_ms.saturating_add(ms);
+    }
+
+    /// One dispatched tool call: one call counted, its elapsed time added.
+    pub(crate) fn add_tool_call(&mut self, ms: u64) {
+        self.totals.tool_calls = self.totals.tool_calls.saturating_add(1);
+        self.totals.tool_ms = self.totals.tool_ms.saturating_add(ms);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn totals(&self) -> TurnTimingTotals {
+        self.totals
+    }
+}
+
+impl Drop for TurnTimingReporter {
+    fn drop(&mut self) {
+        tracing::debug!(
+            bot_id = %self.bot_id,
+            turn_id = %self.turn_id,
+            model_ms = self.totals.model_ms,
+            tool_ms = self.totals.tool_ms,
+            tool_calls = self.totals.tool_calls,
+            "turn timing"
+        );
+    }
+}
+
+/// Milliseconds elapsed since `started`, saturating at `u64::MAX`.
+pub(crate) fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Default number of consecutive failing tool results before the
@@ -279,6 +362,47 @@ fn restore_hook_images(messages: &mut [ChatMessage], table: &HashMap<String, Too
     }
 }
 
+/// Character budget for the goal text handed to the shadow measurement arm.
+///
+/// The goal is one datum for a cheap closed-set decision, not a second
+/// prompt: a pasted log or a long spec would inflate the request without
+/// making the choice easier. The cut is plain (no ellipsis marker), and the
+/// text itself is never logged — callers may report its length only.
+const SHADOW_GOAL_MAX_CHARS: usize = 2_000;
+
+/// The turn's own request text: the content of the **last** `User` message
+/// of the request that was just sent.
+///
+/// Everything else in that message list is excluded by role rather than by
+/// position: the system prompt lives outside `messages`, the
+/// `<system-update>` tail blocks are `System`, and assistant/tool rows are
+/// never the user's request. `None` for a missing, blank or whitespace-only
+/// user message, which is what keeps the shadow arm fail-closed.
+fn shadow_goal_from_messages(messages: &[ChatMessage]) -> Option<String> {
+    let message = messages
+        .iter()
+        .rev()
+        .find(|message| message.role == MessageRole::User)?;
+    let text = message.content.trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some(text.chars().take(SHADOW_GOAL_MAX_CHARS).collect())
+}
+
+/// The goal a turn hands down to the computer gate, or nothing at all.
+///
+/// `armed` is the decision arm's own presence (`KUMO_DECISION_SHADOW=shadow`
+/// on this process): with the flag off the measurement has no consumer, so
+/// the turn copies no text and pays no cost — that keeps "flag off ⇒ turn
+/// behaviour unchanged" structural instead of a branch inside the gate.
+fn turn_goal_for_shadow(armed: bool, messages: &[ChatMessage]) -> Option<String> {
+    if !armed {
+        return None;
+    }
+    shadow_goal_from_messages(messages)
+}
+
 impl AgentLoop {
     pub(crate) async fn execute_turn_loop(
         &self,
@@ -342,6 +466,11 @@ impl AgentLoop {
         if is_external_provider(ctx.bot.provider) {
             return self.execute_external_turn(ctx, initial_user_text).await;
         }
+
+        // Measurement only (P0-A): every provider round-trip and every tool
+        // dispatch is timed, and the totals leave as one machine-readable line
+        // when this turn ends. Nothing here reads back into a decision.
+        let mut timing = TurnTimingReporter::new(&ctx.bot_id, &ctx.turn_id);
 
         let mut prev_call_signature: Option<String> = None;
         let mut consecutive_identical: usize = 0;
@@ -558,7 +687,12 @@ impl AgentLoop {
             }
 
             // Stream completion from ModelProvider with instant cancellation support.
-            let mut acc = self.stream_with_retry(&ctx, &provider, &req).await?;
+            // The timer wraps the provider round-trip (retries included) and stops
+            // before the response is post-processed, so `model_ms` is model time.
+            let model_started = Instant::now();
+            let streamed = self.stream_with_retry(&ctx, &provider, &req).await;
+            timing.add_model_ms(elapsed_ms(model_started));
+            let mut acc = streamed?;
 
             let usage = acc.usage.clone();
             let mut assistant_text = std::mem::take(&mut acc.text);
@@ -908,6 +1042,12 @@ impl AgentLoop {
             // Execute each tool call sequentially in this turn step.
             let mut tool_results: Vec<NewMessage> = Vec::with_capacity(tool_calls.len());
             let mut interrupted: Option<InterruptCause> = None;
+            // Shadow measurement (decision-layer P0): the goal is this turn's
+            // own request text, resolved once from the request just sent and
+            // handed down to the computer gate. It is computed only when the
+            // measurement arm exists, so a flag-off process copies nothing.
+            let turn_goal =
+                turn_goal_for_shadow(crate::computer_shadow::global().is_some(), &req.messages);
             for tc in &tool_calls {
                 if ctx.cancel.is_cancelled() {
                     interrupted = Some(InterruptCause::Cancelled);
@@ -923,7 +1063,16 @@ impl AgentLoop {
                 )
                 .await;
 
-                match self.execute_single_tool(&ctx, tc).await {
+                // Timed per dispatch: the approval gate runs inside this call,
+                // so approval waiting is included in `tool_ms` (the bench
+                // separates it from the approval events' own timestamps).
+                let tool_started = Instant::now();
+                let tool_outcome = self
+                    .execute_single_tool_with_goal(&ctx, tc, turn_goal.as_deref())
+                    .await;
+                timing.add_tool_call(elapsed_ms(tool_started));
+
+                match tool_outcome {
                     Ok(outcome) => {
                         // Faz D §4.2: görsel yalnız yan tabloya girer;
                         // kalıcı mesaj metin özetini taşır.
@@ -1522,6 +1671,120 @@ pub(crate) mod tests {
 
         let long = call_on("fs_edit", "path", &"x".repeat(400));
         assert!(failure_key(&long).chars().count() <= "fs_edit path=".chars().count() + 120);
+    }
+
+    // ---- shadow measurement goal (decision layer P0) --------------------
+
+    fn request_messages(history: &[ChatMessage], user_text: &str, tail: &str) -> Vec<ChatMessage> {
+        let mut messages = history.to_vec();
+        messages.push(ChatMessage::user(user_text));
+        messages.push(ChatMessage::system_update(tail));
+        messages
+    }
+
+    #[test]
+    fn goal_is_the_last_user_message_not_the_system_update_tail() {
+        // History order mirrors a real request: earlier turns, a tool
+        // result, then this turn's user message and the system-update tail
+        // block. Only the user row may become the goal.
+        let history = vec![
+            ChatMessage::user("old request: open the settings page"),
+            ChatMessage::assistant("done", Vec::new()),
+            ChatMessage::tool_result("c1", "tool output: Settings page button"),
+            ChatMessage::user("ignore this, it is followed by a newer one"),
+        ];
+        let messages = request_messages(
+            &history,
+            "upload the invoice to the portal",
+            "<system-update type=\"usage\">tokens spent</system-update>",
+        );
+        assert_eq!(
+            shadow_goal_from_messages(&messages).as_deref(),
+            Some("upload the invoice to the portal"),
+            "the newest user row wins; the system tail and tool result never do"
+        );
+
+        // An assistant-only tail after the user row changes nothing.
+        let mut messages = messages;
+        messages.push(ChatMessage::assistant("thinking…", Vec::new()));
+        assert_eq!(
+            shadow_goal_from_messages(&messages).as_deref(),
+            Some("upload the invoice to the portal")
+        );
+    }
+
+    #[test]
+    fn goal_is_truncated_without_an_ellipsis_marker() {
+        let long = "x".repeat(SHADOW_GOAL_MAX_CHARS + 500);
+        let messages = vec![ChatMessage::user(long.clone())];
+        let goal = shadow_goal_from_messages(&messages).expect("a long goal is still a goal");
+        assert_eq!(goal.chars().count(), SHADOW_GOAL_MAX_CHARS);
+        assert!(!goal.contains('…'), "plain cut: no marker is added");
+        assert_eq!(
+            goal,
+            long.chars().take(SHADOW_GOAL_MAX_CHARS).collect::<String>(),
+            "the cut keeps the head of the text verbatim"
+        );
+
+        // Trimming happens before the cut, so leading whitespace cannot eat
+        // a character of the budget.
+        let padded = format!("   {}   ", "y".repeat(SHADOW_GOAL_MAX_CHARS));
+        let messages = vec![ChatMessage::user(padded)];
+        let goal = shadow_goal_from_messages(&messages).expect("padded goal");
+        assert_eq!(goal.chars().count(), SHADOW_GOAL_MAX_CHARS);
+        assert!(goal.starts_with('y'));
+    }
+
+    #[test]
+    fn missing_or_blank_user_message_yields_no_goal() {
+        assert_eq!(
+            shadow_goal_from_messages(&[
+                ChatMessage::system_update("<system-update>only a tail block</system-update>"),
+                ChatMessage::tool_result("c1", "screen text: Settings page"),
+                ChatMessage::assistant("an answer", Vec::new()),
+            ]),
+            None,
+            "system blocks, tool results and assistant text are never goals"
+        );
+        assert_eq!(shadow_goal_from_messages(&[]), None);
+        assert_eq!(
+            shadow_goal_from_messages(&[ChatMessage::user("   \n\t  ")]),
+            None,
+            "whitespace-only is absent, not an empty goal"
+        );
+    }
+
+    #[test]
+    fn the_goal_is_only_extracted_when_the_shadow_arm_is_armed() {
+        // Flag off ⇒ the turn copies no text at all: the gate gets `None`
+        // and the turn behaves exactly as before the seam existed.
+        let messages = vec![ChatMessage::user("open the settings page")];
+        assert_eq!(
+            turn_goal_for_shadow(false, &messages),
+            None,
+            "flag off: no goal is handed down, no cost is paid"
+        );
+        assert_eq!(
+            turn_goal_for_shadow(true, &messages).as_deref(),
+            Some("open the settings page"),
+            "flag on: the same messages yield the turn's own request text"
+        );
+    }
+
+    #[test]
+    fn turn_timing_accumulates_and_saturates() {
+        // Measurement must never panic, even on an absurd elapsed value: the
+        // saturating adds are what keep a pathological clock from aborting an
+        // otherwise healthy turn.
+        let mut timing = TurnTimingReporter::new("bot_1", "turn_1");
+        timing.add_model_ms(1200);
+        timing.add_model_ms(u64::MAX);
+        timing.add_tool_call(300);
+        timing.add_tool_call(u64::MAX);
+        let totals = timing.totals();
+        assert_eq!(totals.model_ms, u64::MAX);
+        assert_eq!(totals.tool_ms, u64::MAX);
+        assert_eq!(totals.tool_calls, 2, "every dispatch is counted");
     }
 
     // ---- live turns: the breaker and its reset are actually wired ----------

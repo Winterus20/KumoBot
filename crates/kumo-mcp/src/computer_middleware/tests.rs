@@ -140,6 +140,30 @@ fn edge_window_state_payload(raw_rev: u64, snapshot_id: &str) -> Value {
     })
 }
 
+/// One `list_windows` payload for the between-step predicate: the same
+/// shape the driver publishes (a `windows` array in `structuredContent`).
+fn window_list_payload(windows: Vec<Value>) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": "windows" }],
+        "structuredContent": { "windows": windows },
+        "isError": false
+    })
+}
+
+/// A `list_windows` entry in the shape the driver publishes: the per-window
+/// record the sibling light probe reads (id, pid, title, class, tree
+/// revision). The predicate must read this shape, not a simplified one it
+/// could only have invented itself.
+fn window_entry(pid: u32, window_id: i64, title: &str) -> Value {
+    json!({
+        "pid": pid,
+        "window_id": window_id,
+        "title": title,
+        "class_name": "Chrome_WidgetWin_1",
+        "ui_tree_revision": 1797123428894416u64,
+    })
+}
+
 #[tokio::test]
 async fn revision_maps_16_digit_ints_to_small_counters_and_accepts_int_or_string() {
     let mut state = ComputerMiddlewareState::new_for_mock_tests();
@@ -425,7 +449,12 @@ async fn batch_actions_enforces_allowlist_sensitive_form_takeover_and_observe() 
     let mut state = ComputerMiddlewareState::new_for_mock_tests();
     let mut driver = MockDriver::with_responses(vec![
         Ok(edge_window_state_payload(1797123428894416, "s00000001")),
+        // Predicate probe before step 1: the window is there, so the batch
+        // starts and calibrates its picture.
+        Ok(window_list_payload(vec![window_entry(7700, 132144, "Edge")])),
         Ok(json!({ "content": [{ "type": "text", "text": "clicked" }], "isError": false })),
+        // Probe before step 2: still there, still the same screen.
+        Ok(window_list_payload(vec![window_entry(7700, 132144, "Edge")])),
         Ok(json!({ "content": [{ "type": "text", "text": "scrolled" }], "isError": false })),
         Ok(edge_window_state_payload(1797123428895555, "s00000002")),
     ]);
@@ -524,7 +553,14 @@ async fn batch_actions_enforces_allowlist_sensitive_form_takeover_and_observe() 
     .await
     .unwrap();
     assert_eq!(stopped["isError"], true);
-    assert_eq!(takeover_driver.calls().len(), 1);
+    // Only the scored action is counted: the between-step probe is a
+    // enumeration, not an action, and it runs before the takeover is seen.
+    let action_calls = takeover_driver
+        .calls()
+        .iter()
+        .filter(|(name, _)| name != "list_windows")
+        .count();
+    assert_eq!(action_calls, 1, "no action after the takeover was seen");
 }
 
 /// `batch_actions` with `observe_after` ends with ONE observe read — the
@@ -592,10 +628,11 @@ async fn batch_observe_after_is_one_screenshot_free_walk_and_marks_observed() {
     );
 }
 
-/// A batch that did not ask for an observation carries no `observed`
-/// marker and no revision: the gate then takes its own single post-read.
+/// A batch that did not ask for an observation (`observe_after: false`) carries
+/// no `observed` marker and no revision: the gate then takes its own single
+/// post-read. This is the opt-out path — observing is the default.
 #[tokio::test]
-async fn batch_without_observe_after_marks_nothing_observed() {
+async fn batch_with_observe_after_off_marks_nothing_observed() {
     let mut state = ComputerMiddlewareState::new_for_mock_tests();
     let mut driver = MockDriver::with_responses(vec![
         Ok(edge_window_state_payload(1797123428894416, "s00000001")),
@@ -618,6 +655,7 @@ async fn batch_without_observe_after_marks_nothing_observed() {
             "pid": 7700,
             "window_id": 132144,
             "delay_ms": 0,
+            "observe_after": false,
             "steps": [{ "tool": "click", "args": { "element_token": "s00000001:99" } }]
         }),
         true,
@@ -629,6 +667,634 @@ async fn batch_without_observe_after_marks_nothing_observed() {
     assert!(res["structuredContent"].get("observation").is_none(), "{res}");
     // No observe read happened: the batch itself walks nothing.
     assert_eq!(state.last_read_cost().full_tree_reads, 0);
+    assert_eq!(driver.calls().len(), 2, "seed + click, no observe read");
+}
+
+/// `observe_after` is on by default (batch only): the batch's own read is the
+/// post-state read, so neither a second walk nor a follow-up
+/// `get_window_state` is needed to see what happened.
+#[tokio::test]
+async fn batch_observes_by_default_without_a_second_walk() {
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![
+        Ok(edge_window_state_payload(1797123428894416, "s00000001")),
+        Ok(json!({ "content": [{ "type": "text", "text": "clicked" }], "isError": false })),
+        Ok(edge_window_state_payload(1797123428895555, "s00000002")),
+    ]);
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({ "pid": 7700, "window_id": 132144 }),
+        true,
+    )
+    .await
+    .unwrap();
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "batch_actions",
+        // No `observe_after` key at all: the batch defaults to observing.
+        json!({
+            "pid": 7700,
+            "window_id": 132144,
+            "delay_ms": 0,
+            "steps": [{ "tool": "click", "args": { "element_token": "s00000001:99" } }]
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["isError"], false);
+    assert_eq!(
+        res["structuredContent"]["observed"], true,
+        "the default must set the gate's consume-me marker: {res}"
+    );
+    assert_eq!(res["structuredContent"]["ui_tree_revision"], 2);
+    let calls = driver.calls();
+    assert_eq!(calls.len(), 3, "seed + click + one observe read: {calls:?}");
+    assert_eq!(calls[2].0, "get_window_state");
+    // Exactly one tree walk for the whole batch: its observe read.
+    assert_eq!(
+        state.last_read_cost(),
+        ReadCostStats {
+            full_tree_reads: 1,
+            light_polls: 0,
+        }
+    );
+}
+
+/// (b) A window that is *readably* absent from the enumeration stops the batch:
+/// the shape proves the driver publishes per-window records, so "not there"
+/// is evidence. The batch still returns its partial result, the step it
+/// stopped at, and a machine-readable reason, and still pays exactly one tree
+/// walk (its own observe read).
+#[tokio::test]
+async fn batch_predicate_stops_before_a_step_whose_window_vanished() {
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![
+        Ok(edge_window_state_payload(1797123428894416, "s00000001")),
+        // Probe before step 1 calibrates the picture (the window is there).
+        // The entry uses the `hwmd` alias the sibling light probe also reads.
+        Ok(json!({
+            "content": [{ "type": "text", "text": "windows" }],
+            "structuredContent": { "windows": [{
+                "pid": 7700,
+                "hwmd": 132144,
+                "title": "Edge",
+                "class_name": "Chrome_WidgetWin_1"
+            }] }
+        })),
+        Ok(json!({ "content": [{ "type": "text", "text": "clicked" }], "isError": false })),
+        // Probe before step 2: a readable enumeration that no longer holds
+        // the target — the window closed or the app moved to another window.
+        Ok(window_list_payload(vec![window_entry(8800, 999, "Other")])),
+        Ok(edge_window_state_payload(1797123428895555, "s00000002")),
+    ]);
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({ "pid": 7700, "window_id": 132144 }),
+        true,
+    )
+    .await
+    .unwrap();
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "batch_actions",
+        json!({
+            "pid": 7700,
+            "window_id": 132144,
+            "delay_ms": 0,
+            "steps": [
+                { "tool": "click", "args": { "element_token": "s00000001:99" } },
+                { "tool": "scroll", "args": { "direction": "down" } },
+                { "tool": "press_key", "args": { "key": "Enter" } }
+            ]
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["isError"], true, "{res}");
+    assert_eq!(res["structuredContent"]["executed"], 1);
+    assert_eq!(res["structuredContent"]["planned"], 3);
+    assert_eq!(
+        res["structuredContent"]["partial"], true,
+        "the stopped batch must say it is partial: {res}"
+    );
+    assert_eq!(res["structuredContent"]["aborted_at_step"], 2);
+    assert_eq!(
+        res["structuredContent"]["abort_reason"], "target_window_closed",
+        "{res}"
+    );
+    assert_eq!(
+        res["structuredContent"]["results"]
+            .as_array()
+            .map(|rows| rows.len()),
+        Some(2),
+        "the executed step plus the step that was not fired: {res}"
+    );
+    // The remaining steps never reached the driver.
+    let calls = driver.calls();
+    let action_tools: Vec<&str> = calls
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .filter(|name| !matches!(*name, "get_window_state" | "list_windows"))
+        .collect();
+    assert_eq!(
+        action_tools,
+        vec!["click"],
+        "the batch must stop instead of firing on a stale picture: {calls:?}"
+    );
+    // The probe is the cheap unit, never a second tree walk.
+    let cost = state.last_read_cost();
+    assert_eq!(cost.light_polls, 2, "one enumeration per step: {cost:?}");
+    assert_eq!(
+        cost.full_tree_reads, 1,
+        "the only tree walk is the batch's own observe read: {cost:?}"
+    );
+}
+
+/// (B1) An unverifiable OS window handle must never cut the batch: the
+/// visibility probe reports `valid: false` both on the non-Windows stub and
+/// for a handle it cannot resolve, and that means "could not verify", not
+/// "closed". The enumerations keep answering, both steps fire.
+#[tokio::test]
+async fn batch_survives_an_unverifiable_os_window_probe() {
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    // Take the native path: with the mock default the OS leg is skipped and
+    // the stub/unknown-handle branch would never be exercised.
+    state.disable_live_win_focus = false;
+    let mut driver = MockDriver::with_responses(vec![
+        Ok(edge_window_state_payload(1797123428894416, "s00000001")),
+        Ok(window_list_payload(vec![window_entry(7700, 132144, "Edge")])),
+        Ok(json!({ "content": [{ "type": "text", "text": "scrolled" }], "isError": false })),
+        Ok(window_list_payload(vec![window_entry(7700, 132144, "Edge")])),
+        Ok(json!({ "content": [{ "type": "text", "text": "scrolled" }], "isError": false })),
+        Ok(edge_window_state_payload(1797123428895555, "s00000002")),
+    ]);
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({ "pid": 7700, "window_id": 132144 }),
+        true,
+    )
+    .await
+    .unwrap();
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "batch_actions",
+        json!({
+            "pid": 7700,
+            "window_id": 132144,
+            "delay_ms": 0,
+            "steps": [
+                { "tool": "scroll", "args": { "direction": "down" } },
+                { "tool": "scroll", "args": { "direction": "down" } }
+            ]
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["isError"], false, "{res}");
+    assert_eq!(
+        res["structuredContent"]["executed"], 2,
+        "an unverifiable handle may not stop the batch: {res}"
+    );
+    assert!(
+        res["structuredContent"].get("aborted_at_step").is_none(),
+        "{res}"
+    );
+    // Both probes really ran: the OS leg did not pre-empt the enumeration.
+    assert_eq!(
+        state.last_read_cost().light_polls, 2,
+        "the enumeration leg stayed live: {:?}",
+        state.last_read_cost()
+    );
+}
+
+/// (M2) The sibling light probe treats an unreadable enumeration as
+/// "unavailable", never as a closed window. The same payload shapes (and a
+/// failed / errored probe) must let the batch continue instead of aborting on
+/// evidence it does not have.
+#[tokio::test]
+async fn batch_predicate_abstains_on_an_unreadable_window_list() {
+    for (label, probe) in [
+        ("empty list", Ok(window_list_payload(vec![]))),
+        (
+            "entries without an id",
+            Ok(window_list_payload(vec![json!({
+                "pid": 7700,
+                "title": "Edge",
+                "class_name": "Chrome_WidgetWin_1",
+            })])),
+        ),
+        (
+            "no window list at all",
+            Ok(json!({ "content": [{ "type": "text", "text": "windows" }], "isError": false })),
+        ),
+        (
+            "the probe call failed",
+            Err("list_windows timed out".to_string()),
+        ),
+        (
+            "the probe answered with an error",
+            Ok(json!({
+                "content": [{ "type": "text", "text": "window_minimized" }],
+                "isError": true
+            })),
+        ),
+    ] {
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut driver = MockDriver::with_responses(vec![
+            Ok(edge_window_state_payload(1797123428894416, "s00000001")),
+            // The probe abstains here, so this list is never read as "closed".
+            probe,
+            Ok(json!({ "content": [{ "type": "text", "text": "clicked" }], "isError": false })),
+            Ok(json!({ "content": [{ "type": "text", "text": "scrolled" }], "isError": false })),
+            Ok(edge_window_state_payload(1797123428895555, "s00000002")),
+        ]);
+        let _ = execute_computer_tool(
+            &mut state,
+            &mut driver,
+            "get_window_state",
+            json!({ "pid": 7700, "window_id": 132144 }),
+            true,
+        )
+        .await
+        .unwrap();
+        let res = execute_computer_tool(
+            &mut state,
+            &mut driver,
+            "batch_actions",
+            json!({
+                "pid": 7700,
+                "window_id": 132144,
+                "delay_ms": 0,
+                "steps": [
+                    { "tool": "click", "args": { "element_token": "s00000001:99" } },
+                    { "tool": "scroll", "args": { "direction": "down" } }
+                ]
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["isError"], false, "{label}: {res}");
+        assert_eq!(
+            res["structuredContent"]["executed"], 2,
+            "{label}: an unreadable list is evidence of nothing: {res}"
+        );
+        assert!(
+            res["structuredContent"].get("abort_reason").is_none(),
+            "{label}: {res}"
+        );
+        // One abstaining probe, then the enumeration leg is retired (no
+        // per-step enumeration is paid for an answer that never comes).
+        assert_eq!(
+            state.last_read_cost().light_polls,
+            1,
+            "{label}: {:?}",
+            state.last_read_cost()
+        );
+    }
+}
+
+/// (M3) The title baseline is refreshed by every observation, and the first
+/// step is probed too — so a title move caused by step 1 is caught before
+/// step 2 fires instead of being absorbed as "calibration".
+#[tokio::test]
+async fn batch_predicate_catches_a_title_move_caused_by_the_first_step() {
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![
+        Ok(edge_window_state_payload(1797123428894416, "s00000001")),
+        Ok(window_list_payload(vec![window_entry(7700, 132144, "Edge")])),
+        Ok(json!({ "content": [{ "type": "text", "text": "clicked" }], "isError": false })),
+        // Step 1 navigated: the OS window title moved with it.
+        Ok(window_list_payload(vec![window_entry(
+            7700,
+            132144,
+            "Edge — Checkout",
+        )])),
+        Ok(edge_window_state_payload(1797123428895555, "s00000002")),
+    ]);
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({ "pid": 7700, "window_id": 132144 }),
+        true,
+    )
+    .await
+    .unwrap();
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "batch_actions",
+        json!({
+            "pid": 7700,
+            "window_id": 132144,
+            "delay_ms": 0,
+            "steps": [
+                { "tool": "click", "args": { "element_token": "s00000001:99" } },
+                { "tool": "scroll", "args": { "direction": "down" } }
+            ]
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["isError"], true, "{res}");
+    assert_eq!(
+        res["structuredContent"]["executed"], 1,
+        "step 2 must not fire on the old screen: {res}"
+    );
+    assert_eq!(res["structuredContent"]["aborted_at_step"], 2);
+    assert_eq!(
+        res["structuredContent"]["abort_reason"], "context_title_changed",
+        "{res}"
+    );
+    assert_eq!(res["structuredContent"]["partial"], true);
+}
+
+/// (M4) The probe judges the window the *next step's own token* belongs to.
+/// A token from window B must not be vouched for by window A's entry (the
+/// fail-open the predicate exists to prevent), and the reverse direction must
+/// not abort either: window B being present while A is gone is a valid batch.
+#[tokio::test]
+async fn batch_predicate_judges_the_token_owner_window() {
+    // Window A is the read window; window B owns the second step's token.
+    let mut win_b = edge_window_state_payload(1797123428890001, "sB");
+    win_b["structuredContent"]["pid"] = json!(8800);
+    win_b["structuredContent"]["window_id"] = json!(999);
+
+    for (label, second_probe, expect_abort) in [
+        (
+            "B is gone while A is still there",
+            window_list_payload(vec![window_entry(7700, 132144, "Edge")]),
+            true,
+        ),
+        (
+            "B is there while A is gone",
+            window_list_payload(vec![window_entry(8800, 999, "Edge B")]),
+            false,
+        ),
+    ] {
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut driver = MockDriver::with_responses(vec![
+            Ok(edge_window_state_payload(1797123428894416, "sA")),
+            Ok(win_b.clone()),
+            Ok(window_list_payload(vec![window_entry(7700, 132144, "Edge")])),
+            Ok(json!({ "content": [{ "type": "text", "text": "clicked" }], "isError": false })),
+            Ok(second_probe),
+            Ok(json!({ "content": [{ "type": "text", "text": "clicked" }], "isError": false })),
+            Ok(edge_window_state_payload(1797123428895555, "s2")),
+            Ok(edge_window_state_payload(1797123428895555, "s2")),
+        ]);
+        let _ = execute_computer_tool(
+            &mut state,
+            &mut driver,
+            "get_window_state",
+            json!({ "pid": 7700, "window_id": 132144 }),
+            true,
+        )
+        .await
+        .unwrap();
+        let _ = execute_computer_tool(
+            &mut state,
+            &mut driver,
+            "get_window_state",
+            json!({ "pid": 8800, "window_id": 999 }),
+            true,
+        )
+        .await
+        .unwrap();
+        let res = execute_computer_tool(
+            &mut state,
+            &mut driver,
+            "batch_actions",
+            json!({
+                "pid": 7700,
+                "window_id": 132144,
+                "delay_ms": 0,
+                "steps": [
+                    { "tool": "click", "args": { "element_token": "sA:99" } },
+                    { "tool": "click", "args": { "element_token": "sB:99" } }
+                ]
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+        if expect_abort {
+            assert_eq!(res["isError"], true, "{label}: {res}");
+            assert_eq!(
+                res["structuredContent"]["executed"], 1,
+                "{label}: the second window's token must not be vouched for by the first: {res}"
+            );
+            assert_eq!(res["structuredContent"]["aborted_at_step"], 2, "{label}");
+            assert_eq!(
+                res["structuredContent"]["abort_reason"], "target_window_closed",
+                "{label}: {res}"
+            );
+        } else {
+            assert_eq!(res["isError"], false, "{label}: {res}");
+            assert_eq!(
+                res["structuredContent"]["executed"], 2,
+                "{label}: a present target window is not a mismatch: {res}"
+            );
+            assert!(res["structuredContent"].get("abort_reason").is_none(), "{label}");
+        }
+    }
+}
+
+/// (M5) A step a guard refused never became an action: it is counted as
+/// `rejected`, never as `executed`, and a batch that fired nothing pays no
+/// tree walk even though `observe_after` defaults to true. `partial` follows
+/// the fired count.
+#[tokio::test]
+async fn batch_rejected_steps_are_not_executed_and_cost_no_walk() {
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![
+        Ok(edge_window_state_payload(1797123428894416, "s00000001")),
+    ]);
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({ "pid": 7700, "window_id": 132144 }),
+        true,
+    )
+    .await
+    .unwrap();
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "batch_actions",
+        json!({
+            "pid": 7700,
+            "window_id": 132144,
+            "delay_ms": 0,
+            "stop_on_error": false,
+            // Coordinate-targeted form writes are refused before firing;
+            // `repeat: 2` proves the expanded count, not the byte count.
+            "steps": [
+                { "tool": "type_text", "args": { "x": 400, "y": 300, "text": "a" }, "repeat": 2 },
+                { "tool": "type_text", "args": { "x": 400, "y": 300, "text": "b" } }
+            ]
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["structuredContent"]["executed"], 0, "{res}");
+    assert_eq!(
+        res["structuredContent"]["rejected"], 3,
+        "three expanded actions, none of them fired: {res}"
+    );
+    assert_eq!(res["structuredContent"]["planned"], 3);
+    assert_eq!(res["structuredContent"]["partial"], true, "{res}");
+    assert_eq!(
+        state.last_read_cost().full_tree_reads, 0,
+        "nothing fired, so there is nothing to observe: {:?}",
+        state.last_read_cost()
+    );
+    assert_eq!(
+        driver.calls().len(),
+        1,
+        "only the seed read: no action, no probe, no observe walk"
+    );
+}
+
+/// (M7/M6) A predicate mismatch stops the batch even with
+/// `stop_on_error: false`: the remaining steps were planned against a picture
+/// that no longer holds, and firing them anyway is the failure mode.
+#[tokio::test]
+async fn batch_predicate_stops_even_without_stop_on_error() {
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![
+        Ok(edge_window_state_payload(1797123428894416, "s00000001")),
+        Ok(window_list_payload(vec![window_entry(7700, 132144, "Edge")])),
+        Ok(json!({ "content": [{ "type": "text", "text": "scrolled" }], "isError": false })),
+        Ok(window_list_payload(vec![window_entry(8800, 999, "Other")])),
+        Ok(edge_window_state_payload(1797123428895555, "s00000002")),
+    ]);
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({ "pid": 7700, "window_id": 132144 }),
+        true,
+    )
+    .await
+    .unwrap();
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "batch_actions",
+        json!({
+            "pid": 7700,
+            "window_id": 132144,
+            "delay_ms": 0,
+            "stop_on_error": false,
+            "steps": [
+                { "tool": "scroll", "args": { "direction": "down" } },
+                { "tool": "scroll", "args": { "direction": "down" } },
+                { "tool": "scroll", "args": { "direction": "down" } }
+            ]
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["isError"], true, "{res}");
+    assert_eq!(
+        res["structuredContent"]["executed"], 1,
+        "the third step must not run either: {res}"
+    );
+    assert_eq!(res["structuredContent"]["planned"], 3);
+    assert_eq!(res["structuredContent"]["aborted_at_step"], 2);
+    assert_eq!(
+        res["structuredContent"]["abort_reason"], "target_window_closed",
+        "{res}"
+    );
+    assert_eq!(res["structuredContent"]["partial"], true);
+}
+
+/// Every step keeps its own guards, even the steps that follow an executed
+/// one: the between-step predicate is *added* to the per-step takeover and
+/// sensitive-form checks, never a replacement for them.
+#[tokio::test]
+async fn batch_later_steps_still_run_their_own_form_guard() {
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![
+        Ok(edge_window_state_payload(1797123428894416, "s00000001")),
+        Ok(window_list_payload(vec![window_entry(7700, 132144, "Edge")])),
+        Ok(json!({ "content": [{ "type": "text", "text": "clicked" }], "isError": false })),
+        // The predicate passes again, so the batch reaches step 2 — where the
+        // sensitive-form guard must decide.
+        Ok(window_list_payload(vec![window_entry(7700, 132144, "Edge")])),
+        Ok(edge_window_state_payload(1797123428895555, "s00000002")),
+    ]);
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({ "pid": 7700, "window_id": 132144 }),
+        true,
+    )
+    .await
+    .unwrap();
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "batch_actions",
+        json!({
+            "pid": 7700,
+            "window_id": 132144,
+            "delay_ms": 0,
+            "steps": [
+                { "tool": "click", "args": { "element_token": "s00000001:99" } },
+                { "tool": "type_text", "args": { "element_token": "s00000001:101", "text": "gizli" } }
+            ]
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["isError"], true, "{res}");
+    assert_eq!(res["structuredContent"]["executed"], 1);
+    assert_eq!(
+        res["structuredContent"]["rejected"], 1,
+        "the refused write is reported apart from the fired click: {res}"
+    );
+    assert_eq!(res["structuredContent"]["results"][0]["ok"], true);
+    assert_eq!(
+        res["structuredContent"]["results"][1]["ok"], false,
+        "step 2 is refused, not skipped silently: {res}"
+    );
+    assert!(
+        res["structuredContent"]["results"][1]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("sensitive/password"),
+        "the form guard verdict must be the step's own: {res}"
+    );
+    // The refused write never reached the driver.
+    assert!(
+        driver
+            .calls()
+            .iter()
+            .all(|(name, _)| name != "type_text"),
+        "a refused step must not be forwarded: {:?}",
+        driver.calls()
+    );
 }
 
 /// `observe_screenshot: true` still asks for a frame, pre-downscaled to the

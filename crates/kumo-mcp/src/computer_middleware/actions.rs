@@ -949,6 +949,252 @@ pub(super) fn collect_observe_images(content: &[Value]) -> Vec<Value> {
     vec![item.clone()]
 }
 
+/// Cheap between-step predicate state (UFO2 chunking discipline).
+///
+/// Every step of a multi-step batch re-confirms the picture the next step was
+/// planned against. This keeps the minimum needed for that, and nothing that
+/// costs a tree walk.
+#[derive(Debug, Default)]
+struct BatchStepGuard {
+    /// Window the *next* step targets (from that step's own token/args).
+    window: Option<(u32, i64)>,
+    /// Title baseline for that window, refreshed with every observation. A
+    /// `None` baseline means "no comparison has been made yet", never "it
+    /// matched": a step's own change is therefore compared by the next probe.
+    title: Option<String>,
+    /// Window the OS-level visibility probe was last computed for. The probe
+    /// walks the z-order (up to 512 windows), so it is taken once per window
+    /// per batch instead of once per action.
+    native_checked_for: Option<(u32, i64)>,
+    /// What that OS probe said. `None` = not probed (mock/relay path). A
+    /// `false` value means "could not verify", which may only *weaken* a
+    /// verdict, never create one.
+    native_valid: Option<bool>,
+    /// The enumeration carried no readable per-window record (driver without
+    /// one, error, unrecognised shape): stop paying one enumeration per step
+    /// for an answer that never comes.
+    degraded: bool,
+}
+
+/// One `list_windows` payload reduced to what the between-step predicate
+/// needs. The alias set and the "absent record is not evidence" rule mirror
+/// `wait_scroll`'s light probe: an enumeration this middleware cannot read is
+/// evidence of nothing, never evidence of a closed window.
+enum BatchWindowProbe {
+    /// No readable per-window record: the predicate abstains.
+    Unreliable,
+    /// A readable enumeration without the target window: the window closed or
+    /// moved away (conclusive only because the shape was readable).
+    Missing,
+    Present {
+        minimized: bool,
+        title: Option<String>,
+    },
+}
+
+/// A window id from one enumeration entry, accepting every alias the sibling
+/// light probe accepts (`window_id`/`windowId`/`hwnd`/`hwmd`, integer or
+/// numeric string); `0` is never a window.
+fn window_id_of(entry: &Value) -> Option<i64> {
+    ["window_id", "windowId", "hwnd", "hwmd"]
+        .iter()
+        .find_map(|key| {
+            let value = entry.get(*key)?;
+            let id = value
+                .as_i64()
+                .or_else(|| value.as_u64().and_then(|n| i64::try_from(n).ok()))
+                .or_else(|| value.as_str().and_then(|s| s.trim().parse::<i64>().ok()))?;
+            (id != 0).then_some(id)
+        })
+}
+
+fn batch_window_probe(result: &Value, pid: u32, window_id: i64) -> BatchWindowProbe {
+    let windows = result
+        .get("structuredContent")
+        .and_then(|sc| {
+            sc.get("windows")
+                .or_else(|| sc.get("state").and_then(|state| state.get("windows")))
+        })
+        .or_else(|| result.get("windows"))
+        .and_then(Value::as_array);
+    let Some(windows) = windows else {
+        return BatchWindowProbe::Unreliable;
+    };
+    // Reliability: the driver publishes per-window records at all. An empty
+    // list or entries without an id are the "no per-window record" shape the
+    // sibling light probe treats as Unavailable, so they must never read as
+    // "closed".
+    if !windows.iter().any(|entry| window_id_of(entry).is_some()) {
+        return BatchWindowProbe::Unreliable;
+    }
+    let Some(entry) = windows.iter().find(|entry| {
+        let entry_pid = entry
+            .get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        window_id_of(entry) == Some(window_id) && entry_pid.is_none_or(|p| p == pid)
+    }) else {
+        return BatchWindowProbe::Missing;
+    };
+    BatchWindowProbe::Present {
+        minimized: entry
+            .get("is_minimized")
+            .or_else(|| entry.get("minimized"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        title: ["title", "window_title", "window_name"]
+            .iter()
+            .find_map(|key| {
+                entry
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            }),
+    }
+}
+
+/// The window one step actually acts on.
+///
+/// A step that names its target by `element_token` is judged against the
+/// window that token's snapshot belongs to; the caller's `pid`/`window_id`
+/// fallback is only consulted for steps that carry no token. Falling back to
+/// the *previous* step's window here would let a probe vouch for one window
+/// while the step fires into another (the fail-open the predicate exists to
+/// prevent), so an unresolvable token yields no window at all and that step
+/// gets no probe rather than a green one.
+fn step_window_for_args(state: &ComputerMiddlewareState, args: &Value) -> Option<(u32, i64)> {
+    if let Some(token) = args.get("element_token").and_then(Value::as_str) {
+        let (snapshot, _) = state.element_for_token(token)?;
+        return match (snapshot.pid, snapshot.window_id) {
+            (Some(pid), Some(window_id)) => Some((pid, window_id)),
+            // A desktop snapshot has no window to confirm.
+            _ => None,
+        };
+    }
+    state.resolve_explicit_window_for_args(args)
+}
+
+/// The between-step predicate: `Some((code, detail))` means the picture the
+/// next step was planned against no longer holds, so the batch must stop and
+/// return its partial result.
+///
+/// No tree walk, and at most one window enumeration per step plus one OS
+/// visibility probe per window:
+/// 1. the next step's own `element_token`, resolved from the middleware cache
+///    (zero driver calls);
+/// 2. the OS window handle, taken once per window per batch and used only to
+///    weaken a "closed" verdict — `valid: false` means *could not verify*
+///    (the non-Windows stub always says so), never "closed";
+/// 3. one `list_windows` enumeration (the same light probe `wait_for_change`
+///    uses): is the window still there, did its title move.
+async fn batch_step_guard(
+    state: &mut ComputerMiddlewareState,
+    invoker: &mut dyn RawDriverInvoker,
+    next_args: &Value,
+    step_window: Option<(u32, i64)>,
+    guard: &mut BatchStepGuard,
+) -> Option<(String, String)> {
+    if let Some(token) = next_args.get("element_token").and_then(Value::as_str) {
+        if state.element_for_token(token).is_none() {
+            return Some((
+                "target_element_missing".to_string(),
+                format!(
+                    "element_token '{token}' is no longer in the cached tree; the step would fire on a stale picture"
+                ),
+            ));
+        }
+    }
+
+    let Some((pid, window_id)) = step_window else {
+        // Desktop-scoped step, or a token the cache cannot place in a window:
+        // there is nothing to confirm, and no green may be claimed.
+        return None;
+    };
+
+    if guard.window != Some((pid, window_id)) {
+        // A step aimed at another window starts a new baseline: the title and
+        // the OS probe both belong to one window.
+        guard.window = Some((pid, window_id));
+        guard.title = None;
+        guard.native_checked_for = None;
+    }
+
+    if state.live_win_focus_enabled() && guard.native_checked_for != Some((pid, window_id)) {
+        let vis = win_focus::inspect_window_visibility(window_id as isize);
+        guard.native_checked_for = Some((pid, window_id));
+        guard.native_valid = Some(vis.valid);
+    }
+
+    if guard.degraded {
+        return None;
+    }
+    if let Some(refusal) = invoker.check_takeover("list_windows") {
+        return Some(("takeover".to_string(), refusal));
+    }
+    // The attempt is the cheap unit: a call that failed still cost the call,
+    // so the counter is bumped before the payload is judged.
+    let probe_result = invoker.invoke_raw("list_windows", json!({})).await;
+    state.note_light_poll();
+    let Ok(result) = probe_result else {
+        guard.degraded = true;
+        return None;
+    };
+    if is_error_result(&result) {
+        guard.degraded = true;
+        return None;
+    }
+    match batch_window_probe(&result, pid, window_id) {
+        // The predicate abstains instead of guessing (and stops paying for an
+        // enumeration that cannot answer).
+        BatchWindowProbe::Unreliable => {
+            guard.degraded = true;
+            None
+        }
+        BatchWindowProbe::Missing => {
+            if guard.native_valid == Some(true) {
+                // The OS still sees a live window with this handle: the
+                // enumeration is incomplete, not proof of a closure.
+                guard.degraded = true;
+                None
+            } else {
+                Some((
+                    "target_window_closed".to_string(),
+                    format!(
+                        "window_id={window_id} is no longer enumerated; the next step has no target"
+                    ),
+                ))
+            }
+        }
+        BatchWindowProbe::Present {
+            minimized: true, ..
+        } => Some((
+            "target_window_minimized".to_string(),
+            format!("window_id={window_id} is reported minimized between steps"),
+        )),
+        BatchWindowProbe::Present {
+            minimized: false,
+            title,
+        } => match (guard.title.as_deref(), title.as_deref()) {
+            (Some(baseline), Some(current)) if baseline != current => Some((
+                "context_title_changed".to_string(),
+                format!(
+                    "window title moved between steps (\"{baseline}\" -> \"{current}\"); the next step was planned against the old screen"
+                ),
+            )),
+            // No baseline or an unchanged title: the observed title becomes
+            // the new baseline, so the next step's changes are compared
+            // against what was actually on screen just now.
+            (_, Some(current)) => {
+                guard.title = Some(current.to_string());
+                None
+            }
+            _ => None,
+        },
+    }
+}
+
 pub(super) async fn execute_batch_actions(
     state: &mut ComputerMiddlewareState,
     invoker: &mut dyn RawDriverInvoker,
@@ -972,10 +1218,14 @@ pub(super) async fn execute_batch_actions(
         .get("foreground_fallback")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    // Batch-only default: the batch's own end read IS the gate's post-read,
+    // so defaulting it on keeps one mutation at exactly one tree walk instead
+    // of a walk plus the model's follow-up `get_window_state`. Single-action
+    // tools are untouched (this default lives only on the batch executor).
     let observe_after = root
         .get("observe_after")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(true);
     let default_delay_ms = match root.get("delay_ms") {
         None => DEFAULT_BATCH_STEP_DELAY_MS,
         Some(v) => match v.as_u64() {
@@ -1106,11 +1356,23 @@ pub(super) async fn execute_batch_actions(
     }
 
     let mut step_reports = Vec::with_capacity(total_expanded);
+    // `executed` counts actions that actually FIRED at the driver; a step a
+    // guard refused never became an action, so it is counted as `rejected`
+    // instead. The rest of the report (`partial`, the observe read) keys off
+    // the fired count, not off loop progress.
     let mut executed = 0usize;
+    let mut rejected = 0usize;
     let mut failed = false;
     let mut failure_reason: Option<String> = None;
     let mut last_window: Option<(u32, i64)> = None;
     let mut escalated_windows: HashSet<(u32, i64)> = HashSet::new();
+    // UFO2 chunking: each step of a multi-step batch re-confirms the picture
+    // it was planned against with a cheap predicate (no tree walk). A
+    // mismatch ends the batch with its partial result.
+    let mut step_guard = BatchStepGuard::default();
+    let guard_enabled = total_expanded > 1;
+    let mut aborted_at_step: Option<usize> = None;
+    let mut abort_reason: Option<String> = None;
 
     'outer: for (step_idx, step) in parsed_steps.iter().enumerate() {
         for rep_idx in 0..step.repeat {
@@ -1161,6 +1423,9 @@ pub(super) async fn execute_batch_actions(
                 let err_txt = result_text_joined(&err_res);
                 failed = true;
                 failure_reason = Some(err_txt.clone());
+                // Refused either way: the step never became an action, so it
+                // is counted apart from `executed` on both stop paths.
+                rejected += 1;
                 step_reports.push(json!({
                     "step": step_idx + 1,
                     "repetition": rep_idx + 1,
@@ -1171,7 +1436,6 @@ pub(super) async fn execute_batch_actions(
                 if stop_on_error {
                     break 'outer;
                 }
-                executed += 1;
                 continue;
             }
 
@@ -1179,6 +1443,8 @@ pub(super) async fn execute_batch_actions(
                 let err_txt = result_text_joined(&err_res);
                 failed = true;
                 failure_reason = Some(err_txt.clone());
+                // Same rule as the form guard: refused, so not an action.
+                rejected += 1;
                 step_reports.push(json!({
                     "step": step_idx + 1,
                     "repetition": rep_idx + 1,
@@ -1189,8 +1455,39 @@ pub(super) async fn execute_batch_actions(
                 if stop_on_error {
                     break 'outer;
                 }
-                executed += 1;
                 continue;
+            }
+
+            // UFO2 chunking: before each step that is actually about to fire,
+            // one cheap predicate re-confirms the picture that step was planned
+            // against. It runs before the first step too, so step 1's own change
+            // is compared by the next probe instead of being absorbed, and it
+            // runs after the guards so a step they refuse costs no probe.
+            let abort = if guard_enabled {
+                let step_window = step_window_for_args(state, &eff_val);
+                batch_step_guard(state, invoker, &eff_val, step_window, &mut step_guard).await
+            } else {
+                None
+            };
+            if let Some((code, detail)) = abort {
+                // The predicate keeps the remaining steps off a stale picture,
+                // so it stops the batch even with `stop_on_error: false`:
+                // running them anyway is the failure mode it exists to prevent.
+                failed = true;
+                failure_reason = Some(format!("step {} aborted: {detail}", step_idx + 1));
+                // 1-based `steps[]` index, the same numbering the report
+                // rows use (the repetition rides in `results[].repetition`).
+                aborted_at_step = Some(step_idx + 1);
+                abort_reason = Some(code);
+                step_reports.push(json!({
+                    "step": step_idx + 1,
+                    "repetition": rep_idx + 1,
+                    "tool": step.tool,
+                    "ok": false,
+                    "aborted": true,
+                    "error": detail,
+                }));
+                break 'outer;
             }
 
             // Both guards passed (and the takeover check at the loop top):
@@ -1276,7 +1573,10 @@ pub(super) async fn execute_batch_actions(
                 }
             }
 
-            if executed < total_expanded && step.delay_ms > 0 {
+            // Progress for the inter-step delay: fired + refused, so a refused
+            // step still consumes its slot (it is not an action that ran).
+            let attempted = executed + rejected;
+            if attempted < total_expanded && step.delay_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(step.delay_ms)).await;
             }
         }
@@ -1290,7 +1590,10 @@ pub(super) async fn execute_batch_actions(
     let mut obs_text: Option<String> = None;
     let mut obs_sc: Option<Value> = None;
     let mut obs_images: Vec<Value> = Vec::new();
-    if observe_after {
+    // `executed > 0` matters because `observe_after` is now on by default: a
+    // batch that fired nothing (every step refused) must not pay a tree walk
+    // for an observation of a picture nothing changed.
+    if observe_after && executed > 0 {
         if let Some((pid, wid)) = last_window
             .or_else(|| state.resolve_explicit_window_for_args(&args))
             .or_else(|| {
@@ -1328,8 +1631,11 @@ pub(super) async fn execute_batch_actions(
         }
     }
 
+    // `partial` follows the FIRED count: a batch whose steps were all refused
+    // advanced nothing, so its remaining plan did not run either.
+    let partial = executed < total_expanded;
     let mut summary = format!(
-        "batch_actions: {executed}/{total_expanded} action(s) executed{}.",
+        "batch_actions: {executed}/{total_expanded} action(s) executed{}{}{}.",
         if failed {
             format!(
                 " (stopped/failed: {})",
@@ -1337,6 +1643,18 @@ pub(super) async fn execute_batch_actions(
             )
         } else {
             String::new()
+        },
+        // Refused steps are reported apart from the fired ones: they are not
+        // actions that ran, and `executed` must not claim they were.
+        if rejected > 0 {
+            format!(" (rejected before firing: {rejected})")
+        } else {
+            String::new()
+        },
+        if partial {
+            " — partial: the remaining action(s) did not run, so the picture is only partly advanced; re-read the state before continuing"
+        } else {
+            ""
         }
     );
     if let Some(obs) = obs_text {
@@ -1346,10 +1664,21 @@ pub(super) async fn execute_batch_actions(
 
     let mut structured = json!({
         "executed": executed,
+        "rejected": rejected,
         "planned": total_expanded,
         "failed": failed,
+        "partial": partial,
         "results": step_reports,
     });
+    // Only the between-step predicate sets these: it is the one stop that is
+    // a claim about the world (the plan's assumptions broke) rather than a
+    // verdict about a step that did run.
+    if let Some(step) = aborted_at_step {
+        structured["aborted_at_step"] = json!(step);
+    }
+    if let Some(reason) = abort_reason {
+        structured["abort_reason"] = json!(reason);
+    }
     if let Some(obs) = obs_sc {
         if let Some(rev) = obs.get("ui_tree_revision").cloned() {
             structured["ui_tree_revision"] = rev;
@@ -1417,6 +1746,42 @@ mod tests {
 
         // No image blocks: empty.
         assert!(collect_observe_images(&[text]).is_empty());
+    }
+
+    /// (M2) The predicate must read the same `list_windows` shapes its sibling
+    /// light probe reads — same id aliases, same int-or-string numerics — or
+    /// it would judge a payload it did not actually understand.
+    #[test]
+    fn batch_window_probe_reads_the_aliases_the_sibling_probe_reads() {
+        for entry in [
+            json!({ "window_id": 42, "pid": 7 }),
+            json!({ "windowId": 42, "pid": 7 }),
+            json!({ "hwnd": 42, "pid": 7 }),
+            json!({ "hwmd": 42, "pid": 7 }),
+            json!({ "hwnd": "42", "pid": 7 }),
+            json!({ "window_id": 42u64, "pid": 7 }),
+        ] {
+            let payload = json!({ "structuredContent": { "windows": [entry.clone()] } });
+            assert!(
+                matches!(
+                    batch_window_probe(&payload, 7, 42),
+                    BatchWindowProbe::Present { .. }
+                ),
+                "{entry}"
+            );
+        }
+        // `0` is never a window, and an entry without an id is not a per-window
+        // record: both stay unreadable, so neither can read as "closed".
+        let zero = json!({ "structuredContent": { "windows": [{ "window_id": 0, "pid": 7 }] } });
+        assert!(matches!(
+            batch_window_probe(&zero, 7, 42),
+            BatchWindowProbe::Unreliable
+        ));
+        let idless = json!({ "structuredContent": { "windows": [{ "pid": 7, "title": "Edge" }] } });
+        assert!(matches!(
+            batch_window_probe(&idless, 7, 42),
+            BatchWindowProbe::Unreliable
+        ));
     }
 
     /// Fake invoker recording forwarded calls and published captions

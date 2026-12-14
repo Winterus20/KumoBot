@@ -32,6 +32,7 @@ use kumo_proto::{
 };
 use kumo_provider::{ExternalToolProvider, ToolCallOutcome, ToolCallPayload, ToolImageBlock};
 use serde_json::Value;
+use tokio::task::JoinHandle;
 
 use super::tools;
 use super::CancelToken;
@@ -1902,6 +1903,101 @@ fn forwardable_images(
     vec![image.clone()]
 }
 
+/// The shadow measurement family of one mutation tool: click, text write or
+/// scroll. `None` for every other mutation (keys, launches, drags, batches):
+/// those have no single element to agree on, and scoring them as
+/// disagreements would mix two different questions in one counter.
+fn shadow_action_family(raw_tool: &str) -> Option<crate::decision_shadow::CandidateKind> {
+    use crate::decision_shadow::CandidateKind;
+    if is_click_tool(raw_tool) {
+        return Some(CandidateKind::Click);
+    }
+    if is_form_write_tool(raw_tool) {
+        return Some(CandidateKind::Type);
+    }
+    match raw_tool {
+        "scroll" | "scroll_into_view" => Some(CandidateKind::Scroll),
+        _ => None,
+    }
+}
+
+/// Feeds the shadow measurement arm one observation from data the gate
+/// already holds, or nothing at all.
+///
+/// Called **before** the driver dispatch, after the real target is resolved,
+/// and never awaited: the returned task handle is dropped (detach), so the
+/// measurement cannot add latency to this call and cannot fail it. The arm
+/// itself is a process singleton ([`crate::computer_shadow::global`]) and is
+/// `None` unless `KUMO_DECISION_SHADOW=shadow`, which is what makes "flag
+/// off ⇒ not one call" structural.
+///
+/// The goal text is the one datum the gate cannot reach on its own, so the
+/// turn loop hands it down through `execute_computer_tool_call`'s `goal`
+/// argument. A missing goal is not an error: the arm counts it as a skip and
+/// sends nothing (fail-closed), exactly like a goal-less bench run.
+fn note_shadow_observation(
+    raw_tool: &str,
+    args: &Value,
+    pre: Option<&ObservationRecord>,
+    goal: Option<&str>,
+) {
+    // Dropped on purpose: dropping the handle detaches the task, which then
+    // outlives this call. The turn never awaits it.
+    drop(note_shadow_observation_with(
+        crate::computer_shadow::global().map(Arc::as_ref),
+        goal,
+        raw_tool,
+        args,
+        pre,
+    ));
+}
+
+/// The same observation, against an explicitly supplied arm.
+///
+/// Split out so the seam is testable without touching the process singleton
+/// (which is built once from the environment and cannot be reshaped per
+/// test). Returns the detached-task handle instead of dropping it, so a test
+/// can await the measurement it just asked for.
+fn note_shadow_observation_with(
+    shadow: Option<&crate::computer_shadow::ComputerShadow>,
+    goal: Option<&str>,
+    raw_tool: &str,
+    args: &Value,
+    pre: Option<&ObservationRecord>,
+) -> Option<JoinHandle<()>> {
+    let shadow = shadow?;
+    let family = shadow_action_family(raw_tool)?;
+    let actual = args
+        .get("element_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())?;
+    let observation = pre?;
+    // §3.7 ordering rule: the hard class is filtered **before** candidates
+    // exist, never after scoring. A sensitive element is not an option, so a
+    // shadow pick can never be a "Gönder"/password target.
+    let elements: Vec<crate::computer_shadow::ShadowElementRef<'_>> = observation
+        .elements
+        .iter()
+        .filter(|meta| classify_form_target(meta) == Sensitivity::Normal)
+        .filter_map(|meta| {
+            meta.name.as_deref().map(|label| {
+                crate::computer_shadow::ShadowElementRef {
+                    token: meta.element_token.as_str(),
+                    label,
+                    role: meta.role.as_str(),
+                }
+            })
+        })
+        .collect();
+    shadow.observe(crate::computer_shadow::ShadowRequest {
+        goal,
+        action: family,
+        elements: &elements,
+        actual_token: actual,
+    })
+}
+
 /// Executes one `computer-` driver call through the full gate and
 /// returns the model-visible [`ToolCallOutcome`] (text + admitted
 /// ephemeral images, Faz D §4.1). Approval has
@@ -1909,6 +2005,11 @@ fn forwardable_images(
 /// after the existing gate); the unwired/mode refusals were already
 /// checked there before approval (see
 /// [`computer_driver_preflight_denial`]) and are re-checked here.
+///
+/// `goal` is the turn's own request text, used **only** by the shadow
+/// measurement arm ([`note_shadow_observation`]). It never reaches the
+/// driver arguments, the approval path, the audit row or a persisted
+/// message, and `None` simply leaves the observation unmeasured.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_computer_tool_call(
     provider: &dyn ExternalToolProvider,
@@ -1923,6 +2024,7 @@ pub(crate) async fn execute_computer_tool_call(
     mode: ComputerMode,
     visual_policy: VisualPolicy,
     tool_timeout: Duration,
+    goal: Option<&str>,
 ) -> ToolCallOutcome {
     // §7 mode rule, re-checked fail-closed (already enforced before
     // approval in `tool_exec`; `control` here is wired by definition).
@@ -2031,6 +2133,16 @@ pub(crate) async fn execute_computer_tool_call(
             // invalidated snapshot): no classification, no write.
             None => return ToolCallOutcome::plain(META_MISSING_REFUSAL, true),
         }
+    }
+
+    // Shadow measurement (decision-layer P0): the element this call is about
+    // is resolved, so the cheap closed decision layer can be asked — off the
+    // path — which candidate it would have picked, and scored later against
+    // the model's own choice. Fire-and-forget: no `await`, no handle kept, no
+    // `?`. Nothing below reads a shadow result: it can neither mint a token,
+    // grant permission, nor change what the driver receives.
+    if mutation {
+        note_shadow_observation(raw_tool, &args, pre.as_ref(), goal);
     }
 
     // F3 (SEC-FINAL) son holder kontrolü: `wait_until_free` Granted
@@ -2969,6 +3081,7 @@ mod tests {
             ComputerMode::Computer,
             VisualPolicy::default(),
             Duration::from_secs(5),
+            None,
         )
         .await;
         (outcome.text, outcome.is_error)
@@ -3033,6 +3146,7 @@ mod tests {
             mode,
             policy,
             Duration::from_secs(5),
+            None,
         )
         .await
     }
@@ -3110,6 +3224,7 @@ mod tests {
             ComputerMode::Computer,
             VisualPolicy::default(),
             Duration::from_secs(5),
+            None,
         );
         tokio::pin!(pending);
         tokio::select! {
@@ -3729,6 +3844,68 @@ mod tests {
         assert_eq!(observation.snapshot_id.as_deref(), Some("s2"));
         assert_eq!(observation.ui_tree_revision, Some(11));
         assert_eq!(observation.pid, Some(42));
+    }
+
+    #[tokio::test]
+    async fn batch_observation_by_default_suppresses_the_gate_post_read() {
+        // `observe_after` is the batch default (schema + executor), so the
+        // ordinary path is: the batch ends with its own read and the gate
+        // consumes it. The args carry no flag here on purpose — the skip is
+        // driven by the result marker, never by the caller's flag.
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![(
+            "batch_actions",
+            batch_payload_with_observation(None, 11),
+        )]);
+        let (out, is_error) = run(
+            &provider,
+            &control,
+            "batch_actions",
+            serde_json::json!({ "steps": [{ "tool": "click", "args": {} }] }),
+        )
+        .await;
+        assert!(!is_error, "{out}");
+        assert!(
+            out.contains("post-state: observed-changed"),
+            "the batch's default observation classifies the post-state: {out}"
+        );
+        let calls = provider.calls();
+        assert_eq!(
+            calls.len(),
+            1,
+            "one batch = one tree walk, no second post-read: {calls:?}"
+        );
+        assert!(calls[0].ends_with("__batch_actions"), "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn batch_embedded_observation_never_bypasses_the_fresh_read_gate() {
+        // The embedded observation is a result-side convenience. It must not
+        // stand in for the §4.4 fresh-read rule after a user hand-back: the
+        // call is refused before the driver, so the approval/freshness side
+        // of the gate is untouched by it.
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        control.take();
+        control.hand_back();
+        let provider = FakeProvider::new(vec![(
+            "batch_actions",
+            batch_payload_with_observation(None, 11),
+        )]);
+        let (out, is_error) = run(
+            &provider,
+            &control,
+            "batch_actions",
+            serde_json::json!({ "steps": [{ "tool": "click", "args": {} }] }),
+        )
+        .await;
+        assert!(
+            is_error,
+            "a batch observation cannot replace the fresh read: {out}"
+        );
+        assert!(out.contains("read the current state first"), "{out}");
+        assert!(provider.calls().is_empty());
     }
 
     #[tokio::test]
@@ -4632,6 +4809,42 @@ mod tests {
         assert_eq!(
             mutation_target_element_name("computer-y", "batch_actions", &nested, Some(port), BOT),
             None
+        );
+    }
+
+    #[test]
+    fn batch_step_approval_input_is_unchanged_by_the_observation_default() {
+        // Approval is decided from the CALLER's arguments, before dispatch,
+        // so every step still feeds it: the batch's own end observation
+        // (now the default) is a result-side convenience and can neither
+        // mask a hard-class step nor stand in for the decision.
+        let pairs = vec![
+            element("s1:0", "Button", Some("Ara"), false, Some((10, 10, 80, 30))),
+            element("s1:2", "Button", Some("Gönder"), false, Some((600, 540, 120, 40))),
+        ];
+        let control = FakeControl::new();
+        control.seed(window_observation_from(11, "s1", pairs));
+        let port: &dyn ComputerControlPort = &control;
+        for observe in [None, Some(true), Some(false)] {
+            let mut args = serde_json::json!({
+                "steps": [
+                    { "tool": "click", "args": { "element_token": "s1:0" } },
+                    { "tool": "click", "args": { "element_token": "s1:2" } },
+                ]
+            });
+            if let Some(flag) = observe {
+                args["observe_after"] = serde_json::json!(flag);
+            }
+            assert_eq!(
+                mutation_target_element_name("computer-y", "batch_actions", &args, Some(port), BOT)
+                    .as_deref(),
+                Some("Ara Gönder"),
+                "every step still feeds the approval class table: {args}"
+            );
+        }
+        assert!(
+            is_mutation_tool("batch_actions"),
+            "the batch stays a gated mutation, whatever it observes"
         );
     }
 
@@ -5649,6 +5862,7 @@ mod tests {
                     ComputerMode::Computer,
                     VisualPolicy::default(),
                     Duration::from_secs(5),
+                    None,
                 )
                 .await
             })
@@ -5711,6 +5925,7 @@ mod tests {
                 ComputerMode::Computer,
                 VisualPolicy::default(),
                 Duration::from_secs(5),
+                None,
             ),
         )
         .await
@@ -6287,6 +6502,7 @@ mod tests {
                     ComputerMode::Computer,
                     VisualPolicy::default(),
                     Duration::from_secs(30),
+                    None,
                 )
                 .await
             })
@@ -6415,5 +6631,132 @@ mod tests {
             control.observation(BOT).is_some_and(|obs| obs.compact),
             "post-observation keeps the compact projection flag"
         );
+    }
+
+    /// A pre-action observation with two plain buttons: the smallest
+    /// measurable shape for the shadow seam (two clickable candidates,
+    /// nothing sensitive).
+    fn shadow_observation() -> ObservationRecord {
+        ObservationRecord {
+            elements: vec![
+                ElementMeta {
+                    element_token: "s1:1".to_string(),
+                    role: "Button".to_string(),
+                    name: Some("Settings page".to_string()),
+                    is_password: false,
+                    value: None,
+                },
+                ElementMeta {
+                    element_token: "s1:2".to_string(),
+                    role: "Button".to_string(),
+                    name: Some("Inbox messages".to_string()),
+                    is_password: false,
+                    value: None,
+                },
+            ],
+            ..ObservationRecord::default()
+        }
+    }
+
+    /// An arm that is on but carries no configured goal: every request's
+    /// goal has to come from the turn seam or nothing is measured.
+    fn goalless_shadow_arm() -> crate::computer_shadow::ComputerShadow {
+        crate::computer_shadow::ComputerShadow::new(
+            crate::computer_shadow::ShadowConfig {
+                enabled: true,
+                goal: None,
+                api_key: String::new(),
+                endpoint: None,
+            },
+            crate::decision_shadow::ShadowDecider::heuristic(),
+        )
+        .expect("an enabled config builds the arm")
+    }
+
+    #[tokio::test]
+    async fn a_missing_turn_goal_is_counted_as_a_skip_and_makes_no_call() {
+        let shadow = goalless_shadow_arm();
+        let args = serde_json::json!({ "element_token": "s1:1" });
+        let pre = shadow_observation();
+        assert!(
+            note_shadow_observation_with(Some(&shadow), None, "click", &args, Some(&pre))
+                .is_none(),
+            "no goal ⇒ no request, exactly like a goal-less bench run"
+        );
+        let stats = shadow.snapshot();
+        assert_eq!(stats.calls, 0, "fail closed: the arm was never asked");
+        assert_eq!(shadow.skips().no_goal, 1);
+    }
+
+    #[tokio::test]
+    async fn the_turn_goal_reaches_the_arm_and_is_scored() {
+        let shadow = goalless_shadow_arm();
+        let args = serde_json::json!({ "element_token": "s1:1" });
+        let pre = shadow_observation();
+        let handle = note_shadow_observation_with(
+            Some(&shadow),
+            Some("open the settings page"),
+            "click",
+            &args,
+            Some(&pre),
+        )
+        .expect("a goal plus candidates is measurable");
+        handle.await.expect("background task completes");
+
+        let stats = shadow.snapshot();
+        assert_eq!(stats.calls, 1, "the turn goal unlocked exactly one call");
+        assert_eq!(shadow.skips().no_goal, 0);
+        assert_eq!(stats.agreements, 1, "heuristic arm picks the settings button");
+        assert_eq!(stats.hit_rate(), Some(1.0));
+    }
+
+    #[tokio::test]
+    async fn the_turn_goal_never_lands_in_debug_output_or_the_counters() {
+        // Neither the goal nor the screen text may survive in anything the
+        // gate or the arm can print: counts and a boolean, never labels.
+        let secret_goal = "open the confidential-payroll.xlsx export";
+        let shadow = goalless_shadow_arm();
+        let args = serde_json::json!({ "element_token": "s1:1" });
+        let pre = shadow_observation();
+        let handle = note_shadow_observation_with(
+            Some(&shadow),
+            Some(secret_goal),
+            "click",
+            &args,
+            Some(&pre),
+        )
+        .expect("a goal plus candidates is measurable");
+        handle.await.expect("background task completes");
+
+        assert!(!format!("{shadow:?}").contains(secret_goal));
+        assert!(!format!("{shadow:?}").contains("confidential-payroll"));
+        assert!(!format!("{:?}", shadow.snapshot()).contains("confidential-payroll"));
+        assert!(!format!("{:?}", shadow.skips()).contains("confidential-payroll"));
+        assert!(
+            format!("{shadow:?}").contains("goal_configured"),
+            "the debug view reports presence, never text"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_measurable_families_and_sensitive_targets_skip_the_arm() {
+        // The seam adds no new path: a tool with no action family or a
+        // sensitive target still yields no observation, goal or not.
+        let shadow = goalless_shadow_arm();
+        let args = serde_json::json!({ "element_token": "s1:9" });
+        let pre = shadow_observation();
+        assert!(
+            note_shadow_observation_with(
+                Some(&shadow),
+                Some("open settings"),
+                "press_key",
+                &args,
+                Some(&pre)
+            )
+            .is_none(),
+            "keys have no single element to agree on"
+        );
+        assert_eq!(shadow.snapshot().calls, 0);
+        assert_eq!(shadow.skips().total(), 0);
     }
 }

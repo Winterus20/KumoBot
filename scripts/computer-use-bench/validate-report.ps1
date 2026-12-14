@@ -62,15 +62,61 @@ function Test-Key {
     return $true
 }
 
+# Field read that tolerates a missing key: `$null` is the honest "not
+# measured" value, so a report written before a timing field existed must not
+# crash the check nor be read as a zero.
+function Get-FieldValue {
+    param($Object, [string]$Name)
+    if ($null -eq $Object) { return $null }
+    $dictionary = $Object -as [System.Collections.IDictionary]
+    if ($null -ne $dictionary) {
+        if ($dictionary.Contains($Name)) { return $dictionary[$Name] }
+        return $null
+    }
+    $property = $Object.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $null }
+    return $property.Value
+}
+
 function Test-Type {
     param($Value, [string]$Expected, [string]$Where)
     switch ($Expected) {
         "string" { if ($null -eq $Value -or -not ($Value -is [string])) { Add-Issue ($Where + ": expected string, got " + $(if ($null -eq $Value) { "null" } else { $Value.GetType().Name })) } }
         "bool" { if (-not ($Value -is [bool])) { Add-Issue ($Where + ": expected bool, got " + $Value.GetType().Name) } }
-        "int" { if (-not ($Value -is [int]) -and -not ($Value -is [long])) { Add-Issue ($Where + ": expected integer, got " + $Value.GetType().Name) } }
-        "number" { if (-not ($Value -is [int]) -and -not ($Value -is [long]) -and -not ($Value -is [double]) -and -not ($Value -is [decimal])) { Add-Issue ($Where + ": expected number, got " + $Value.GetType().Name) } }
+        "int" { if (-not ($Value -is [int]) -and -not ($Value -is [long])) { Add-Issue ($Where + ": expected integer, got " + $(if ($null -eq $Value) { "null" } else { $Value.GetType().Name })) } }
+        "number" { if (-not ($Value -is [int]) -and -not ($Value -is [long]) -and -not ($Value -is [double]) -and -not ($Value -is [decimal])) { Add-Issue ($Where + ": expected number, got " + $(if ($null -eq $Value) { "null" } else { $Value.GetType().Name })) } }
         "array" { if (-not ($Value -is [System.Array])) { Add-Issue ($Where + ": expected array") } }
         "object" { if ($null -eq $Value -or $Value -is [System.Array] -or $Value -is [string] -or $Value -is [int] -or $Value -is [bool]) { Add-Issue ($Where + ": expected object") } }
+    }
+}
+
+# Nullable scalar: `null` is the honest "not measured" value and stays valid;
+# any non-null value must still carry the expected type. This is what keeps an
+# unmeasured timing field from being silently replaced by a zero.
+function Test-NullableType {
+    param($Value, [string]$Expected, [string]$Where)
+    if ($null -eq $Value) { return }
+    Test-Type -Value $Value -Expected $Expected -Where $Where
+}
+
+# The value as a number, or `$null` when it is unmeasured or not a number at
+# all (the type check reports that separately; a cast here must never throw).
+function Get-NumericValue {
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [int] -or $Value -is [long] -or $Value -is [double] -or $Value -is [decimal]) {
+        return [double]$Value
+    }
+    return $null
+}
+
+# A nullable measurement that may only sit inside a closed range.
+function Test-NullableRange {
+    param($Value, [double]$Min, [double]$Max, [string]$Where)
+    $number = Get-NumericValue -Value $Value
+    if ($null -eq $number) { return }
+    if ($number -lt $Min -or $number -gt $Max) {
+        Add-Issue ($Where + ": " + $number + " outside " + $Min + ".." + $Max)
     }
 }
 
@@ -152,7 +198,10 @@ foreach ($run in $runs) {
     foreach ($key in @(
             "task_id", "title", "class", "repeat", "run_index", "seed", "step_budget", "wall_budget_ms",
             "success", "verdict", "success_source", "steps", "tool_calls", "turns", "wall_ms",
-            "tokens", "error", "note", "manual_verify", "checkpoints", "poll_errors"
+            "tokens", "error", "note", "manual_verify", "checkpoints", "poll_errors",
+            "model_ms_total", "tool_ms_total", "approval_wait_ms_total", "full_tree_reads",
+            "light_polls", "batch_calls", "batch_expanded_steps", "decision_calls",
+            "decision_hit_rate", "prefill_ms", "decode_ms", "timing_source"
         )) {
         Test-Key -Object $run -Name $key -Where $where | Out-Null
     }
@@ -188,12 +237,54 @@ foreach ($run in $runs) {
     if ($run.tokens.PSObject.Properties.Name -notcontains "estimated") {
         Add-Issue ($where + ".tokens: missing estimated")
     }
+
+    # Timing block: nullable integers/numbers, and the source label must agree
+    # with the report mode so a synthetic number can never pass as a live one.
+    Test-NullableType -Value $run.model_ms_total -Expected "int" -Where ($where + ".model_ms_total")
+    Test-NullableType -Value $run.tool_ms_total -Expected "int" -Where ($where + ".tool_ms_total")
+    Test-NullableType -Value $run.approval_wait_ms_total -Expected "int" -Where ($where + ".approval_wait_ms_total")
+    Test-NullableType -Value $run.full_tree_reads -Expected "int" -Where ($where + ".full_tree_reads")
+    Test-NullableType -Value $run.light_polls -Expected "int" -Where ($where + ".light_polls")
+    Test-NullableType -Value $run.batch_calls -Expected "int" -Where ($where + ".batch_calls")
+    Test-NullableType -Value $run.batch_expanded_steps -Expected "int" -Where ($where + ".batch_expanded_steps")
+    Test-NullableType -Value $run.decision_calls -Expected "int" -Where ($where + ".decision_calls")
+    Test-NullableType -Value $run.decision_hit_rate -Expected "number" -Where ($where + ".decision_hit_rate")
+    Test-NullableType -Value $run.prefill_ms -Expected "int" -Where ($where + ".prefill_ms")
+    Test-NullableType -Value $run.decode_ms -Expected "int" -Where ($where + ".decode_ms")
+    Test-NullableRange -Value $run.decision_hit_rate -Min 0 -Max 1 -Where ($where + ".decision_hit_rate")
+    if (-not (@("dry_run_synthetic", "live_event_timestamps", "not_measured").Contains([string]$run.timing_source))) {
+        Add-Issue ($where + ": timing_source invalid ('" + [string]$run.timing_source + "')")
+    }
+    if ([bool]$report.dry_run -and [string]$run.timing_source -ne "dry_run_synthetic") {
+        Add-Issue ($where + ": a dry run must label its timing as dry_run_synthetic")
+    }
+    if ((-not [bool]$report.dry_run) -and [string]$run.timing_source -eq "dry_run_synthetic") {
+        Add-Issue ($where + ": a live run cannot carry synthetic timing")
+    }
+    # Negative time is never a measurement, it is a broken one.
+    foreach ($field in @("model_ms_total", "tool_ms_total", "approval_wait_ms_total", "prefill_ms", "decode_ms")) {
+        $number = Get-NumericValue -Value (Get-FieldValue -Object $run -Name $field)
+        if ($null -ne $number -and $number -lt 0) {
+            Add-Issue ($where + "." + $field + " is negative")
+        }
+    }
+    foreach ($field in @("full_tree_reads", "light_polls", "batch_calls", "batch_expanded_steps", "decision_calls")) {
+        $number = Get-NumericValue -Value (Get-FieldValue -Object $run -Name $field)
+        if ($null -ne $number -and $number -lt 0) {
+            Add-Issue ($where + "." + $field + " is negative")
+        }
+    }
 }
 
 # --------------------------------------------------------------------- summary
 $summary = $report.summary
 foreach ($key in @("tasks", "runs", "success", "partial", "fail", "success_rate", "steps_mean",
         "steps_max", "wall_ms_total", "wall_ms_mean", "wall_ms_max", "tool_calls_total",
+        "model_ms_total", "tool_ms_total", "approval_wait_ms_total", "full_tree_reads_total",
+        "light_polls_total", "batch_calls_total", "batch_expanded_steps_total",
+        "decision_calls_total", "decision_hit_rate", "prefill_ms_total", "decode_ms_total",
+        "model_ms_mean", "tool_ms_mean", "approval_wait_ms_mean", "full_tree_reads_mean",
+        "batch_calls_mean",
         "tokens", "errors", "by_class")) {
     Test-Key -Object $summary -Name $key -Where "summary" | Out-Null
 }
@@ -223,6 +314,49 @@ foreach ($key in @("uncached_input", "cache_read", "cache_write", "output", "est
     Test-Key -Object $summary.tokens -Name $key -Where "summary.tokens" | Out-Null
 }
 
+# Timing totals/means: `null` is valid and expected when nothing was measured;
+# a non-null value must still be the right shape.
+foreach ($key in @("model_ms_total", "tool_ms_total", "approval_wait_ms_total",
+        "full_tree_reads_total", "light_polls_total", "batch_calls_total",
+        "batch_expanded_steps_total", "decision_calls_total", "prefill_ms_total", "decode_ms_total")) {
+    Test-NullableType -Value (Get-FieldValue -Object $summary -Name $key) -Expected "int" -Where ("summary." + $key)
+}
+foreach ($key in @("model_ms_mean", "tool_ms_mean", "approval_wait_ms_mean", "full_tree_reads_mean", "batch_calls_mean")) {
+    Test-NullableType -Value (Get-FieldValue -Object $summary -Name $key) -Expected "number" -Where ("summary." + $key)
+}
+Test-NullableType -Value (Get-FieldValue -Object $summary -Name "decision_hit_rate") -Expected "number" -Where "summary.decision_hit_rate"
+Test-NullableRange -Value (Get-FieldValue -Object $summary -Name "decision_hit_rate") -Min 0 -Max 1 -Where "summary.decision_hit_rate"
+
+# The summary must agree with its runs: a total that includes a run the report
+# shows as unmeasured would be a claim the runs themselves deny.
+foreach ($field in @("model_ms_total:model_ms_total", "tool_ms_total:tool_ms_total",
+        "approval_wait_ms_total:approval_wait_ms_total", "full_tree_reads_total:full_tree_reads",
+        "light_polls_total:light_polls", "batch_calls_total:batch_calls",
+        "batch_expanded_steps_total:batch_expanded_steps", "decision_calls_total:decision_calls")) {
+    $summaryField = $field.Split(":")[0]
+    $runField = $field.Split(":")[1]
+    $total = Get-NumericValue -Value (Get-FieldValue -Object $summary -Name $summaryField)
+    $measured = 0
+    $unmeasured = 0
+    foreach ($run in $runs) {
+        $runValue = Get-NumericValue -Value (Get-FieldValue -Object $run -Name $runField)
+        if ($null -eq $runValue) { $unmeasured++ } else { $measured += $runValue }
+    }
+    if ($runs.Count -gt 0) {
+        if ($null -eq $total -and $unmeasured -eq 0) {
+            Add-Issue ("summary." + $summaryField + " is null but every run measured " + $runField)
+        }
+        if ($null -ne $total) {
+            if ($unmeasured -gt 0) {
+                Add-Issue ("summary." + $summaryField + " is measured but " + $unmeasured + " run(s) did not measure " + $runField + " (partial sum)")
+            }
+            elseif ([int]$total -ne [int][math]::Round($measured, 0)) {
+                Add-Issue ("summary." + $summaryField + " " + $total + " != sum of runs " + [int][math]::Round($measured, 0))
+            }
+        }
+    }
+}
+
 # --------------------------------------------------------------------- compare
 if ($report.PSObject.Properties.Name -contains "compare") {
     $compare = $report.compare
@@ -233,14 +367,25 @@ if ($report.PSObject.Properties.Name -contains "compare") {
         Add-Issue "compare.baseline_format must be " + $ReportFormat
     }
     foreach ($key in @("old_success_rate", "new_success_rate", "delta_success_rate", "old_steps_mean",
-            "new_steps_mean", "delta_steps_mean", "old_wall_ms_mean", "new_wall_ms_mean", "delta_wall_ms_mean")) {
+            "new_steps_mean", "delta_steps_mean", "old_wall_ms_mean", "new_wall_ms_mean", "delta_wall_ms_mean",
+            "old_model_ms_mean", "new_model_ms_mean", "delta_model_ms_mean",
+            "old_tool_ms_mean", "new_tool_ms_mean", "delta_tool_ms_mean",
+            "old_approval_wait_ms_mean", "new_approval_wait_ms_mean", "delta_approval_wait_ms_mean",
+            "old_full_tree_reads_mean", "new_full_tree_reads_mean", "delta_full_tree_reads_mean",
+            "old_batch_calls_mean", "new_batch_calls_mean", "delta_batch_calls_mean")) {
         Test-Key -Object $compare.summary -Name $key -Where "compare.summary" | Out-Null
     }
     Test-Type -Value $compare.tasks -Expected "array" -Where "compare.tasks"
     foreach ($row in @($compare.tasks)) {
         foreach ($key in @("task_id", "class", "old_success_rate", "new_success_rate", "delta_success_rate",
                 "old_steps_mean", "new_steps_mean", "delta_steps_mean", "old_wall_ms_mean",
-                "new_wall_ms_mean", "delta_wall_ms_mean", "status")) {
+                "new_wall_ms_mean", "delta_wall_ms_mean",
+                "old_model_ms_mean", "new_model_ms_mean", "delta_model_ms_mean",
+                "old_tool_ms_mean", "new_tool_ms_mean", "delta_tool_ms_mean",
+                "old_approval_wait_ms_mean", "new_approval_wait_ms_mean", "delta_approval_wait_ms_mean",
+                "old_full_tree_reads_mean", "new_full_tree_reads_mean", "delta_full_tree_reads_mean",
+                "old_batch_calls_mean", "new_batch_calls_mean", "delta_batch_calls_mean",
+                "status")) {
             Test-Key -Object $row -Name $key -Where "compare.tasks[]" | Out-Null
         }
     }
