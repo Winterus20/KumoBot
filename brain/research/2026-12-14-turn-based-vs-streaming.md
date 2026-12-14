@@ -28,7 +28,7 @@
 | 8 | Ekran fotoğrafının toplam süredeki payı | GTA1 **%0,36**, Agent S2 **%1,72** | Aynı, Tablo 1 |
 | 9 | Grounding (koordinat modeli) payı | GTA1 **%1,82**, S2 **%3,91** (12 token çıktı) | Aynı, Tablo 1 |
 | 10 | Eylem yürütme payı | GTA1 %0,70, S2 %1,61 | Aynı, Tablo 1 |
-| 11 | **Planlama + yansıma/yargı payı** | GTA1: planlama %74,59 + yargı %22,53 = **%97,1** (uygulama bazında %91–96); S2: planlama %53,47 + yansıma %33,56 = **%87,0** (uygulama bazında %76–96) | Aynı, Tablo 1 + §3.1 |
+| 11 | **Planlama + yansıma/yargı payı** | GTA1: planlama %74,59 + yargı %22,53 = **%97,1** (uygulama bazında %91–96); S2: planlama %53,47 + yansıma %33,56 = **%87,0** (uygulama bazında %76–96; v1 metni %75–94 diyor — sürüm farkı) | Aynı, Tablo 1 + §3.1 |
 | 12 | Adım başına büyüme | "Sonraki her adım, baştaki adımlardan **3× uzun** sürebiliyor"; 10. adımda prompt, 1–9. adımların **ekran fotoğraflarını** taşıyor | Aynı, §3.2 / özet |
 | 13 | Windows CUA adım maliyeti | **LLM çıkarımı ~10 s/çağrı** ve toplam gecikmeye egemen; hibrit kontrol bulma (OmniParser-v2) **+~1 s/adım**; görev ~1 dk | UFO2, arXiv:2504.14603v2 (25 Nis 2025), §6.8 Latency Breakdown |
 | 14 | KumoBot (bizim ölçüm) | model turu **8–13 s**, algı/araç tabanı **1,7–3 s** (görev 100–180 s) | Brief (2026-12-14) — *canlı bench'e bağlı değil*, tur içi kırılım yok |
@@ -231,5 +231,6 @@ Ayrıca **Chrome/Electron ağacı değişken**: ölçtüğümüz iki Chromium pe
 - **Yerel ölçümler (bu rapor):** `scratch/measure-capture-uia.ps1`, `scratch/measure-uia-windows.ps1` (GDI 20,2 ms; JPEG 3,6 ms/190 KB; PNG 14,4 ms/142 KB; UIA 36–552 ms / 24–1.176 öğe; 0,63 ms/öğe)
 
 **Repo içi (yeniden kullanılan)**
+- `brain/research/2026-12-14-skydive-mimarisi.md` — Skydive mimarisinin tam dökümü (system card Appendix A, ölçüm tablosu M1–M6, güvenlik kademeleri, 300 tıklama/dk ikincil kaynağı, bizim için taşınabilirlik tartışması). Bu dosya onunla çelişmiyor; **gecikme muhasebesi + Windows/UIA + kazanç tavanı** eksenini tamamlıyor.
 - `brain/research/2026-12-14-computer-use-decision-model-dis.md` (§1.1–1.2 OSWorld-Human/UFO2 kırılımı, action grouping sayıları)
 - `brain/research/2026-12-14-computer-use-decision-model-repo.md` (mutasyon başına 2 tam yürüyüş, post-read, batch/`observe_after` varsayılanı)
