@@ -108,8 +108,15 @@ const SCENES: SceneList = &[
 #[cfg(not(debug_assertions))]
 const SCENES: SceneList = &[("default", |_s: &mut AppState| {})];
 
+#[cfg(not(target_arch = "wasm32"))]
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/app-icon.png");
+
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(start))]
 pub fn start() {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Err(err) = rune::set_app_icon(APP_ICON_PNG.to_vec()) {
+        eprintln!("kumo-rune: failed to set app icon: {err}");
+    }
     // Pin cb9bbfa verified: AppSpec has no backdrop field (tooling.rs);
     // whole-window backdrop lives on App (`App::window_backdrop`,
     // app/options.rs). rune::run(spec) is exactly App::new(spec).run().
@@ -134,4 +141,18 @@ pub fn start() {
     #[cfg(not(target_arch = "wasm32"))]
     let app = app.window_backdrop(rune::WindowBackdrop::Mica);
     app.run();
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod app_icon_tests {
+    use super::APP_ICON_PNG;
+
+    #[test]
+    fn embedded_app_icon_decodes_and_registers_with_rune() {
+        let img = image::load_from_memory(APP_ICON_PNG)
+            .expect("embedded app-icon.png must decode")
+            .into_rgba8();
+        assert_eq!(img.dimensions(), (256, 256));
+        rune::set_app_icon(APP_ICON_PNG.to_vec()).expect("rune::set_app_icon must accept PNG");
+    }
 }
