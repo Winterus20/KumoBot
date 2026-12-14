@@ -137,7 +137,8 @@ pub fn antigravity_signed_in_fresh() -> bool {
     let Some(binary) = resolve_cli_binary("agy") else {
         return false;
     };
-    run_bounded(&binary, &["login", "--status"], PROBE_TIMEOUT).is_some_and(|output| output.success)
+    run_bounded(&binary, &["login", "--status"], PROBE_TIMEOUT)
+        .is_some_and(|output| output.success)
 }
 
 /// Google OAuth credential store the Antigravity/Gemini CLI writes on sign-in.
@@ -485,7 +486,11 @@ fn cursor_inconclusive_hit(inconclusive_key: &str) -> bool {
 /// definitive answers go to the 60 s cache and overwrite (remove) any
 /// inconclusive record; inconclusive ones go only to the short-lived
 /// inconclusive key and read signed out here.
-fn store_cursor_probe_result(key: &str, inconclusive_key: &str, result: Option<bool>) -> bool {
+fn store_cursor_probe_result(
+    key: &str,
+    inconclusive_key: &str,
+    result: Option<bool>,
+) -> bool {
     match result {
         Some(signed_in) => {
             cache_put(key, Some(if signed_in { "1" } else { "0" }.to_string()));
@@ -593,9 +598,7 @@ fn first_evaluable_json_value(text: &str) -> Option<serde_json::Value> {
             continue;
         };
         let carries_auth = value.as_object().is_some_and(|obj| {
-            CURSOR_AUTH_FIELDS
-                .iter()
-                .any(|field| obj.contains_key(*field))
+            CURSOR_AUTH_FIELDS.iter().any(|field| obj.contains_key(*field))
         });
         if carries_auth {
             return Some(value);
@@ -1227,8 +1230,12 @@ mod tests {
         // recognised positive status, so it reads signed out.
         assert!(!parse_cursor_auth_status("{\"status\": \"false\"}"));
         // String bools are case-insensitive.
-        assert!(parse_cursor_auth_status("{\"isAuthenticated\": \"TRUE\"}"));
-        assert!(parse_cursor_auth_status("{\"hasAccessToken\": \"TRUE\"}"));
+        assert!(parse_cursor_auth_status(
+            "{\"isAuthenticated\": \"TRUE\"}"
+        ));
+        assert!(parse_cursor_auth_status(
+            "{\"hasAccessToken\": \"TRUE\"}"
+        ));
         assert!(!parse_cursor_auth_status(
             "{\"isAuthenticated\": \"FALSE\", \"hasAccessToken\": true}"
         ));
@@ -1263,22 +1270,10 @@ mod tests {
             path
         };
         // Logout placeholders (<= 8 bytes) read signed out.
-        assert!(!grok_session_file_looks_signed_in(&write(
-            "empty.json",
-            "{}"
-        )));
-        assert!(!grok_session_file_looks_signed_in(&write(
-            "empty.json",
-            " {}\n"
-        )));
-        assert!(!grok_session_file_looks_signed_in(&write(
-            "null.json",
-            "null"
-        )));
-        assert!(!grok_session_file_looks_signed_in(&write(
-            "blank.json",
-            "  \n"
-        )));
+        assert!(!grok_session_file_looks_signed_in(&write("empty.json", "{}")));
+        assert!(!grok_session_file_looks_signed_in(&write("empty.json", " {}\n")));
+        assert!(!grok_session_file_looks_signed_in(&write("null.json", "null")));
+        assert!(!grok_session_file_looks_signed_in(&write("blank.json", "  \n")));
         // Whitespace-padded placeholders past 8 bytes (MINOR #6): the
         // 16-byte head audit still recognises them.
         assert!(!grok_session_file_looks_signed_in(&write(
@@ -1322,10 +1317,7 @@ mod tests {
         ));
         assert!(parse_claude_auth_status(true, "authMethod: oauth_token"));
         // The documented signed-out value.
-        assert!(!parse_claude_auth_status(
-            true,
-            "{\"authMethod\": \"none\"}"
-        ));
+        assert!(!parse_claude_auth_status(true, "{\"authMethod\": \"none\"}"));
         assert!(!parse_claude_auth_status(true, "authMethod none"));
         // Unknown output shape on success stays signed-in (no invented schema).
         assert!(parse_claude_auth_status(true, ""));
@@ -1369,11 +1361,7 @@ mod tests {
         // Definitive false likewise overwrites both records.
         assert!(!store_cursor_probe_result(key, inconclusive_key, None));
         assert!(cursor_inconclusive_hit(inconclusive_key));
-        assert!(!store_cursor_probe_result(
-            key,
-            inconclusive_key,
-            Some(false)
-        ));
+        assert!(!store_cursor_probe_result(key, inconclusive_key, Some(false)));
         assert!(!cursor_inconclusive_hit(inconclusive_key));
         assert_eq!(
             cache_get_with_ttl(key, LOGIN_PROBE_TTL),

@@ -17,9 +17,10 @@
 
 use kumo_proto::{
     AcpPreset, ProviderAuthKind, ProviderCatalogEntry, ProviderInstallAction, ProviderInstallKind,
-    ProviderInstallState, ProviderKind, ProviderLoginAction, ProviderLoginPhase, ProviderSetupStep,
+    ProviderInstallState, ProviderKind, ProviderLoginAction, ProviderLoginPhase,
+    ProviderSetupStep,
 };
-use rune::{col, el, icon, row, text, Edge, El, Key, ScrollSpec, TextEdit, Transition};
+use rune::{col, el, icon, row, text, El, Key, ScrollSpec, TextEdit};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Divider, Kit, Progress, Skeleton, Spinner, TextInput,
 };
@@ -29,7 +30,7 @@ use crate::mot;
 use crate::state::{
     fold_tr, AppState, ProviderInstallJobView, ProviderViewFilter, ProvidersStatusFilter, RailTab,
 };
-use crate::theme::{hit, radius, ts, with_alpha, UiTheme, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH};
+use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH, UiTheme};
 
 /// Reading measure shared with the chat column and Settings (760pt).
 /// Reading measure shared with the chat column and Settings (760pt).
@@ -204,11 +205,7 @@ pub(crate) fn provider_step_hint(group: ProviderGroup) -> &'static str {
 
 /// (dot color, pill label) for the card header. Busy wins over the
 /// catalog-derived state so an in-flight action is always visible.
-fn status_pill(
-    s: &AppState,
-    theme: &UiTheme,
-    entry: &ProviderCatalogEntry,
-) -> (rune::Color, String) {
+fn status_pill(s: &AppState, theme: &UiTheme, entry: &ProviderCatalogEntry) -> (rune::Color, String) {
     let info = entry_status(s, entry);
     (info.tone.color(theme), info.badge.clone())
 }
@@ -220,12 +217,7 @@ fn mono_block(theme: &UiTheme, body: &str) -> El {
         .padding(10.0)
         .radius(radius::ROW)
         .fill(theme.inset)
-        .child(
-            text(body.to_string())
-                .font(ts::MONO)
-                .color(theme.text)
-                .wrap(),
-        )
+        .child(text(body.to_string()).font(ts::MONO).color(theme.text).wrap())
 }
 
 /// MICRO eyebrow over a zone (login steps, output blocks): the small
@@ -286,31 +278,12 @@ fn install_output_block(
         .key(format!("provider-install-output-{rail_id}"))
         .w_full()
         .min_w(0.0)
-        .gap(6.0)
-        .animate_layout()
-        .motion(mot::expand())
-        .transition(
-            Transition::reveal(Edge::Top)
-                .combined(Transition::opacity())
-                .springs(mot::pair(mot::expand())),
-        );
+        .gap(6.0);
     if expanded || lines.len() <= 1 {
-        let mut block = labeled_mono(theme, "Çıktı", &last_lines(trimmed, 10));
-        if expanded && lines.len() > 1 {
-            block = block
-                .key(format!("provider-install-output-full-{rail_id}"))
-                .transition(
-                    Transition::reveal(Edge::Top)
-                        .combined(Transition::opacity())
-                        .springs(mot::pair(mot::expand())),
-                );
-        }
-        out = out.child(block);
+        out = out.child(labeled_mono(theme, "Çıktı", &last_lines(trimmed, 10)));
     } else {
         let last = lines.last().copied().unwrap_or("");
-        out = out
-            .child(eyebrow(theme, "Çıktı"))
-            .child(mono_block(theme, last));
+        out = out.child(eyebrow(theme, "Çıktı")).child(mono_block(theme, last));
     }
     if lines.len() > 1 {
         let toggle_id = rail_id.to_string();
@@ -350,12 +323,9 @@ enum EyeTarget {
 /// Eye icon button (hit SM) speaking show/hide — the masked-input
 /// twin of the copy icon pattern below.
 fn eye_toggle(theme: &UiTheme, key: String, target: EyeTarget, visible: bool) -> El {
-    let label = if visible {
-        "Anahtarı gizle"
-    } else {
-        "Anahtarı göster"
-    };
-    el().key(key)
+    let label = if visible { "Anahtarı gizle" } else { "Anahtarı göster" };
+    el()
+        .key(key)
         .role("button")
         .label(label)
         .help(label)
@@ -372,21 +342,15 @@ fn eye_toggle(theme: &UiTheme, key: String, target: EyeTarget, visible: bool) ->
             EyeTarget::Code => st.provider_code_visible = !st.provider_code_visible,
         })
         .child(
-            icon(
-                if visible {
-                    &icons::EYE_OFF
-                } else {
-                    &icons::EYE
-                },
-                16.0,
-            )
-            .color(theme.text_secondary),
+            icon(if visible { &icons::EYE_OFF } else { &icons::EYE }, 16.0)
+                .color(theme.text_secondary),
         )
 }
 
 /// Copy icon button (hit SM): copies the value to the clipboard.
 fn copy_icon_button(theme: &UiTheme, key: String, label: &str, value: String) -> El {
-    el().key(key)
+    el()
+        .key(key)
         .role("button")
         .label(label)
         .help(label)
@@ -417,11 +381,12 @@ fn status_strip(
     sub: Option<String>,
 ) -> El {
     let role = if ok { &kit.c.success } else { &kit.c.danger };
-    let mut body = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(2.0)
-        .child(text(msg).font(ts::LABEL).color(role.fg).wrap());
+    let mut body = col().grow(1.0).min_w(0.0).gap(2.0).child(
+        text(msg)
+            .font(ts::LABEL)
+            .color(role.fg)
+            .wrap(),
+    );
     if let Some(sub) = sub.filter(|s| !s.is_empty()) {
         body = body.child(
             text(sub)
@@ -480,7 +445,11 @@ fn installing_block(
                 .gap(8.0)
                 .center_y()
                 .child(Spinner::new().color(theme.accent).build(kit))
-                .child(text(busy.to_string()).font(ts::LABEL).color(theme.text))
+                .child(
+                    text(busy.to_string())
+                        .font(ts::LABEL)
+                        .color(theme.text),
+                )
                 .child(el().grow(1.0))
                 .child(
                     text(job_elapsed_label(job))
@@ -492,7 +461,9 @@ fn installing_block(
                         .variant(ButtonVariant::Ghost)
                         .on_press({
                             let cancel_id = rail_id.clone();
-                            move |st: &mut AppState| st.request_provider_install_cancel(&cancel_id)
+                            move |st: &mut AppState| {
+                                st.request_provider_install_cancel(&cancel_id)
+                            }
                         })
                         .build(kit),
                 ),
@@ -589,15 +560,7 @@ fn pending_login(
     disabled: bool,
 ) -> El {
     let rail_id = entry.id.clone();
-    let mut out = col()
-        .key(format!("provider-login-{}", entry.id))
-        .w_full()
-        .gap(10.0)
-        .transition(
-            Transition::reveal(Edge::Top)
-                .combined(Transition::opacity())
-                .springs(mot::pair(mot::expand())),
-        );
+    let mut out = col().key(format!("provider-login-{}", entry.id)).w_full().gap(10.0);
     if let Some(session) = s.provider_login_sessions.get(&entry.id) {
         if let Some(url) = &session.authorization_url {
             let open_url = url.clone();
@@ -638,7 +601,8 @@ fn pending_login(
                     .gap(8.0)
                     .center_y()
                     .child(
-                        el().key(format!("provider-login-code-tile-{}", entry.id))
+                        el()
+                            .key(format!("provider-login-code-tile-{}", entry.id))
                             .role("img")
                             .label(format!("Kullanıcı kodu: {code}"))
                             .px(16.0)
@@ -652,11 +616,7 @@ fn pending_login(
                     .child(copy_icon_button(
                         theme,
                         format!("provider-login-copy-{}", entry.id),
-                        if copied {
-                            "Kod kopyalandı"
-                        } else {
-                            "Kodu kopyala"
-                        },
+                        if copied { "Kod kopyalandı" } else { "Kodu kopyala" },
                         code.clone(),
                     )),
             );
@@ -724,10 +684,7 @@ fn vault_key_controls(
     disabled: bool,
 ) -> El {
     let rail_id = entry.id.clone();
-    let mut out = col()
-        .key(format!("provider-vault-{}", entry.id))
-        .w_full()
-        .gap(8.0);
+    let mut out = col().key(format!("provider-vault-{}", entry.id)).w_full().gap(8.0);
     let form_open = s.provider_token_target.as_deref() == Some(entry.id.as_str());
     let always_open = entry.setup_step == ProviderSetupStep::VaultToken && !entry.has_vault_key;
     if entry.has_vault_key && !form_open {
@@ -737,11 +694,7 @@ fn vault_key_controls(
                     .key(format!("provider-vault-delete-confirm-{}", entry.id))
                     .gap(8.0)
                     .center_y()
-                    .child(
-                        text("Anahtar silinsin mi?")
-                            .font(ts::LABEL)
-                            .color(theme.danger),
-                    )
+                    .child(text("Anahtar silinsin mi?").font(ts::LABEL).color(theme.danger))
                     .child(
                         Button::new("Sil")
                             .variant(ButtonVariant::Danger)
@@ -771,28 +724,21 @@ fn vault_key_controls(
                         Button::new("Değiştir")
                             .variant(ButtonVariant::Ghost)
                             .disabled(disabled)
-                            .on_press(move |st: &mut AppState| {
-                                st.open_provider_token_input(&change_id)
-                            })
+                            .on_press(move |st: &mut AppState| st.open_provider_token_input(&change_id))
                             .build(kit),
                     )
                     .child(
                         Button::new("Sil")
                             .variant(ButtonVariant::Ghost)
                             .disabled(disabled)
-                            .on_press(move |st: &mut AppState| {
-                                st.provider_vault_delete_confirm = Some(delete_id.clone())
-                            })
+                            .on_press(move |st: &mut AppState| st.provider_vault_delete_confirm = Some(delete_id.clone()))
                             .build(kit),
                     ),
             );
         }
     }
     if form_open || always_open {
-        let mut form = col()
-            .key(format!("provider-vault-form-{}", entry.id))
-            .w_full()
-            .gap(8.0);
+        let mut form = col().key(format!("provider-vault-form-{}", entry.id)).w_full().gap(8.0);
         form = form.child(
             TextInput::new(&s.provider_token_edit)
                 .width(None)
@@ -863,88 +809,6 @@ fn ready_probe_actions_disabled(entry: &ProviderCatalogEntry, disabled: bool) ->
     disabled || !entry.available
 }
 
-/// The daemon-reported uninstall command is the one gate for the
-/// "CLI kaldır" block: the catalog only carries it for a CLI that is
-/// actually installed on this host, so the button follows the install
-/// state (never the Ready group — an installed-but-signed-out card
-/// keeps it) and never the update state. `None` renders nothing.
-fn cli_uninstall_command(entry: &ProviderCatalogEntry) -> Option<&str> {
-    entry.uninstall_command.as_deref()
-}
-
-/// "CLI kaldır" block for the detail panel (common to every setup
-/// step): a ghost arm button, then the two-step inline confirmation
-/// (vault-delete / logout pattern) naming the exact command, what it
-/// spares (sign-in and settings files) and what it breaks (bots on
-/// this provider stop until the CLI is installed again). Confirming
-/// clears the arm and starts the background removal job through the
-/// usual install path, so the card swaps to the installing block and
-/// the cancel affordance rides along unchanged.
-fn uninstall_controls(
-    s: &AppState,
-    kit: &Kit,
-    theme: &UiTheme,
-    entry: &ProviderCatalogEntry,
-    disabled: bool,
-) -> Option<El> {
-    let cmd = cli_uninstall_command(entry)?;
-    let rail_id = entry.id.clone();
-    let mut out = col()
-        .key(format!("provider-uninstall-{}", entry.id))
-        .w_full()
-        .gap(8.0);
-    if s.provider_uninstall_confirm.as_deref() == Some(entry.id.as_str()) {
-        let remove_id = rail_id.clone();
-        out = out
-            .child(
-                text(format!(
-                    "Bilgisayardan kaldırılsın mı? Komut: {cmd}. Giriş ve ayar dosyalarınız silinmez; bu sağlayıcıyı kullanan botlar tekrar kurulana kadar çalışmaz."
-                ))
-                .font(ts::LABEL)
-                .color(theme.danger)
-                .wrap(),
-            )
-            .child(
-                row()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        Button::new("Kaldır")
-                            .variant(ButtonVariant::Danger)
-                            .disabled(disabled)
-                            .on_press(move |st: &mut AppState| {
-                                st.provider_uninstall_confirm = None;
-                                st.request_provider_install(
-                                    &remove_id,
-                                    ProviderInstallAction::Uninstall,
-                                )
-                            })
-                            .build(kit)
-                            .key(format!("provider-uninstall-confirm-{}", entry.id)),
-                    )
-                    .child(
-                        Button::new("Vazgeç")
-                            .variant(ButtonVariant::Ghost)
-                            .on_press(|st: &mut AppState| st.provider_uninstall_confirm = None)
-                            .build(kit),
-                    ),
-            );
-    } else {
-        let arm_id = rail_id.clone();
-        out = out.child(
-            Button::new("CLI kaldır")
-                .variant(ButtonVariant::Ghost)
-                .disabled(disabled)
-                .on_press(move |st: &mut AppState| {
-                    st.provider_uninstall_confirm = Some(arm_id.clone())
-                })
-                .build(kit)
-                .key(format!("provider-uninstall-toggle-{}", entry.id)),
-        );
-    }
-    Some(out)
-}
-
 fn setup_section(
     s: &AppState,
     kit: &Kit,
@@ -999,8 +863,7 @@ fn setup_section(
                         move |st: &mut AppState| st.request_provider_models(&rail_id)
                     })
                     .build(kit)
-                    .key(format!("provider-models-toggle-{}", entry.id)),
-                );
+                    .key(format!("provider-models-toggle-{}", entry.id)));
             // Copilot keeps a sign-in affordance even while Ready: the
             // auth probes are cached, so a sign-out done elsewhere
             // (`gh auth logout`) only surfaces on the next live call —
@@ -1024,18 +887,14 @@ fn setup_section(
             // (Copilot: vault token + gh session; Antigravity:
             // `agy logout`). API-key rails already carry key delete in
             // their vault controls.
-            if !pending && matches!(entry.id.as_str(), "copilot_sdk" | "acp_antigravity") {
+            if !pending
+                && matches!(entry.id.as_str(), "copilot_sdk" | "acp_antigravity")
+            {
                 if s.provider_logout_confirm.as_deref() == Some(entry.id.as_str()) {
                     let sign_out = rail_id.clone();
                     primary = primary.child(
-                        row()
-                            .gap(8.0)
-                            .center_y()
-                            .child(
-                                text("Çıkış yapılsın mı?")
-                                    .font(ts::LABEL)
-                                    .color(theme.danger),
-                            )
+                        row().gap(8.0).center_y()
+                            .child(text("Çıkış yapılsın mı?").font(ts::LABEL).color(theme.danger))
                             .child(
                                 Button::new("Çıkış yap")
                                     .variant(ButtonVariant::Danger)
@@ -1077,7 +936,10 @@ fn setup_section(
                         .on_press({
                             let rail_id = rail_id.clone();
                             move |st: &mut AppState| {
-                                st.request_provider_install(&rail_id, ProviderInstallAction::Update)
+                                st.request_provider_install(
+                                    &rail_id,
+                                    ProviderInstallAction::Update,
+                                )
                             }
                         })
                         .build(kit),
@@ -1095,13 +957,9 @@ fn setup_section(
             }
             if let Some(resp) = s.provider_logout_results.get(&entry.id) {
                 let message = if resp.ok {
-                    resp.detail
-                        .clone()
-                        .unwrap_or_else(|| "Çıkış yapıldı".into())
+                    resp.detail.clone().unwrap_or_else(|| "Çıkış yapıldı".into())
                 } else {
-                    resp.error
-                        .clone()
-                        .unwrap_or_else(|| "Çıkış yapılamadı".into())
+                    resp.error.clone().unwrap_or_else(|| "Çıkış yapılamadı".into())
                 };
                 out = out.child(status_strip(
                     kit,
@@ -1125,38 +983,31 @@ fn setup_section(
             // action row (brief 3.4-1).
             out
         }
-        ProviderSetupStep::InstallCli => {
-            let mut out = col()
-                .key(format!("provider-install-{}", entry.id))
-                .w_full()
-                .gap(8.0);
+                ProviderSetupStep::InstallCli => {
+            let mut out = col().key(format!("provider-install-{}", entry.id)).w_full().gap(8.0);
             match entry.install_kind {
                 Some(ProviderInstallKind::Automatic) => {
                     let is_update = entry.update_available && entry.cli_version.is_some();
                     out = out.child(
-                        Button::new(if is_update {
-                            "CLI güncelle"
-                        } else {
-                            "CLI kur"
-                        })
-                        .variant(ButtonVariant::Submit)
-                        .control_size(ControlSize::Large)
-                        .disabled(disabled)
-                        .on_press({
-                            let rail_id = rail_id.clone();
-                            move |st: &mut AppState| {
-                                st.request_provider_install(
-                                    &rail_id,
-                                    if is_update {
-                                        ProviderInstallAction::Update
-                                    } else {
-                                        ProviderInstallAction::Install
-                                    },
-                                )
-                            }
-                        })
-                        .build(kit)
-                        .w_full(),
+                        Button::new(if is_update { "CLI güncelle" } else { "CLI kur" })
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Large)
+                            .disabled(disabled)
+                            .on_press({
+                                let rail_id = rail_id.clone();
+                                move |st: &mut AppState| {
+                                    st.request_provider_install(
+                                        &rail_id,
+                                        if is_update {
+                                            ProviderInstallAction::Update
+                                        } else {
+                                            ProviderInstallAction::Install
+                                        },
+                                    )
+                                }
+                            })
+                            .build(kit)
+                            .w_full(),
                     );
                 }
                 Some(ProviderInstallKind::ManualOnly) => {
@@ -1169,29 +1020,18 @@ fn setup_section(
                     if let Some(cmd) = &entry.install_command {
                         let copied = s.copied_login_code.as_deref() == Some(cmd.as_str());
                         out = out.child(
-                            row()
-                                .w_full()
-                                .gap(8.0)
-                                .center_y()
-                                .child(col().grow(1.0).min_w(0.0).child(labeled_mono(
-                                    theme,
-                                    "Kurulum komutu",
-                                    cmd,
-                                )))
+                            row().w_full().gap(8.0).center_y()
+                                .child(col().grow(1.0).min_w(0.0).child(labeled_mono(theme, "Kurulum komutu", cmd)))
                                 .child(copy_icon_button(
                                     theme,
                                     format!("provider-install-copy-{}", entry.id),
-                                    if copied {
-                                        "Komut kopyalandı"
-                                    } else {
-                                        "Komutu kopyala"
-                                    },
+                                    if copied { "Komut kopyalandı" } else { "Komutu kopyala" },
                                     cmd.clone(),
                                 )),
                         );
                     }
                 }
-                None => {}
+                                None => {}
             }
             if entry.update_available {
                 if let Some(cmd) = &entry.update_command {
@@ -1233,7 +1073,7 @@ fn setup_section(
                     .wrap(),
                 );
             }
-            out
+                    out
         }
         ProviderSetupStep::VaultToken => vault_key_controls(s, kit, theme, entry, disabled),
     }
@@ -1292,8 +1132,7 @@ fn manual_model_reject(st: &mut AppState, entry: &str, value: &str, live: &[Stri
     } else {
         "Model eklenemedi."
     };
-    st.provider_errors
-        .insert(entry.to_string(), msg.to_string());
+    st.provider_errors.insert(entry.to_string(), msg.to_string());
 }
 
 /// Manually added models for one card: visibility-toggleable rows
@@ -1376,11 +1215,7 @@ fn manual_models_block(
                             .child(
                                 text(cid.clone())
                                     .font(ts::MONO)
-                                    .color(if visible {
-                                        theme.text
-                                    } else {
-                                        theme.text_secondary
-                                    })
+                                    .color(if visible { theme.text } else { theme.text_secondary })
                                     .truncate(),
                             )
                             .child(
@@ -1444,32 +1279,32 @@ fn manual_models_block(
             );
         }
         block = block.child(
-            row()
-                .gap(8.0)
-                .child(
-                    Button::new("Ekle")
-                        .variant(ButtonVariant::Submit)
-                        .on_press(move |st: &mut AppState| {
-                            let value = st.manual_model_edit.text.clone();
-                            if st.add_header_custom_model(&add_entry_btn, &value) {
-                                st.manual_model_edit = Default::default();
+                row()
+                    .gap(8.0)
+                    .child(
+                        Button::new("Ekle")
+                            .variant(ButtonVariant::Submit)
+                            .on_press(move |st: &mut AppState| {
+                                let value = st.manual_model_edit.text.clone();
+                                if st.add_header_custom_model(&add_entry_btn, &value) {
+                                    st.manual_model_edit = Default::default();
+                                    st.manual_model_target = None;
+                                } else {
+                                    manual_model_reject(st, &add_entry_btn, &value, &live_for_btn);
+                                }
+                            })
+                            .build(kit),
+                    )
+                    .child(
+                        Button::new("Vazgeç")
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(|st: &mut AppState| {
                                 st.manual_model_target = None;
-                            } else {
-                                manual_model_reject(st, &add_entry_btn, &value, &live_for_btn);
-                            }
-                        })
-                        .build(kit),
-                )
-                .child(
-                    Button::new("Vazgeç")
-                        .variant(ButtonVariant::Ghost)
-                        .on_press(|st: &mut AppState| {
-                            st.manual_model_target = None;
-                            st.manual_model_edit = Default::default();
-                        })
-                        .build(kit),
-                ),
-        );
+                                st.manual_model_edit = Default::default();
+                            })
+                            .build(kit),
+                    ),
+            );
     } else {
         let target_id = entry_id.to_string();
         block = block.child(
@@ -1503,32 +1338,15 @@ struct DetailHeader {
 /// One member section's quiet head inside a merged card: the member's
 /// own status dot + words next to its source name (the card head above
 /// speaks the merged status; the section speaks only for itself).
-fn section_heading(
-    theme: &UiTheme,
-    entry: &ProviderCatalogEntry,
-    heading: &str,
-    info: &ProviderStatusInfo,
-) -> El {
-    let dot_color = info.tone.color(theme);
+fn section_heading(theme: &UiTheme, entry: &ProviderCatalogEntry, heading: &str, info: &ProviderStatusInfo) -> El {
     row()
         .key(format!("provider-section-head-{}", entry.id))
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(text(heading.to_string()).font(ts::TITLE).color(theme.text))
-        .child(el().grow(1.0))
-        .child(
-            row()
-                .h(22.0)
-                .px(8.0)
-                .gap(6.0)
-                .radius(radius::SHEET)
-                .fill(theme.inset)
-                .border(1.0, with_alpha(dot_color, 0.35))
-                .center_y()
-                .child(el().size(8.0, 8.0).radius(radius::ROW).fill(dot_color))
-                .child(text(info.badge.clone()).font(ts::CAPTION).color(theme.text)),
-        )
+        .child(el().size(8.0, 8.0).radius(radius::ROW).fill(info.tone.color(theme)))
+        .child(text(heading.to_string()).font(ts::LABEL).color(theme.text_secondary))
+        .child(text(info.badge.clone()).font(ts::CAPTION).color(info.tone.color(theme)))
 }
 
 /// A merged card's later member section: hairline, its own heading, then
@@ -1615,9 +1433,7 @@ fn detail_inner(
     let disabled = s.provider_busy_label(&entry.id).is_some();
     let status = entry_status(s, entry);
     let is_ready = status.group == ProviderGroup::Ready;
-    let (ident_fill, ident_ink) = s
-        .selected_bot_profile()
-        .map(crate::bot_list::bot_identity_pair)
+    let (ident_fill, ident_ink) = s.selected_bot_profile().map(crate::bot_list::bot_identity_pair)
         .unwrap_or((theme.accent, theme.accent_fg));
     // One tile size for every state (the missing-CLI hero is gone):
     // identity fill only while Ready, inset otherwise.
@@ -1625,22 +1441,22 @@ fn detail_inner(
     // member carrying the merged card): card chrome, keyed on this entry.
     // Without one it is a section body inside the merged card, whose
     // chrome and head the primary already drew — keys must not collide.
-    let mut out = match &header {
-        Some(h) => col()
-            .key(format!("provider-card-{}", entry.id))
-            .role("group")
-            .label(h.label.clone())
-            .w_full()
-            .gap(12.0)
-            .padding(16.0)
-            .radius(radius::CARD)
-            .fill(theme.card)
-            .border(1.0, theme.border),
-        None => col()
-            .key(format!("provider-section-body-{}", entry.id))
-            .w_full()
-            .gap(12.0),
-    };
+        let mut out = match &header {
+            Some(h) => col()
+                .key(format!("provider-card-{}", entry.id))
+                .role("group")
+                .label(h.label.clone())
+                .w_full()
+                .gap(10.0)
+                .padding(16.0)
+                .radius(radius::CARD)
+                .fill(theme.card)
+                .border(1.0, theme.border),
+            None => col()
+                .key(format!("provider-section-body-{}", entry.id))
+                .w_full()
+                .gap(10.0),
+        };
     if let Some(h) = &header {
         let dot_color = h.pill_tone.color(theme);
         let tile_ready = h.tile_ready;
@@ -1651,47 +1467,42 @@ fn detail_inner(
                 .gap(10.0)
                 .center_y()
                 .child(
-                    el().key(format!("provider-icon-{}", entry.id))
+                    el()
+                        .key(format!("provider-icon-{}", entry.id))
                         .role("img")
                         .label(h.label.clone())
                         .size(36.0, 36.0)
                         .radius(radius::CARD)
                         .fill(if tile_ready { ident_fill } else { theme.inset })
                         .center()
-                        .child(provider_tile_glyph(
-                            entry,
-                            if tile_ready {
-                                ident_ink
-                            } else {
-                                theme.text_secondary
-                            },
-                        )),
+                        .child(provider_tile_glyph(entry, if tile_ready { ident_ink } else { theme.text_secondary })),
                 )
                 .child(
-                    col().grow(1.0).child(
-                        text(h.label.clone())
-                            .font(ts::TITLE)
-                            .color(theme.text)
-                            .truncate(),
-                    ),
+                    col()
+                        .grow(1.0)
+                        .child(
+                            text(h.label.clone())
+                                .font(ts::TITLE)
+                                .color(theme.text)
+                                .truncate(),
+                        ),
                 )
                 .child(
                     row()
                         .key(format!("provider-pill-{}", entry.id))
                         .role("img")
                         .label(h.pill_label.clone())
-                        .h(24.0)
-                        .px(10.0)
+                        .h(22.0)
+                        .px(8.0)
                         .gap(6.0)
-                        .radius(radius::SHEET)
+                        .radius(radius::CARD)
                         .fill(theme.inset)
-                        .border(1.0, with_alpha(dot_color, 0.35))
                         .center_y()
                         .child(el().size(8.0, 8.0).radius(radius::ROW).fill(dot_color))
                         .child(
                             text(h.pill_label.clone())
                                 .font(ts::CAPTION)
-                                .color(theme.text),
+                                .color(dot_color),
                         ),
                 ),
         );
@@ -1704,17 +1515,11 @@ fn detail_inner(
     if status.group == ProviderGroup::Unavailable {
         if let Some(detail_text) = entry.status_detail.as_ref().filter(|d| !d.is_empty()) {
             out = out.child(
-                text(detail_text.clone())
-                    .font(ts::LABEL)
-                    .color(theme.text_secondary)
-                    .wrap(),
+                text(detail_text.clone()).font(ts::LABEL).color(theme.text_secondary).wrap(),
             );
         }
     }
-    let mut meta = col()
-        .key(format!("provider-meta-{}", entry.id))
-        .w_full()
-        .gap(2.0);
+        let mut meta = col().key(format!("provider-meta-{}", entry.id)).w_full().gap(2.0);
     // At most two lines, in the user's words (brief 3.3): what is
     // saved/installed, then the default model. The internal vault
     // key name and the auth jargon stay out of sight.
@@ -1733,9 +1538,7 @@ fn detail_inner(
         match entry.auth_kind {
             ProviderAuthKind::ApiKey => Some("API anahtarı yok".to_string()),
             ProviderAuthKind::AcpCli => {
-                if entry.install_state == ProviderInstallState::Installed
-                    || entry.cli_version.is_some()
-                {
+                if entry.install_state == ProviderInstallState::Installed || entry.cli_version.is_some() {
                     Some(match &entry.cli_version {
                         Some(version) => format!("Bu makinede kurulu · {version}"),
                         None => "Bu makinede kurulu".to_string(),
@@ -1759,18 +1562,11 @@ fn detail_inner(
     if let Some(line) = &meta_line1 {
         let line_text = text(line.clone())
             .font(ts::LABEL)
-            .color(if key_saved {
-                theme.text
-            } else {
-                theme.text_secondary
-            })
+            .color(if key_saved { theme.text } else { theme.text_secondary })
             .truncate();
         meta = if key_saved {
             meta.child(
-                row()
-                    .key(format!("provider-meta-key-{}", entry.id))
-                    .gap(6.0)
-                    .center_y()
+                row().key(format!("provider-meta-key-{}", entry.id)).gap(6.0).center_y()
                     .child(icon(&icons::CHECK, 14.0).color(theme.success))
                     .child(line_text),
             )
@@ -1792,7 +1588,8 @@ fn detail_inner(
         if entry.update_available {
             if let Some(latest) = &entry.latest_cli_version {
                 line = line.child(
-                    el().key(format!("provider-meta-new-{}", entry.id))
+                    el()
+                        .key(format!("provider-meta-new-{}", entry.id))
                         .h(18.0)
                         .px(6.0)
                         .radius(radius::ROW)
@@ -1820,10 +1617,7 @@ fn detail_inner(
     // Saved-key controls ride right under the meta lines on Ready
     // cards (brief 3.4-1/2): Değiştir/Sil, or the optional-key door.
     let is_opencode = entry.id == "acp_opencode";
-    if is_ready
-        && (entry.auth_kind == ProviderAuthKind::ApiKey || is_opencode)
-        && entry.vault_key_name.is_some()
-    {
+    if is_ready && (entry.auth_kind == ProviderAuthKind::ApiKey || is_opencode) && entry.vault_key_name.is_some() {
         if is_opencode {
             out = out.child(
                 text("Anahtar yokken ücretsiz modeller görünür; Zen/Go için anahtar ekleyin.")
@@ -1834,19 +1628,7 @@ fn detail_inner(
         }
         out = out.child(vault_key_controls(s, kit, theme, entry, disabled));
     }
-    out = out
-        .child(Divider::horizontal().build(kit))
-        .child(setup_section(s, kit, theme, entry, disabled));
-
-    // CLI removal rides in the common detail block (not the Ready
-    // setup section): an installed-but-signed-out card keeps it too.
-    // While a job runs, setup_section already owns the CTA zone with
-    // the installing block, so the removal block steps aside entirely.
-    if !s.provider_install_jobs.contains_key(&entry.id) {
-        if let Some(block) = uninstall_controls(s, kit, theme, entry, disabled) {
-            out = out.child(Divider::horizontal().build(kit)).child(block);
-        }
-    }
+    out = out.child(setup_section(s, kit, theme, entry, disabled));
 
     // One error surface (brief 3.6): the field-level errors (token,
     // OAuth code, manual model) already speak under their fields,
@@ -1854,19 +1636,12 @@ fn detail_inner(
     // general strip only speaks what nobody else said.
     let token_form_shows = s.provider_token_target.as_deref() == Some(entry.id.as_str())
         || (entry.setup_step == ProviderSetupStep::VaultToken && !entry.has_vault_key);
-    let login_pending = s
-        .provider_login_sessions
-        .get(&entry.id)
-        .is_some_and(|session| session.phase == ProviderLoginPhase::Pending);
+    let login_pending = s.provider_login_sessions.get(&entry.id).is_some_and(|session| session.phase == ProviderLoginPhase::Pending);
     let code_form_shows = login_pending && entry.setup_step == ProviderSetupStep::PasteOAuthCode;
     let manual_form_shows = s.manual_model_target.as_deref() == Some(entry.id.as_str())
         && s.provider_models_open.contains(&entry.id);
     if let Some(err) = s.provider_errors.get(&entry.id) {
-        let dup_of_result = s
-            .provider_install_results
-            .get(&entry.id)
-            .and_then(|r| r.error.as_deref())
-            == Some(err.as_str());
+        let dup_of_result = s.provider_install_results.get(&entry.id).and_then(|r| r.error.as_deref()) == Some(err.as_str());
         if !dup_of_result && !token_form_shows && !code_form_shows && !manual_form_shows {
             out = out.child(status_strip(
                 kit,
@@ -1880,19 +1655,9 @@ fn detail_inner(
     }
     if let Some(result) = s.provider_install_results.get(&entry.id) {
         let msg = if result.ok {
-            // A successful removal reports itself in `detail` ("no longer
-            // resolves"); never claim an install happened.
-            result
-                .detail
-                .clone()
-                .filter(|d| !d.trim().is_empty())
-                .unwrap_or_else(|| "Kurulum tamamlandı.".to_string())
+            "Kurulum tamamlandı.".to_string()
         } else {
-            result
-                .error
-                .clone()
-                .or_else(|| result.detail.clone())
-                .unwrap_or_else(|| "Kurulum başarısız oldu.".to_string())
+            result.error.clone().or_else(|| result.detail.clone()).unwrap_or_else(|| "Kurulum başarısız oldu.".to_string())
         };
         let mut block = col()
             .key(format!("provider-install-result-{}", entry.id))
@@ -1919,46 +1684,22 @@ fn detail_inner(
     if let Some(result) = s.provider_test_results.get(&entry.id) {
         let mut subs: Vec<String> = Vec::new();
         if !result.ok {
-            if let Some(err) = &result.error {
-                subs.push(err.clone());
-            }
+            if let Some(err) = &result.error { subs.push(err.clone()); }
         }
-        if let Some(detail) = &result.detail {
-            subs.push(detail.clone());
-        }
+        if let Some(detail) = &result.detail { subs.push(detail.clone()); }
         if let Some((ok, at)) = s.provider_test_status.get(&entry.id) {
-            subs.push(format!(
-                "Son test: {} · {at}",
-                if *ok { "başarılı" } else { "başarısız" }
-            ));
+            subs.push(format!("Son test: {} · {at}", if *ok { "başarılı" } else { "başarısız" }));
         }
         let strip = if result.ok {
             let mut line = format!("Bağlantı başarılı · {} ms", result.latency_ms);
-            if let Some(count) = result.models_count {
-                line.push_str(&format!(" · {count} model"));
-            }
-            status_strip(
-                kit,
-                theme,
-                format!("provider-test-result-{}", entry.id),
-                true,
-                line,
-                Some(subs.join("\n")),
-            )
+            if let Some(count) = result.models_count { line.push_str(&format!(" · {count} model")); }
+            status_strip(kit, theme, format!("provider-test-result-{}", entry.id), true, line, Some(subs.join("\n")))
         } else {
-            status_strip(
-                kit,
-                theme,
-                format!("provider-test-result-{}", entry.id),
-                false,
-                "Bağlantı başarısız. Anahtarı kontrol edip tekrar deneyin.".to_string(),
-                Some(subs.join("\n")),
-            )
+            status_strip(kit, theme, format!("provider-test-result-{}", entry.id), false, "Bağlantı başarısız. Anahtarı kontrol edip tekrar deneyin.".to_string(), Some(subs.join("\n")))
         };
         out = out.child(strip);
     }
-    if s.provider_models_open.contains(&entry.id) {
-        out = out.child(Divider::horizontal().build(kit));
+        if s.provider_models_open.contains(&entry.id) {
         if let Some(models) = s.provider_models.get(&entry.id) {
             let mut block = col()
                 .key(format!("provider-models-{}", entry.id))
@@ -1966,7 +1707,11 @@ fn detail_inner(
                 .gap(4.0);
             if models.is_empty() {
                 block = block
-                    .child(text("Modeller").font(ts::TITLE).color(theme.text))
+                    .child(
+                        text("Modeller")
+                            .font(ts::TITLE)
+                            .color(theme.text),
+                    )
                     .child(
                         text("Model bulunamadı.")
                             .font(ts::BODY)
@@ -1992,7 +1737,7 @@ fn detail_inner(
                 if view_count < models.len() {
                     count_label.push_str(&format!(" · {view_count} eşleşiyor"));
                 }
-                if let Some(added) = s.provider_new_model_counts.get(&entry.id) {
+                                if let Some(added) = s.provider_new_model_counts.get(&entry.id) {
                     count_label.push_str(&format!(" · +{added} yeni"));
                 }
                 let query = s
@@ -2028,7 +1773,7 @@ fn detail_inner(
                 let entry_id_hide = entry.id.clone();
                 let entry_id_refresh = entry.id.clone();
                 let entry_id_undo = entry.id.clone();
-                let header = row()
+let header = row()
                     .key(format!("provider-models-head-{}", entry.id))
                     .w_full()
                     .gap(8.0)
@@ -2036,23 +1781,18 @@ fn detail_inner(
                     .child(text("Modeller").font(ts::TITLE).color(theme.text))
                     .child(
                         col().grow(1.0).min_w(0.0).child(
-                            text(count_label)
-                                .font(ts::LABEL)
-                                .color(theme.text_secondary)
-                                .truncate(),
+                            text(count_label).font(ts::LABEL).color(theme.text_secondary).truncate(),
                         ),
                     )
                     .child(
                         Button::new("Yenile")
                             .variant(ButtonVariant::Ghost)
                             .disabled(disabled)
-                            .on_press(move |st: &mut AppState| {
-                                st.refresh_provider_models(&entry_id_refresh)
-                            })
+                            .on_press(move |st: &mut AppState| st.refresh_provider_models(&entry_id_refresh))
                             .build(kit),
                     );
                 block = block.child(header);
-                // Card-local model search (chat.rs header-menu pattern):
+                                // Card-local model search (chat.rs header-menu pattern):
                 // the buffer lives in provider_model_edits (created on
                 // the first keystroke), the query lands in
                 // provider_model_query (read by provider_card_model_ids).
@@ -2063,48 +1803,47 @@ fn detail_inner(
                 let entry_id_query = entry.id.clone();
                 let entry_id_write = entry.id.clone();
                 let entry_id_esc = entry.id.clone();
-                let search_input =
-                    TextInput::new(s.provider_model_edits.get(&entry.id).unwrap_or(&empty_edit))
-                        .width(None)
-                        .placeholder("Model ara…")
-                        .label("Model ara")
-                        .on_edit(move |st: &mut AppState| {
-                            st.provider_model_edits
-                                .entry(entry_id_buf.clone())
-                                .or_default()
-                        })
-                        .on_change(move |st: &mut AppState, _tx: &mut rune::Tx| {
-                            let text = st
-                                .provider_model_edits
-                                .get(&entry_id_query)
-                                .map(|e| e.text.clone())
-                                .unwrap_or_default();
-                            st.provider_model_query.insert(entry_id_write.clone(), text);
-                        })
-                        .on_key(
-                            move |st: &mut AppState,
-                                  ev: &rune::KeyEvent,
-                                  _tx: &mut rune::Tx|
-                                  -> bool {
-                                match &ev.key {
-                                    Key::Escape => {
-                                        let has_query = st
-                                            .provider_model_query
-                                            .get(&entry_id_esc)
-                                            .is_some_and(|q| !q.trim().is_empty());
-                                        if has_query {
-                                            st.clear_provider_card_search(&entry_id_esc);
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    }
-                                    _ => false,
-                                }
-                            },
-                        )
-                        .build(kit)
-                        .key(format!("provider-model-search-{}", entry.id));
+                let search_input = TextInput::new(
+                    s.provider_model_edits
+                        .get(&entry.id)
+                        .unwrap_or(&empty_edit),
+                )
+                .width(None)
+                .placeholder("Model ara…")
+                .label("Model ara")
+                .on_edit(move |st: &mut AppState| {
+                    st.provider_model_edits
+                        .entry(entry_id_buf.clone())
+                        .or_default()
+                })
+                .on_change(move |st: &mut AppState, _tx: &mut rune::Tx| {
+                    let text = st
+                        .provider_model_edits
+                        .get(&entry_id_query)
+                        .map(|e| e.text.clone())
+                        .unwrap_or_default();
+                    st.provider_model_query
+                        .insert(entry_id_write.clone(), text);
+                })
+                .on_key(move |st: &mut AppState, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
+                    match &ev.key {
+                        Key::Escape => {
+                            let has_query = st
+                                .provider_model_query
+                                .get(&entry_id_esc)
+                                .is_some_and(|q| !q.trim().is_empty());
+                            if has_query {
+                                st.clear_provider_card_search(&entry_id_esc);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    }
+                })
+                .build(kit)
+                .key(format!("provider-model-search-{}", entry.id));
                 block = block.child(search_input);
                 // Capability chips narrow the card's view (the chat.rs
                 // header-menu pattern); unreported capabilities count
@@ -2126,47 +1865,39 @@ fn detail_inner(
                         let pick = value.map(str::to_string);
                         let chip_entry = entry.id.clone();
                         chip_row = chip_row.child(
-                            el().key(format!(
-                                "provider-capability-{}-{}",
-                                entry.id,
-                                value.unwrap_or("all")
-                            ))
-                            .role("button")
-                            .label(if selected {
-                                format!("{label}, seçili")
-                            } else {
-                                label.to_string()
-                            })
-                            .focusable(true)
-                            .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
-                            .h(hit::SM)
-                            .px(10.0)
-                            .radius(radius::ROW)
-                            .fill(if selected {
-                                theme.selected_fill
-                            } else {
-                                theme.inset
-                            })
-                            .border(1.0, if selected { theme.accent } else { theme.border })
-                            .hover(theme.hover_fill)
-                            .token_hover_motion(mot::hover(), mot::hover())
-                            .center()
-                            .on_press(move |st: &mut AppState| {
-                                // Second press on the active chip clears it.
-                                let next = if selected { None } else { pick.clone() };
-                                st.provider_capability_filter
-                                    .insert(chip_entry.clone(), next);
-                            })
-                            .child(
-                                text(label)
-                                    .font(ts::LABEL)
-                                    .color(if selected {
-                                        theme.accent
-                                    } else {
-                                        theme.text_secondary
-                                    })
-                                    .truncate(),
-                            ),
+                            el()
+                                .key(format!(
+                                    "provider-capability-{}-{}",
+                                    entry.id,
+                                    value.unwrap_or("all")
+                                ))
+                                .role("button")
+                                .label(if selected {
+                                    format!("{label}, seçili")
+                                } else {
+                                    label.to_string()
+                                })
+                                .focusable(true)
+                                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                                .h(hit::SM)
+                                .px(10.0)
+                                .radius(radius::ROW)
+                                .fill(if selected { theme.selected_fill } else { theme.inset })
+                                .border(1.0, if selected { theme.accent } else { theme.border })
+                                .hover(theme.hover_fill)
+                                .token_hover_motion(mot::hover(), mot::hover())
+                                .center()
+                                .on_press(move |st: &mut AppState| {
+                                    // Second press on the active chip clears it.
+                                    let next = if selected { None } else { pick.clone() };
+                                    st.provider_capability_filter.insert(chip_entry.clone(), next);
+                                })
+                                .child(
+                                    text(label)
+                                        .font(ts::LABEL)
+                                        .color(if selected { theme.accent } else { theme.text_secondary })
+                                        .truncate(),
+                                ),
                         );
                     }
                     block = block.child(chip_row);
@@ -2190,7 +1921,8 @@ fn detail_inner(
                         let selected = view == value;
                         let chip_entry = entry.id.clone();
                         chip_row = chip_row.child(
-                            el().key(format!("provider-view-{}-{tag}", entry.id))
+                            el()
+                                .key(format!("provider-view-{}-{tag}", entry.id))
                                 .role("button")
                                 .label(if selected {
                                     format!("{label}, seçili")
@@ -2202,11 +1934,7 @@ fn detail_inner(
                                 .h(hit::SM)
                                 .px(10.0)
                                 .radius(radius::ROW)
-                                .fill(if selected {
-                                    theme.selected_fill
-                                } else {
-                                    theme.inset
-                                })
+                                .fill(if selected { theme.selected_fill } else { theme.inset })
                                 .border(1.0, if selected { theme.accent } else { theme.border })
                                 .hover(theme.hover_fill)
                                 .token_hover_motion(mot::hover(), mot::hover())
@@ -2217,11 +1945,7 @@ fn detail_inner(
                                 .child(
                                     text(label)
                                         .font(ts::LABEL)
-                                        .color(if selected {
-                                            theme.accent
-                                        } else {
-                                            theme.text_secondary
-                                        })
+                                        .color(if selected { theme.accent } else { theme.text_secondary })
                                         .truncate(),
                                 ),
                         );
@@ -2238,18 +1962,14 @@ fn detail_inner(
                             Button::new(select_label)
                                 .variant(ButtonVariant::Ghost)
                                 .disabled(disabled || !s.provider_select_available(&entry.id))
-                                .on_press(move |st: &mut AppState| {
-                                    st.select_view_header_models(&entry_id_select)
-                                })
+                                .on_press(move |st: &mut AppState| st.select_view_header_models(&entry_id_select))
                                 .build(kit),
                         )
                         .child(
                             Button::new(hide_label)
                                 .variant(ButtonVariant::Ghost)
                                 .disabled(disabled || !s.provider_hide_available(&entry.id))
-                                .on_press(move |st: &mut AppState| {
-                                    st.hide_view_header_models(&entry_id_hide)
-                                })
+                                .on_press(move |st: &mut AppState| st.hide_view_header_models(&entry_id_hide))
                                 .build(kit),
                         );
                     if can_undo {
@@ -2257,9 +1977,7 @@ fn detail_inner(
                             Button::new("Geri al")
                                 .variant(ButtonVariant::Ghost)
                                 .disabled(disabled)
-                                .on_press(move |st: &mut AppState| {
-                                    st.undo_last_bulk_header_models(&entry_id_undo)
-                                })
+                                .on_press(move |st: &mut AppState| st.undo_last_bulk_header_models(&entry_id_undo))
                                 .build(kit),
                         );
                     }
@@ -2282,8 +2000,8 @@ fn detail_inner(
                             } else {
                                 format!("\u{201c}{}\u{201d} ile eşleşen model yok", query.trim())
                             })
-                            .font(ts::BODY)
-                            .color(theme.text_secondary),
+                                .font(ts::BODY)
+                                .color(theme.text_secondary),
                         )
                         .child(
                             Button::new("Aramayı temizle")
@@ -2297,30 +2015,17 @@ fn detail_inner(
                     let mut rows = col()
                         .key(format!("provider-models-list-{}", entry.id))
                         .w_full()
-                        .gap(4.0);
+                        .gap(2.0);
                     for model_id in &view_ids {
                         let Some(model) = models.iter().find(|m| m.id == *model_id) else {
                             continue;
                         };
-                        let primary_is_name =
-                            model.display_name.as_ref().is_some_and(|n| !n.is_empty());
-                        let primary = model
-                            .display_name
-                            .clone()
-                            .filter(|_n| primary_is_name)
-                            .unwrap_or_else(|| model.id.clone());
+                        let primary_is_name = model.display_name.as_ref().is_some_and(|n| !n.is_empty());
+                        let primary = model.display_name.clone().filter(|_n| primary_is_name).unwrap_or_else(|| model.id.clone());
                         let mut meta_parts: Vec<String> = Vec::new();
-                        if model.is_free {
-                            meta_parts.push("Ücretsiz".to_string());
-                        }
-                        for segment in [
-                            crate::state::model_context_label(model),
-                            crate::state::model_price_label(model),
-                            crate::state::model_capability_label(model),
-                        ] {
-                            if !segment.is_empty() {
-                                meta_parts.push(segment);
-                            }
+                        if model.is_free { meta_parts.push("Ücretsiz".to_string()); }
+                        for segment in [crate::state::model_context_label(model), crate::state::model_price_label(model), crate::state::model_capability_label(model)] {
+                            if !segment.is_empty() { meta_parts.push(segment); }
                         }
                         let meta_line = meta_parts.join(" · ");
                         let visible = s.header_model_visible(&entry.id, &model.id);
@@ -2331,11 +2036,7 @@ fn detail_inner(
                         let pinned = s.is_header_pinned(&entry.id, &model.id);
                         let pin_entry = entry.id.clone();
                         let pin_model = model.id.clone();
-                        let ink = if visible {
-                            theme.text
-                        } else {
-                            theme.text_secondary
-                        };
+                        let ink = if visible { theme.text } else { theme.text_secondary };
                         let mut checkbox = el()
                             .key(format!("provider-model-check-{}-{}", entry.id, model.id))
                             .size(16.0, 16.0)
@@ -2356,19 +2057,9 @@ fn detail_inner(
                             .grow(1.0)
                             .min_w(0.0)
                             .gap(2.0)
-                            .child(
-                                text(primary.clone())
-                                    .font(if primary_is_name { ts::LABEL } else { ts::MONO })
-                                    .color(ink)
-                                    .truncate(),
-                            );
+                            .child(text(primary.clone()).font(if primary_is_name { ts::LABEL } else { ts::MONO }).color(ink).truncate());
                         if !meta_line.is_empty() {
-                            label_col = label_col.child(
-                                text(meta_line)
-                                    .font(ts::CAPTION)
-                                    .color(theme.text_secondary)
-                                    .truncate(),
-                            );
+                            label_col = label_col.child(text(meta_line).font(ts::CAPTION).color(theme.text_secondary).truncate());
                         }
                         let mut row_el = el()
                             .key(format!("provider-model-toggle-{}-{}", entry.id, model.id))
@@ -2386,24 +2077,9 @@ fn detail_inner(
                             .px(10.0)
                             .gap(8.0)
                             .radius(radius::ROW)
-                            .fill(if visible {
-                                theme.inset
-                            } else {
-                                with_alpha(theme.text, 0.0)
-                            })
-                            .border(
-                                1.0,
-                                if visible {
-                                    theme.border
-                                } else {
-                                    theme.separator
-                                },
-                            )
+                            .fill(with_alpha(theme.text, 0.0))
                             .hover(theme.hover_fill)
-                            .hover_border(theme.border_strong)
                             .token_hover_motion(mot::hover(), mot::hover())
-                            .press_scale(0.985)
-                            .token_press_motion(mot::press(), mot::press())
                             .center_y()
                             .on_press(move |st: &mut AppState| {
                                 if !toggle_busy {
@@ -2414,7 +2090,8 @@ fn detail_inner(
                             .child(label_col);
                         if is_new {
                             row_el = row_el.child(
-                                el().key(format!("provider-model-new-{}-{}", entry.id, model.id))
+                                el()
+                                    .key(format!("provider-model-new-{}-{}", entry.id, model.id))
                                     .h(18.0)
                                     .px(6.0)
                                     .radius(radius::ROW)
@@ -2429,7 +2106,8 @@ fn detail_inner(
                             format!("Pinle: {pin_model}")
                         };
                         row_el = row_el.child(
-                            el().key(format!("provider-model-pin-{}-{}", entry.id, model.id))
+                            el()
+                                .key(format!("provider-model-pin-{}-{}", entry.id, model.id))
                                 .role("button")
                                 .label(pin_label.clone())
                                 .help(pin_label)
@@ -2446,18 +2124,10 @@ fn detail_inner(
                                 })
                                 .child(
                                     icon(
-                                        if pinned {
-                                            &icons::STAR
-                                        } else {
-                                            &icons::STAR_OUTLINE
-                                        },
+                                        if pinned { &icons::STAR } else { &icons::STAR_OUTLINE },
                                         16.0,
                                     )
-                                    .color(if pinned {
-                                        theme.accent
-                                    } else {
-                                        theme.text_secondary
-                                    }),
+                                    .color(if pinned { theme.accent } else { theme.text_secondary }),
                                 ),
                         );
                         rows = rows.child(row_el);
@@ -2468,19 +2138,19 @@ fn detail_inner(
                     block = block.child(rows);
                 }
             }
-            // Manually added models: toggleable rows + add form. ACP
-            // rails list models live from the CLI handshake, so a
-            // typed-in id there could only fail at send time — no
-            // manual entry on those cards.
-            if entry.auth_kind != ProviderAuthKind::AcpCli {
-                block = block.child(manual_models_block(
-                    s,
-                    kit,
-                    theme,
-                    &entry.id,
-                    &models.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
-                ));
-            }
+                // Manually added models: toggleable rows + add form. ACP
+                // rails list models live from the CLI handshake, so a
+                // typed-in id there could only fail at send time — no
+                // manual entry on those cards.
+                if entry.auth_kind != ProviderAuthKind::AcpCli {
+                    block = block.child(manual_models_block(
+                        s,
+                        kit,
+                        theme,
+                        &entry.id,
+                        &models.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+                    ));
+                }
             out = out.child(block);
         } else {
             // Open but never loaded (still loading, or the load
@@ -2491,15 +2161,9 @@ fn detail_inner(
                 .w_full()
                 .gap(4.0)
                 .child(
-                    row()
-                        .gap(8.0)
-                        .center_y()
+                    row().gap(8.0).center_y()
                         .child(Spinner::new().color(theme.accent).build(kit))
-                        .child(
-                            text("Modeller yükleniyor…")
-                                .font(ts::LABEL)
-                                .color(theme.text_secondary),
-                        ),
+                        .child(text("Modeller yükleniyor…").font(ts::LABEL).color(theme.text_secondary)),
                 );
             if entry.auth_kind != ProviderAuthKind::AcpCli {
                 pane = pane.child(manual_models_block(s, kit, theme, &entry.id, &[]));
@@ -2603,7 +2267,9 @@ fn merged_provider_rows(s: &AppState) -> Vec<ProviderListRow<'_>> {
                 }
                 let secondary = s.providers.iter().find(|e| e.id == cli);
                 let info = match secondary {
-                    Some(sec) => merged_status_info(&entry_status(s, entry), &entry_status(s, sec)),
+                    Some(sec) => {
+                        merged_status_info(&entry_status(s, entry), &entry_status(s, sec))
+                    }
                     None => entry_status(s, entry),
                 };
                 rows.push(ProviderListRow {
@@ -2641,7 +2307,10 @@ fn visible_providers(s: &AppState) -> Vec<ProviderListRow<'_>> {
                 return false;
             }
             if !query.is_empty() {
-                let secondary_label = row.secondary.map(|sec| sec.label.as_str()).unwrap_or("");
+                let secondary_label = row
+                    .secondary
+                    .map(|sec| sec.label.as_str())
+                    .unwrap_or("");
                 let secondary_model = row
                     .secondary
                     .and_then(|sec| sec.default_model.as_deref())
@@ -2677,10 +2346,12 @@ fn pick_default<'v, 'a>(
         // A stored selection may name either member of a merged pair
         // (recorded before the merge, when both were separate cards);
         // the card keys on the primary.
-        if let Some(row) = visible
-            .iter()
-            .find(|row| row.primary.id == id || row.secondary.is_some_and(|sec| sec.id == id))
-        {
+        if let Some(row) = visible.iter().find(|row| {
+            row.primary.id == id
+                || row
+                    .secondary
+                    .is_some_and(|sec| sec.id == id)
+        }) {
             return Some(row);
         }
     } else if let Some(row) = visible
@@ -2730,8 +2401,8 @@ fn rail_row(
         .unwrap_or((theme.accent, theme.accent_fg));
     let is_ready = info.group == ProviderGroup::Ready;
     let pick_id = entry.id.clone();
-    let dot_color = info.tone.color(theme);
-    el().key(format!("provider-rail-{}", entry.id))
+    el()
+        .key(format!("provider-rail-{}", entry.id))
         .role("button")
         .label(format!(
             "{}: {}{}",
@@ -2746,72 +2417,28 @@ fn rail_row(
         .px(10.0)
         .gap(10.0)
         .radius(radius::ROW)
-        .fill(if selected {
-            theme.raised
-        } else {
-            with_alpha(theme.text, 0.0)
-        })
-        .border(
-            1.0,
-            if selected {
-                theme.border
-            } else {
-                with_alpha(theme.text, 0.0)
-            },
-        )
+        .fill(if selected { theme.selected_fill } else { with_alpha(theme.text, 0.0) })
         .hover(theme.hover_fill)
-        .hover_border(theme.border_strong)
         .token_hover_motion(mot::hover(), mot::hover())
-        .press_scale(0.985)
-        .token_press_motion(mot::press(), mot::press())
         .center_y()
         .on_press(move |st: &mut AppState| st.providers_selected = Some(pick_id.clone()))
         .child(
-            el().key(format!("provider-rail-icon-{}", entry.id))
+            el()
+                .key(format!("provider-rail-icon-{}", entry.id))
                 .role("img")
                 .label(label.to_string())
                 .size(36.0, 36.0)
                 .radius(radius::CARD)
-                .fill(if is_ready { ident_fill } else { theme.surface })
+                .fill(if is_ready { ident_fill } else { theme.inset })
                 .center()
-                .child(provider_tile_glyph(
-                    entry,
-                    if is_ready {
-                        ident_ink
-                    } else {
-                        theme.text_secondary
-                    },
-                )),
+                .child(provider_tile_glyph(entry, if is_ready { ident_ink } else { theme.text_secondary })),
         )
         .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    text(label.to_string())
-                        .font(ts::TITLE)
-                        .color(theme.text)
-                        .truncate(),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .center_y()
-                        .child(el().size(8.0, 8.0).radius(radius::ROW).fill(dot_color))
-                        .child(
-                            text(info.row2.clone())
-                                .font(ts::CAPTION)
-                                .color(if selected {
-                                    theme.text
-                                } else {
-                                    theme.text_secondary
-                                })
-                                .truncate(),
-                        ),
-                ),
+            col().grow(1.0).min_w(0.0).gap(2.0)
+                .child(text(label.to_string()).font(ts::TITLE).color(theme.text).truncate())
+                .child(text(info.row2.clone()).font(ts::CAPTION).color(info.tone.color(theme)).truncate()),
         )
+        .child(el().size(8.0, 8.0).radius(radius::ROW).fill(info.tone.color(theme)))
 }
 
 fn loading_pane(kit: &Kit, theme: &UiTheme) -> El {
@@ -2819,8 +2446,8 @@ fn loading_pane(kit: &Kit, theme: &UiTheme) -> El {
         .key("providers-loading-content")
         .w_full()
         .max_w(CONTENT_WIDTH)
-        .px(24.0)
-        .py(20.0)
+        .px(16.0)
+        .py(12.0)
         .gap(12.0);
     for i in 0..5 {
         rows = rows.child(
@@ -2889,12 +2516,13 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             row()
                 .key("providers-header")
                 .w_full()
-                .px(24.0)
-                .py(16.0)
-                .gap(12.0)
+                .px(16.0)
+                .py(12.0)
+                .gap(10.0)
                 .center_y()
                 .child(
-                    el().key("providers-back")
+                    el()
+                        .key("providers-back")
                         .role("button")
                         .label("Ayarlara dön")
                         .help("Ayarlara dön")
@@ -2924,9 +2552,9 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                         )
                         .child(
                             text(status_summary(s))
-                                .font(ts::LABEL)
-                                .color(theme.text_secondary)
-                                .truncate(),
+                            .font(ts::LABEL)
+                            .color(theme.text_secondary)
+                            .truncate(),
                         ),
                 )
                 .child(
@@ -3009,9 +2637,9 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             .key("providers-content")
             .w_full()
             .max_w(CONTENT_WIDTH)
-            .px(24.0)
-            .py(20.0)
-            .gap(16.0);
+            .px(16.0)
+            .py(12.0)
+            .gap(12.0);
         if let Some(err) = &s.providers_error {
             list = list.child(
                 row()
@@ -3019,14 +2647,16 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                     .w_full()
                     .gap(8.0)
                     .center_y()
-                    .child(col().grow(1.0).min_w(0.0).child(status_strip(
-                        kit,
-                        theme,
-                        "providers-refresh-error".to_string(),
-                        false,
-                        err.clone(),
-                        None,
-                    )))
+                    .child(
+                        col().grow(1.0).min_w(0.0).child(status_strip(
+                            kit,
+                            theme,
+                            "providers-refresh-error".to_string(),
+                            false,
+                            err.clone(),
+                            None,
+                        )),
+                    )
                     .child(
                         Button::new("Tekrar dene")
                             .variant(ButtonVariant::Ghost)
@@ -3045,91 +2675,51 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             .on_change(|st: &mut AppState, _tx: &mut rune::Tx| {
                 st.providers_query = st.providers_query_edit.text.clone();
             })
-            .on_key(
-                |st: &mut AppState, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
-                    if ev.key == Key::Escape && !st.providers_query.is_empty() {
-                        st.providers_query_edit = Default::default();
-                        st.providers_query.clear();
-                        true
-                    } else {
-                        false
-                    }
-                },
-            )
+            .on_key(|st: &mut AppState, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
+                if ev.key == Key::Escape && !st.providers_query.is_empty() {
+                    st.providers_query_edit = Default::default();
+                    st.providers_query.clear();
+                    true
+                } else {
+                    false
+                }
+            })
             .build(kit)
             .key("providers-search-input");
         // Chip counts speak merged products under their merged status,
         // like the summary line and the rail groups.
         let all_rows = merged_provider_rows(s);
-        let ready_count = all_rows
-            .iter()
-            .filter(|row| row.info.group == ProviderGroup::Ready)
-            .count();
-        let needs_count = all_rows
-            .iter()
-            .filter(|row| is_needs_step(row.info.group))
-            .count();
+        let ready_count = all_rows.iter().filter(|row| row.info.group == ProviderGroup::Ready).count();
+        let needs_count = all_rows.iter().filter(|row| is_needs_step(row.info.group)).count();
         let chip_options: [(ProvidersStatusFilter, String, &str); 3] = [
-            (
-                ProvidersStatusFilter::All,
-                format!("Tümü ({})", all_rows.len()),
-                "all",
-            ),
-            (
-                ProvidersStatusFilter::Ready,
-                format!("Hazır ({ready_count})"),
-                "ready",
-            ),
-            (
-                ProvidersStatusFilter::NeedsStep,
-                format!("Adım bekliyor ({needs_count})"),
-                "needs",
-            ),
+            (ProvidersStatusFilter::All, format!("Tümü ({})", all_rows.len()), "all"),
+            (ProvidersStatusFilter::Ready, format!("Hazır ({ready_count})"), "ready"),
+            (ProvidersStatusFilter::NeedsStep, format!("Adım bekliyor ({needs_count})"), "needs"),
         ];
         let mut chips = row().key("providers-status-chips").gap(6.0).center_y();
         for (value, label, tag) in chip_options {
             let selected = s.providers_status_filter == value;
             chips = chips.child(
-                el().key(format!("providers-chip-{tag}"))
+                el()
+                    .key(format!("providers-chip-{tag}"))
                     .role("button")
-                    .label(if selected {
-                        format!("{label}, seçili")
-                    } else {
-                        label.clone()
-                    })
+                    .label(if selected { format!("{label}, seçili") } else { label.clone() })
                     .focusable(true)
                     .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
                     .h(hit::SM)
                     .px(10.0)
                     .radius(radius::ROW)
-                    .fill(if selected {
-                        theme.selected_fill
-                    } else {
-                        theme.inset
-                    })
+                    .fill(if selected { theme.selected_fill } else { theme.inset })
                     .border(1.0, if selected { theme.accent } else { theme.border })
                     .hover(theme.hover_fill)
                     .token_hover_motion(mot::hover(), mot::hover())
                     .center()
                     .on_press(move |st: &mut AppState| st.providers_status_filter = value)
-                    .child(
-                        text(label)
-                            .font(ts::LABEL)
-                            .color(if selected {
-                                theme.accent
-                            } else {
-                                theme.text_secondary
-                            })
-                            .truncate(),
-                    ),
+                    .child(text(label).font(ts::LABEL).color(if selected { theme.accent } else { theme.text_secondary }).truncate()),
             );
         }
         list = list.child(
-            row()
-                .key("providers-search-row")
-                .w_full()
-                .gap(8.0)
-                .center_y()
+            row().key("providers-search-row").w_full().gap(8.0).center_y()
                 .child(col().grow(1.0).min_w(0.0).child(search_input))
                 .child(chips),
         );
@@ -3139,11 +2729,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         let mut rail = col()
             .key("providers-rail")
             .w(248.0)
-            .padding(8.0)
-            .gap(4.0)
-            .radius(radius::CARD)
-            .fill(theme.inset)
-            .border(1.0, theme.border);
+            .gap(2.0);
         if visible.is_empty() {
             rail = rail
                 .child(
@@ -3173,11 +2759,10 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 rail = rail.child(
                     text(format!("{} · {}", group.title(), group_rows.len()))
                         .key(format!("providers-group-{}", group.title()))
-                        .font(ts::MICRO)
-                        .color(theme.text_faint)
-                        .px(8.0)
-                        .pt(6.0)
-                        .pb(2.0),
+                        .font(ts::LABEL)
+                        .color(theme.text_secondary)
+                        .px(10.0)
+                        .py(6.0),
                 );
                 for row in group_rows {
                     let is_selected =
@@ -3193,7 +2778,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 }
             }
         }
-        let mut body = row().key("providers-body").w_full().gap(16.0).child(rail);
+        let mut body = row().key("providers-body").w_full().gap(12.0).child(rail);
         if let Some(row) = selected_row {
             // One card per row: a merged pair renders the product card
             // with both member sections; anything else is the plain
@@ -3202,23 +2787,23 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 Some(secondary) => merged_detail(s, kit, theme, row.primary, secondary),
                 None => detail(s, kit, theme, row.primary),
             };
-            body = body.child(
-                col()
-                    .key("providers-detail-wrap")
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .child(detail_el),
-            );
+            body = body.child(col().key("providers-detail-wrap").grow(1.0).min_w(0.0).child(detail_el));
         }
         list = list.child(body);
-        root = root.child(
+                root = root.child(
             col()
                 .key("providers-list")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
-                .child(col().key("providers-center").w_full().center().child(list)),
+                .child(
+                    col()
+                        .key("providers-center")
+                        .w_full()
+                        .center()
+                        .child(list),
+                ),
         );
     }
     root
@@ -3226,7 +2811,6 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kumo_proto::ProviderInstallPhase;
 
     fn entry(setup_step: ProviderSetupStep, available: bool) -> ProviderCatalogEntry {
         ProviderCatalogEntry {
@@ -3267,61 +2851,33 @@ mod tests {
         assert_eq!(unusable.badge, "Kullanılamıyor");
         assert_eq!(unusable.tone, ProviderTone::Danger);
 
-        let install = provider_status(
-            &entry(ProviderSetupStep::InstallCli, false),
-            None,
-            false,
-            false,
-        );
+        let install = provider_status(&entry(ProviderSetupStep::InstallCli, false), None, false, false);
         assert_eq!(install.group, ProviderGroup::NeedsInstall);
         assert_eq!(install.badge, "Kurulum gerekli");
 
-        for step in [
-            ProviderSetupStep::DeviceSignIn,
-            ProviderSetupStep::PasteOAuthCode,
-        ] {
+        for step in [ProviderSetupStep::DeviceSignIn, ProviderSetupStep::PasteOAuthCode] {
             let login = provider_status(&entry(step, false), None, false, false);
             assert_eq!(login.group, ProviderGroup::NeedsLogin);
             assert_eq!(login.badge, "Giriş gerekli");
         }
 
-        let key = provider_status(
-            &entry(ProviderSetupStep::VaultToken, false),
-            None,
-            false,
-            false,
-        );
+        let key = provider_status(&entry(ProviderSetupStep::VaultToken, false), None, false, false);
         assert_eq!(key.group, ProviderGroup::NeedsKey);
         assert_eq!(key.badge, "Anahtar gerekli");
     }
 
     #[test]
     fn status_busy_wins_and_keeps_words() {
-        let installing = provider_status(
-            &entry(ProviderSetupStep::InstallCli, false),
-            Some("Kurulum sürüyor…"),
-            true,
-            false,
-        );
+        let installing = provider_status(&entry(ProviderSetupStep::InstallCli, false), Some("Kurulum sürüyor…"), true, false);
         assert_eq!(installing.group, ProviderGroup::Installing);
         assert_eq!(installing.badge, "Kurulum sürüyor…");
         assert_eq!(installing.row2, "Kurulum sürüyor…");
 
-        let pending = provider_status(
-            &entry(ProviderSetupStep::DeviceSignIn, false),
-            None,
-            false,
-            true,
-        );
+        let pending = provider_status(&entry(ProviderSetupStep::DeviceSignIn, false), None, false, true);
         assert_eq!(pending.group, ProviderGroup::Installing);
         assert_eq!(pending.badge, "Giriş bekleniyor…");
 
-        let testing = provider_status(
-            &entry(ProviderSetupStep::Ready, true),
-            Some("Bağlantı test ediliyor…"),
-            false,
-            false,
-        );
+        let testing = provider_status(&entry(ProviderSetupStep::Ready, true), Some("Bağlantı test ediliyor…"), false, false);
         assert_eq!(testing.group, ProviderGroup::Ready);
         assert_eq!(testing.badge, "Bağlantı test ediliyor…");
         assert_eq!(testing.tone, ProviderTone::Warning);
@@ -3342,7 +2898,9 @@ mod tests {
 
     /// Borrowed card rows over owned fixture entries (the shape
     /// `visible_providers` returns), single-entry rows.
-    fn as_rows(rows: &[(ProviderCatalogEntry, ProviderStatusInfo)]) -> Vec<ProviderListRow<'_>> {
+    fn as_rows(
+        rows: &[(ProviderCatalogEntry, ProviderStatusInfo)],
+    ) -> Vec<ProviderListRow<'_>> {
         rows.iter()
             .map(|(e, i)| ProviderListRow {
                 primary: e,
@@ -3428,10 +2986,7 @@ mod tests {
             "acp_commandcode",
             "nope",
         ] {
-            assert!(
-                icons::provider_brand_icon(id).is_none(),
-                "{id} has no brand mark"
-            );
+            assert!(icons::provider_brand_icon(id).is_none(), "{id} has no brand mark");
         }
     }
 
@@ -3439,26 +2994,13 @@ mod tests {
     fn provider_icon_brand_wins_then_category_then_none() {
         // Brand by id beats the category glyph of its kind.
         let anthropic = tile_named("anthropic", "Anthropic API", ProviderKind::Anthropic, None);
-        assert_eq!(
-            provider_icon(&anthropic).map(|ic| ic.name),
-            Some("anthropic")
-        );
-        let openai = tile_named(
-            "open_ai_compat",
-            "OpenAI (API Key)",
-            ProviderKind::OpenAiCompat,
-            None,
-        );
+        assert_eq!(provider_icon(&anthropic).map(|ic| ic.name), Some("anthropic"));
+        let openai = tile_named("open_ai_compat", "OpenAI (API Key)", ProviderKind::OpenAiCompat, None);
         assert_eq!(provider_icon(&openai).map(|ic| ic.name), Some("openai"));
         // No brand: category glyph by kind/preset.
         let demo = tile_named("demo", "Demo", ProviderKind::OpenAiCompat, None);
         assert_eq!(provider_icon(&demo).map(|ic| ic.name), Some("server"));
-        let harbor = tile_named(
-            "token_harbor",
-            "TokenHarbor (API Key)",
-            ProviderKind::TokenHarbor,
-            None,
-        );
+        let harbor = tile_named("token_harbor", "TokenHarbor (API Key)", ProviderKind::TokenHarbor, None);
         assert_eq!(provider_icon(&harbor).map(|ic| ic.name), Some("link"));
         let agy = tile_named(
             "acp_antigravity",
@@ -3493,14 +3035,8 @@ mod tests {
     #[test]
     fn ready_probe_actions_require_available_entry() {
         let live = entry(ProviderSetupStep::Ready, true);
-        assert!(
-            !ready_probe_actions_disabled(&live, false),
-            "live card: probe actions enabled"
-        );
-        assert!(
-            ready_probe_actions_disabled(&live, true),
-            "busy/disabled still wins"
-        );
+        assert!(!ready_probe_actions_disabled(&live, false), "live card: probe actions enabled");
+        assert!(ready_probe_actions_disabled(&live, true), "busy/disabled still wins");
 
         // Signed-out: setup step Ready but unavailable (the pill says
         // "Kullanılamıyor"), so test/models must not look pressable.
@@ -3533,11 +3069,7 @@ mod tests {
 
         s.providers_status_filter = ProvidersStatusFilter::NeedsStep;
         let visible = visible_providers(&s);
-        assert_eq!(
-            visible.len(),
-            1,
-            "only the signed-out card waits for a step"
-        );
+        assert_eq!(visible.len(), 1, "only the signed-out card waits for a step");
         assert_eq!(visible[0].primary.id, "grok");
         assert_eq!(visible[0].info.group, ProviderGroup::Unavailable);
 
@@ -3615,10 +3147,7 @@ mod tests {
 
         let rows = visible_providers(&s);
         assert_eq!(rows.len(), 2, "the Kilo pair is one card; ori stays single");
-        assert_eq!(
-            rows[0].primary.id, "kilocode",
-            "the card keys on the primary"
-        );
+        assert_eq!(rows[0].primary.id, "kilocode", "the card keys on the primary");
         assert_eq!(rows[0].label, "Kilo Code");
         assert_eq!(
             rows[0].secondary.map(|sec| sec.id.as_str()),
@@ -3629,10 +3158,7 @@ mod tests {
             ProviderGroup::Ready,
             "the ready CLI member makes the product ready"
         );
-        assert!(
-            rows[0].secondary.is_some(),
-            "both members ride the one card"
-        );
+        assert!(rows[0].secondary.is_some(), "both members ride the one card");
         assert_eq!(rows[1].primary.id, "openrouter_ori");
         assert!(rows[1].secondary.is_none());
         assert_eq!(rows[1].label, "OpenRouter Ori CLI (bilgi)");
@@ -3668,42 +3194,5 @@ mod tests {
         let rows = visible_providers(&s);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].primary.id, "kilocode");
-    }
-
-    #[test]
-    fn uninstall_gate_follows_uninstall_command_not_ready_group() {
-        // No daemon-reported removal command: no button, whatever the
-        // setup step says.
-        let bare = entry(ProviderSetupStep::Ready, true);
-        assert_eq!(cli_uninstall_command(&bare), None);
-
-        // Installed and ready: the command opens the gate.
-        let mut ready = entry(ProviderSetupStep::Ready, true);
-        ready.uninstall_command = Some("npm uninstall -g demo-cli".to_string());
-        assert_eq!(
-            cli_uninstall_command(&ready),
-            Some("npm uninstall -g demo-cli")
-        );
-
-        // Installed but signed out (never reaches the Ready group):
-        // the gate stays open — the block is install-state driven.
-        let mut signed_out = entry(ProviderSetupStep::DeviceSignIn, false);
-        signed_out.uninstall_command = Some("npm uninstall -g demo-cli".to_string());
-        assert_eq!(
-            cli_uninstall_command(&signed_out),
-            Some("npm uninstall -g demo-cli")
-        );
-    }
-
-    #[test]
-    fn uninstall_job_busy_label_speaks_removal() {
-        let job = ProviderInstallJobView {
-            session_id: String::new(),
-            phase: ProviderInstallPhase::Pending,
-            tail: String::new(),
-            action: ProviderInstallAction::Uninstall,
-            started_at: rune::time::Instant::now(),
-        };
-        assert_eq!(job_busy_label(&job), "Kaldırma sürüyor…");
     }
 }

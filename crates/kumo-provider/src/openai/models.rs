@@ -259,7 +259,11 @@ fn price_to_micro_per_mtok(value: &Value, per_token: bool) -> Option<u64> {
         return None;
     }
     // Per-token USD -> micro-USD per 1M tokens: x1e6 tokens x1e6 micro/USD.
-    let micro = if per_token { price * 1e12 } else { price * 1e6 };
+    let micro = if per_token {
+        price * 1e12
+    } else {
+        price * 1e6
+    };
     Some(micro.round() as u64)
 }
 
@@ -270,18 +274,10 @@ pub(crate) fn extract_pricing_micro(item: &Value) -> (Option<u64>, Option<u64>) 
     if let Some(pricing) = item.get("pricing") {
         let input = ["prompt", "input", "input_price", "price_input"]
             .iter()
-            .find_map(|key| {
-                pricing
-                    .get(*key)
-                    .and_then(|v| price_to_micro_per_mtok(v, true))
-            });
+            .find_map(|key| pricing.get(*key).and_then(|v| price_to_micro_per_mtok(v, true)));
         let output = ["completion", "output", "output_price", "price_output"]
             .iter()
-            .find_map(|key| {
-                pricing
-                    .get(*key)
-                    .and_then(|v| price_to_micro_per_mtok(v, true))
-            });
+            .find_map(|key| pricing.get(*key).and_then(|v| price_to_micro_per_mtok(v, true)));
         if input.is_some() || output.is_some() {
             return (input, output);
         }
@@ -294,11 +290,7 @@ pub(crate) fn extract_pricing_micro(item: &Value) -> (Option<u64>, Option<u64>) 
         })
     };
     (
-        direct(&[
-            "price_input_per_mtok",
-            "input_price_per_mtok",
-            "input_cost_per_token",
-        ]),
+        direct(&["price_input_per_mtok", "input_price_per_mtok", "input_cost_per_token"]),
         direct(&[
             "price_output_per_mtok",
             "output_price_per_mtok",
@@ -327,14 +319,12 @@ pub(crate) fn extract_openai_capabilities(
     supported_efforts: &[String],
 ) -> (Option<bool>, Option<bool>, bool) {
     let supports_vision =
-        extract_capability_bool(item, &["vision", "supports_vision", "image_input"]).or_else(
-            || {
-                item.pointer("/architecture/input_modalities")
-                    .or_else(|| item.get("modalities"))
-                    .and_then(|v| v.as_array())
-                    .map(|arr| arr.iter().any(|m| m.as_str() == Some("image")))
-            },
-        );
+        extract_capability_bool(item, &["vision", "supports_vision", "image_input"]).or_else(|| {
+            item.pointer("/architecture/input_modalities")
+                .or_else(|| item.get("modalities"))
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().any(|m| m.as_str() == Some("image")))
+        });
     let supports_tools =
         extract_capability_bool(item, &["tools", "tool_use", "supports_tools", "tool_calls"])
             .or_else(|| {
@@ -402,13 +392,10 @@ pub(crate) fn item_supports_chat_endpoint(item: &Value) -> bool {
 /// parses to an empty list).
 pub(crate) fn extract_models_items(body: &Value) -> ProviderResult<Vec<Value>> {
     if let Some(data) = body.get("data") {
-        return data
-            .as_array()
-            .cloned()
-            .ok_or_else(|| ProviderError::ApiStatus {
-                status: 200,
-                message: "unexpected /models response: `data` field is not an array".to_string(),
-            });
+        return data.as_array().cloned().ok_or_else(|| ProviderError::ApiStatus {
+            status: 200,
+            message: "unexpected /models response: `data` field is not an array".to_string(),
+        });
     }
     if let Some(items) = body.as_array() {
         return Ok(items.clone());

@@ -8,9 +8,7 @@ use serde_json::{json, Value};
 
 use crate::{ExternalError, ExternalResult};
 
-use super::command::{
-    apply_allowlisted_env, build_acp_command, build_os_command, normalize_absolute_cwd,
-};
+use super::command::{build_acp_command, build_os_command, normalize_absolute_cwd};
 use super::session::SessionNewParams;
 use super::transport::{AcpClient, ACP_HANDSHAKE_TIMEOUT};
 
@@ -22,9 +20,7 @@ pub async fn probe_acp_models(
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> ExternalResult<Vec<ProviderModelInfo>> {
-    Ok(probe_acp_models_with_efforts(preset, cfg, cwd, env, None)
-        .await?
-        .0)
+    Ok(probe_acp_models_with_efforts(preset, cfg, cwd, env, None).await?.0)
 }
 
 /// Probe real supported effort levels for a specific ACP model (`session/new` -> `session/set_config_option`).
@@ -35,7 +31,8 @@ pub async fn probe_acp_model_efforts(
     env: &BTreeMap<String, String>,
     model_id: &str,
 ) -> ExternalResult<ProviderModelInfo> {
-    let (_, probed) = probe_acp_models_with_efforts(preset, cfg, cwd, env, Some(model_id)).await?;
+    let (_, probed) =
+        probe_acp_models_with_efforts(preset, cfg, cwd, env, Some(model_id)).await?;
     // The core always builds an entry when a model was named.
     Ok(probed.expect("effort probe builds a model entry"))
 }
@@ -63,12 +60,6 @@ pub async fn probe_acp_models_with_efforts(
         Some(_) => format!("probe-effort-{preset:?}"),
         None => format!("probe-{preset:?}"),
     };
-    // The spawn receives `env` (vault injections + isolated-profile
-    // redirects from the manager) as the sanctioned overlay on the
-    // allowlisted child environment, and the session cwd itself as the
-    // reverse fs/terminal confinement root — a probe must see exactly
-    // the profile the turn path would see, confined to exactly the
-    // directory the session claims.
     let client = AcpClient::spawn(
         spawn_name,
         &binary,
@@ -100,7 +91,8 @@ pub async fn probe_acp_models_with_efforts(
             {
                 Ok(res) => {
                     if let Some(configs) = res.get("configOptions").and_then(|v| v.as_array()) {
-                        let (_eid, efforts, def) = extract_effort_options_from_configs(configs);
+                        let (_eid, efforts, def) =
+                            extract_effort_options_from_configs(configs);
                         supported_efforts = efforts;
                         default_effort = def;
                     }
@@ -183,9 +175,7 @@ async fn probe_opencode_cli_models(
 ) -> ExternalResult<Vec<ProviderModelInfo>> {
     let args = vec!["models".to_string()];
     let mut cmd = build_os_command(binary, &args);
-    // Same cleared, allowlisted environment as the ACP spawn itself:
-    // this fallback binary is still an ACP child of the daemon.
-    apply_allowlisted_env(&mut cmd, env);
+    cmd.envs(env);
     cmd.current_dir(cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

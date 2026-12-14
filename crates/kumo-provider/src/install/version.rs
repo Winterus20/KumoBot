@@ -165,7 +165,10 @@ async fn fetch_grok_latest_version() -> Option<String> {
 /// only, whitespace stripped, then a plain dotted version.
 pub(crate) fn parse_grok_latest_pointer(body: &str) -> Option<String> {
     let first_line = body.lines().next()?;
-    let compact: String = first_line.chars().filter(|c| !c.is_whitespace()).collect();
+    let compact: String = first_line
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
     parse_latest_cli_tag(&compact)
 }
 

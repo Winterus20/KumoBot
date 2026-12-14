@@ -37,18 +37,18 @@ pub use logout::sign_out_provider;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-use copilot::{
-    classify_copilot_token_poll, CopilotPoll, COPILOT_DEFAULT_OAUTH_CLIENT_ID,
-    COPILOT_OAUTH_CLIENT_ID_ENV,
-};
 use copilot::{
     copilot_completed, copilot_oauth_client_id, gh_auth_token, poll_copilot_device_flow,
     validate_copilot_token, COPILOT_DEVICE_CODE_URL,
 };
 #[cfg(test)]
-use prompts::{antigravity_error_line, extract_url, parse_opencode_device_line, strip_ansi};
+use copilot::{
+    classify_copilot_token_poll, CopilotPoll, COPILOT_DEFAULT_OAUTH_CLIENT_ID,
+    COPILOT_OAUTH_CLIENT_ID_ENV,
+};
 use prompts::{read_antigravity_prompts, read_opencode_prompts};
+#[cfg(test)]
+use prompts::{antigravity_error_line, extract_url, parse_opencode_device_line, strip_ansi};
 use session::LoginSession;
 
 /// Rails the login endpoint may manage. Everything else must use Vault/manual steps.
@@ -539,7 +539,9 @@ impl ProviderLoginManager {
             started_at: Instant::now(),
             child: Some(child),
             agy_stdin: stdin,
-            detail: Some("Waiting for the Google authorization code for the URL above".to_string()),
+            detail: Some(
+                "Waiting for the Google authorization code for the URL above".to_string(),
+            ),
             error: None,
         };
 

@@ -56,7 +56,6 @@ pub struct InstallJobSnapshot {
 
 struct InstallSession {
     rail_id: String,
-    action: ProviderInstallAction,
     phase: ProviderInstallPhase,
     detail: Option<String>,
     error: Option<String>,
@@ -94,13 +93,7 @@ impl InstallSession {
             ProviderInstallPhase::Pending | ProviderInstallPhase::Running
         ) {
             self.phase = ProviderInstallPhase::Cancelled;
-            self.error = Some(
-                match self.action {
-                    ProviderInstallAction::Uninstall => "Uninstall cancelled.",
-                    _ => "Install cancelled.",
-                }
-                .to_string(),
-            );
+            self.error = Some("Install cancelled.".to_string());
             self.detail = None;
             self.cancel_flag.store(true, Ordering::SeqCst);
         }
@@ -147,16 +140,8 @@ impl ProviderInstallManager {
         let installed = spec.is_installed();
         let session = InstallSession {
             rail_id: rail_id.clone(),
-            action,
             phase: ProviderInstallPhase::Pending,
-            detail: Some(
-                match action {
-                    ProviderInstallAction::Uninstall => "Uninstall started in the background",
-                    ProviderInstallAction::Update => "Update started in the background",
-                    ProviderInstallAction::Install => "Install started in the background",
-                }
-                .to_string(),
-            ),
+            detail: Some("Install started in the background".to_string()),
             error: None,
             installed,
             cli_version: if installed {
@@ -231,11 +216,7 @@ fn initial_next_step(
     action: ProviderInstallAction,
     installed: bool,
 ) -> ProviderSetupStep {
-    // Uninstall inverts the flow: the step after a (pending or finished)
-    // removal is installing again, whatever the pre-job presence was.
-    if action == ProviderInstallAction::Uninstall {
-        ProviderSetupStep::InstallCli
-    } else if installed && action == ProviderInstallAction::Update {
+    if installed && action == ProviderInstallAction::Update {
         setup_step_after_install(spec.rail_id)
     } else if installed {
         ProviderSetupStep::Ready
@@ -256,13 +237,7 @@ async fn run_job(
         if let Some(session) = guard.get_mut(&session_id) {
             if session.phase == ProviderInstallPhase::Pending {
                 session.phase = ProviderInstallPhase::Running;
-                session.detail = Some(
-                    match action {
-                        ProviderInstallAction::Uninstall => "Uninstall running",
-                        _ => "Install running",
-                    }
-                    .to_string(),
-                );
+                session.detail = Some("Install running".to_string());
             }
         }
     }
@@ -284,25 +259,11 @@ async fn run_job(
     // as Cancelled; the runner must not overwrite that verdict.
     if session.phase == ProviderInstallPhase::Cancelled {
         session.installed = response.installed;
-        // A cancelled uninstall that already removed the binary must not
-        // keep the install-time next step; the inverse rule applies.
-        if action == ProviderInstallAction::Uninstall {
-            session.next_step = response.next_step;
-        }
         return;
     }
     if cancelled {
         session.phase = ProviderInstallPhase::Cancelled;
-        session.error = Some(
-            match action {
-                ProviderInstallAction::Uninstall => "Uninstall cancelled.",
-                _ => "Install cancelled.",
-            }
-            .to_string(),
-        );
-        if action == ProviderInstallAction::Uninstall {
-            session.next_step = response.next_step;
-        }
+        session.error = Some("Install cancelled.".to_string());
         session.detail = None;
     } else if response.ok {
         session.phase = ProviderInstallPhase::Completed;
@@ -329,7 +290,6 @@ mod tests {
     fn fake_session(rail_id: &str, phase: ProviderInstallPhase) -> InstallSession {
         InstallSession {
             rail_id: rail_id.to_string(),
-            action: ProviderInstallAction::Install,
             phase,
             detail: None,
             error: None,
@@ -345,14 +305,16 @@ mod tests {
     #[tokio::test]
     async fn status_of_unknown_session_is_none() {
         let mgr = ProviderInstallManager::new();
-        assert!(mgr
-            .status("no-such-session", ProviderInstallStatusAction::Status)
-            .await
-            .is_none());
-        assert!(mgr
-            .status("no-such-session", ProviderInstallStatusAction::Cancel)
-            .await
-            .is_none());
+        assert!(
+            mgr.status("no-such-session", ProviderInstallStatusAction::Status)
+                .await
+                .is_none()
+        );
+        assert!(
+            mgr.status("no-such-session", ProviderInstallStatusAction::Cancel)
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -384,10 +346,7 @@ mod tests {
             .await
             .expect("session exists");
         assert_eq!(snap.phase, ProviderInstallPhase::Cancelled);
-        assert!(
-            flag.load(Ordering::SeqCst),
-            "runner must observe the cancel"
-        );
+        assert!(flag.load(Ordering::SeqCst), "runner must observe the cancel");
 
         // Cancelling again leaves the settled phase alone.
         let again = mgr
@@ -402,11 +361,17 @@ mod tests {
         let mgr = ProviderInstallManager::new();
         let old = fake_session("acp_opencode", ProviderInstallPhase::Running);
         let old_flag = Arc::clone(&old.cancel_flag);
-        mgr.sessions.lock().await.insert("old".to_string(), old);
-        mgr.sessions.lock().await.insert(
-            "other".to_string(),
-            fake_session("acp_antigravity", ProviderInstallPhase::Running),
-        );
+        mgr.sessions
+            .lock()
+            .await
+            .insert("old".to_string(), old);
+        mgr.sessions
+            .lock()
+            .await
+            .insert(
+                "other".to_string(),
+                fake_session("acp_antigravity", ProviderInstallPhase::Running),
+            );
 
         mgr.cancel_existing_for_rail("acp_opencode").await;
 
@@ -428,63 +393,22 @@ mod tests {
         let mgr = ProviderInstallManager::new();
         let mut stale = fake_session("acp_opencode", ProviderInstallPhase::Completed);
         stale.started_at = Instant::now() - (SESSION_TTL + Duration::from_secs(1));
-        mgr.sessions.lock().await.insert("stale".to_string(), stale);
-        mgr.sessions.lock().await.insert(
-            "fresh".to_string(),
-            fake_session("acp_opencode", ProviderInstallPhase::Running),
-        );
+        mgr.sessions
+            .lock()
+            .await
+            .insert("stale".to_string(), stale);
+        mgr.sessions
+            .lock()
+            .await
+            .insert(
+                "fresh".to_string(),
+                fake_session("acp_opencode", ProviderInstallPhase::Running),
+            );
 
         mgr.purge_stale().await;
 
         let guard = mgr.sessions.lock().await;
         assert!(!guard.contains_key("stale"));
         assert!(guard.contains_key("fresh"));
-    }
-
-    #[test]
-    fn uninstall_initial_next_step_is_install_cli_whatever_the_presence() {
-        let spec = install_spec("codex_appserver").expect("codex has a spec");
-        // Uninstall inverts the flow: even with the binary present (the
-        // normal case -- there is nothing to remove otherwise) the step
-        // after the job is installing again.
-        assert_eq!(
-            initial_next_step(&spec, ProviderInstallAction::Uninstall, true),
-            ProviderSetupStep::InstallCli
-        );
-        assert_eq!(
-            initial_next_step(&spec, ProviderInstallAction::Uninstall, false),
-            ProviderSetupStep::InstallCli
-        );
-        // Install/update initials are unchanged.
-        assert_eq!(
-            initial_next_step(&spec, ProviderInstallAction::Install, true),
-            ProviderSetupStep::Ready
-        );
-        assert_eq!(
-            initial_next_step(&spec, ProviderInstallAction::Install, false),
-            ProviderSetupStep::InstallCli
-        );
-        assert_eq!(
-            initial_next_step(&spec, ProviderInstallAction::Update, true),
-            setup_step_after_install(spec.rail_id)
-        );
-    }
-
-    #[tokio::test]
-    async fn cancelling_an_uninstall_session_says_uninstall() {
-        let mgr = ProviderInstallManager::new();
-        let mut session = fake_session("codex_appserver", ProviderInstallPhase::Running);
-        session.action = ProviderInstallAction::Uninstall;
-        mgr.sessions
-            .lock()
-            .await
-            .insert("sess-uninstall".to_string(), session);
-
-        let snap = mgr
-            .status("sess-uninstall", ProviderInstallStatusAction::Cancel)
-            .await
-            .expect("session exists");
-        assert_eq!(snap.phase, ProviderInstallPhase::Cancelled);
-        assert_eq!(snap.error.as_deref(), Some("Uninstall cancelled."));
     }
 }

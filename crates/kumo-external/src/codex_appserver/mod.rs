@@ -24,11 +24,11 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tracing::warn;
 
-use crate::{ExternalAgentEvent, ExternalError, ExternalResult};
 use client::{codex_binary, CodexAppServerClient, CodexClientHandle, CODEX_TURN_TIMEOUT};
 use events::{
     completed_agent_text, delta_text, map_notification, parse_codex_models, parse_next_cursor,
 };
+use crate::{ExternalAgentEvent, ExternalError, ExternalResult};
 
 /// The bot model string the runtime must be asked for, or None for the
 /// runtime default (auto/default are runtime-managed, not model ids).
@@ -193,8 +193,7 @@ pub struct CodexAppServerManager {
 
 impl std::fmt::Debug for CodexAppServerManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CodexAppServerManager")
-            .finish_non_exhaustive()
+        f.debug_struct("CodexAppServerManager").finish_non_exhaustive()
     }
 }
 
@@ -275,7 +274,9 @@ impl CodexAppServerManager {
     /// Spawn a fresh client and run the initialize handshake. The
     /// client is Arc-shared so the turn cleanup guard (BLOCKER-2) and
     /// the active record can both reach terminate() after an abort.
-    async fn fresh_client(cwd: Option<&Path>) -> ExternalResult<Arc<CodexAppServerClient>> {
+    async fn fresh_client(
+        cwd: Option<&Path>,
+    ) -> ExternalResult<Arc<CodexAppServerClient>> {
         let binary = codex_binary()?;
         let client = CodexAppServerClient::spawn(&binary, cwd).await?;
         if let Err(err) = client.initialize().await {
@@ -319,15 +320,7 @@ impl CodexAppServerManager {
         // The user's acp_sandbox setting is honoured here too (MINOR-6):
         // explicitly off maps to 'danger-full-access' (verified SandboxMode
         // kebab-case enum in openai/codex shared.rs); default stays
-        // 'workspace-write', mirroring the enabled-sandbox ACP preset value.
-        // NOTE (panel-semantics mismatch, flagged 2026-12-12): this mapping
-        // treats None (unset) and Some(true) alike as sandbox ON — only an
-        // explicit Some(false) disables it. The provider panel presents
-        // acp_sandbox with the opposite default reading, so an untouched
-        // toggle looks like "sandbox off" while Codex actually runs
-        // sandboxed. The UI lane owns fixing the panel default/semantics;
-        // this backend mapping is intentionally UNCHANGED here so existing
-        // bots keep their current sandbox mode.
+        // 'workspace-write', mirroring the enabled-sandbox ACP preset).
         let sandbox = match bot.provider_config.as_ref().and_then(|c| c.acp_sandbox) {
             Some(false) => "danger-full-access",
             _ => "workspace-write",
@@ -475,14 +468,17 @@ impl CodexAppServerManager {
                 return Err(turn_deadline_error());
             }
             let wait = match &terminal_error {
-                Some((_, until)) => remaining.min(until.saturating_duration_since(Instant::now())),
+                Some((_, until)) => {
+                    remaining.min(until.saturating_duration_since(Instant::now()))
+                }
                 None => remaining,
             };
             let message = match tokio::time::timeout(wait, events_rx.recv()).await {
                 Ok(Some(m)) => m,
                 Ok(None) => {
                     return Err(process_failed(
-                        "codex app-server event stream closed before turn/completed".to_string(),
+                        "codex app-server event stream closed before turn/completed"
+                            .to_string(),
                     ));
                 }
                 Err(_) => match &terminal_error {
@@ -561,14 +557,18 @@ impl CodexAppServerManager {
                 };
             }
 
-            if method == "item/agentMessage/delta" && delta_text(&params).is_some() {
+            if method == "item/agentMessage/delta"
+                && delta_text(&params).is_some()
+            {
                 emitted_agent_delta = true;
             }
             for event in map_notification(&method, &params) {
                 if let ExternalAgentEvent::Failed { error } = &event {
                     if terminal_error.is_none() {
-                        terminal_error =
-                            Some((error.clone(), Instant::now() + TERMINAL_ERROR_GRACE));
+                        terminal_error = Some((
+                            error.clone(),
+                            Instant::now() + TERMINAL_ERROR_GRACE,
+                        ));
                     }
                 }
                 send_event_before_deadline(tx, event, deadline).await?;
@@ -607,21 +607,11 @@ impl CodexAppServerManager {
             // of being swallowed (MAJOR-2): a dropped event send means
             // the consumer is gone; a failed decline write means the
             // server would wait forever for an approval answer.
-            let summary_for_decline = summary.clone();
             send_event_before_deadline(
                 tx,
                 ExternalAgentEvent::ApprovalNeeded {
                     summary,
                     payload: params,
-                },
-                deadline,
-            )
-            .await?;
-            send_event_before_deadline(
-                tx,
-                ExternalAgentEvent::ApprovalDeclined {
-                    summary: summary_for_decline,
-                    reason: Some("codex approvalPolicy=never".to_string()),
                 },
                 deadline,
             )

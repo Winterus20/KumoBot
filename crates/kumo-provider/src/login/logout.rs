@@ -29,7 +29,9 @@ pub async fn sign_out_provider(vault: &Vault, rail_id: &str) -> ProviderLogoutRe
         other => ProviderLogoutResponse {
             ok: false,
             detail: None,
-            error: Some(format!("Sign-out is not available for provider '{other}'.")),
+            error: Some(format!(
+                "Sign-out is not available for provider '{other}'."
+            )),
         },
     }
 }

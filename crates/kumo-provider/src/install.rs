@@ -7,6 +7,7 @@
 //! selects a rail id, and every command string comes from this module, never from
 //! the caller.
 
+
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -17,22 +18,17 @@ use super::resolve_cli_binary;
 
 pub mod job;
 mod run;
+mod version;
 #[cfg(test)]
 mod tests;
-mod version;
 
 pub use job::{InstallJobError, InstallJobSnapshot, ProviderInstallManager};
 pub use run::install_cli;
 pub use version::{latest_cli_version, parse_latest_cli_tag, version_is_newer};
 
 #[cfg(test)]
-pub(crate) use run::{
-    clean_output, npm_install_prefix, npm_list_contains, npm_uninstall_args, run_confirmed,
-    tail_chars, uninstall_confirmed, upgrade_args,
-};
+pub(crate) use run::{clean_output, npm_install_prefix, run_confirmed, tail_chars, upgrade_args};
 
-// Only the Windows npm-layout tests exercise this helper; importing it on
-// Linux would be an unused import there.
 #[cfg(all(test, windows))]
 pub(crate) use run::npm_install_prefix_in;
 
@@ -124,16 +120,6 @@ impl InstallRecipe {
             }
         }
     }
-
-    /// Human-readable one-line uninstall form of this step (wave 1: npm
-    /// rails only). `None` for every non-npm recipe -- there is no
-    /// unattended uninstall path to display for them yet.
-    pub fn uninstall_plan_display(&self) -> Option<String> {
-        match self {
-            InstallRecipe::Npm { package } => Some(format!("npm uninstall -g {package}")),
-            _ => None,
-        }
-    }
 }
 
 /// A known installation path for a provider's missing runtime dependency.
@@ -164,47 +150,13 @@ impl InstallSpec {
     pub fn is_installed(&self) -> bool {
         self.detect().is_some()
     }
-
-    /// The single npm package this spec installs, when wave-1 uninstall
-    /// applies: an Automatic spec whose only recipe is one npm package.
-    /// The package name comes from the install recipe itself, never from
-    /// a second table that could drift away from it.
-    pub fn npm_package(&self) -> Option<&str> {
-        if self.kind != ProviderInstallKind::Automatic {
-            return None;
-        }
-        match self.recipes.as_slice() {
-            [InstallRecipe::Npm { package }] => Some(package),
-            _ => None,
-        }
-    }
-
-    /// Display form of the unattended uninstall command (e.g.
-    /// `npm uninstall -g @openai/codex`), mirroring `command_display` /
-    /// `upgrade_command`. The daemon derives the real `--prefix` from
-    /// its own npm at run time; this text stays prefix-free like the
-    /// install display. `None` when no wave-1 uninstall path exists.
-    pub fn uninstall_command(&self) -> Option<String> {
-        self.npm_package()?;
-        self.recipes.first()?.uninstall_plan_display()
-    }
 }
 
 /// Dry-run install plan for a spec: the display form of every step, in
 /// order. Empty for manual-only specs. No I/O and no network -- safe to
 /// call while listing the catalog.
 pub fn install_plan(spec: &InstallSpec) -> Vec<String> {
-    spec.recipes
-        .iter()
-        .map(InstallRecipe::plan_display)
-        .collect()
-}
-
-/// Dry-run uninstall plan for a spec: the display form of the unattended
-/// removal step, or empty when the spec has none (manual-only and
-/// non-npm rails). Mirror of [`install_plan`]; no I/O, no network.
-pub fn uninstall_plan(spec: &InstallSpec) -> Vec<String> {
-    spec.uninstall_command().into_iter().collect()
+    spec.recipes.iter().map(InstallRecipe::plan_display).collect()
 }
 
 /// The install contract for one catalog rail, or `None` when the provider has no
@@ -245,7 +197,9 @@ pub fn install_spec(rail_id: &str) -> Option<InstallSpec> {
             recipes: vec![InstallRecipe::OfficialScript {
                 url: "https://antigravity.google/cli/install.sh".to_string(),
                 dir_flag: "--dir".to_string(),
-                windows_ps_url: Some("https://antigravity.google/cli/install.ps1".to_string()),
+                windows_ps_url: Some(
+                    "https://antigravity.google/cli/install.ps1".to_string(),
+                ),
             }],
         }),
         // Command Code npm CLI; the ACP spawn tries `command-code` then the

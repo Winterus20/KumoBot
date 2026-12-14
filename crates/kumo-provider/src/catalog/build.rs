@@ -146,7 +146,8 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
         }
     };
 
-    let commandcode_bin = resolve_cli_binary("command-code").or_else(|| resolve_cli_binary("cmdc"));
+    let commandcode_bin =
+        resolve_cli_binary("command-code").or_else(|| resolve_cli_binary("cmdc"));
     let cline_bin = resolve_cli_binary("cline");
     let claude_acp_bin = resolve_cli_binary("claude-agent-acp");
     let claude_bin = resolve_cli_binary("claude");
@@ -848,18 +849,13 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             continue;
         }
         entry.install_state = ProviderInstallState::Installed;
-        // Wave-1 uninstall advertising: only an installed rail whose spec
-        // has an unattended removal path (the five npm rails) gets the
-        // display command; every other rail keeps `None` (button hidden).
-        entry.uninstall_command = spec.uninstall_command();
         if entry.cli_version.is_none() {
             entry.cli_version = cli_version(spec.binary);
         }
         entry.latest_cli_version = latest_cli_version(&entry.id).await;
         let installed_version = entry.cli_version.clone();
         let latest_version = entry.latest_cli_version.clone();
-        if let (Some(installed), Some(latest)) = (installed_version.clone(), latest_version.clone())
-        {
+        if let (Some(installed), Some(latest)) = (installed_version.clone(), latest_version.clone()) {
             if version_is_newer(&installed, &latest) {
                 let update_command = spec
                     .upgrade_command

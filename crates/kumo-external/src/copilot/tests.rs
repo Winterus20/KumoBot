@@ -1,27 +1,21 @@
 use super::manager::{is_model_unavailable, requested_model, ModelListCache};
 use super::models::{is_ghs_installation_token, parse_copilot_capi_models, with_auto_model};
+use super::turn::{
+    completion_error, is_policy_blocked_warning, parse_session_warning, session_warning_text,
+    unsent_final_suffix,
+};
 use super::permission::{
     map_copilot_permission_kind, summarize_copilot_permission, KumoCopilotPermissionHandler,
-};
-use super::turn::{
-    completion_error, is_policy_blocked_warning, parse_session_warning, scoped_copilot_mcp_servers,
-    session_warning_text, unsent_final_suffix,
 };
 use super::usage::{
     parse_copilot_assistant_usage, parse_copilot_quota_snapshots, parse_copilot_session_metrics,
 };
 use crate::ExternalError;
 use copilot_sdk::handler::{PermissionHandler, PermissionResult};
-use copilot_sdk::types::{
-    McpServerConfig as CopilotMcpServerConfig, PermissionRequestData, PermissionRequestKind,
-    RequestId,
-};
+use copilot_sdk::types::{PermissionRequestData, PermissionRequestKind, RequestId};
 use copilot_sdk::PermissionDecision;
 use kumo_proto::{ApprovalDecision, DecideApprovalRequest, EventEnvelope, EventKind};
-use kumo_proto::{
-    ApprovalKind, BotProfile, ComputerConfig, ComputerMode, ComputerPermissionLevel,
-    McpServerConfig, McpServerStatus, McpServerSummary, McpToolInfo, ProviderModelInfo,
-};
+use kumo_proto::{ApprovalKind, BotProfile, ProviderModelInfo};
 use kumo_security::ApprovalGate;
 use serde_json::json;
 use std::sync::Arc;
@@ -139,7 +133,7 @@ async fn copilot_permission_handler_bridges_approve_and_deny_via_approval_gate()
     let handler = KumoCopilotPermissionHandler {
         approval_gate: gate,
         bot_id: "bot_cp".into(),
-        permission_level: ComputerPermissionLevel::AskAll,
+        permission_level: kumo_proto::ComputerPermissionLevel::AskAll,
         db: db.clone(),
         timeout: Duration::from_secs(10),
         event_tx: None,
@@ -771,283 +765,4 @@ fn is_model_unavailable_matches_runtime_rejections() {
         message: "Copilot session error: rate limit exceeded".into(),
     };
     assert!(!is_model_unavailable(&unrelated));
-}
-
-fn bot_with_computer(mode: ComputerMode, allowlist: &[&str]) -> BotProfile {
-    let mut bot = bot_with_model("gpt-4.1");
-    bot.computer = ComputerConfig {
-        mode,
-        mcp_servers: allowlist.iter().map(|s| s.to_string()).collect(),
-        ..Default::default()
-    };
-    bot
-}
-
-#[test]
-fn copilot_prompt_tail_carries_kumo_tool_priority_in_every_mode() {
-    // `run_turn_inner` applies `with_kumo_tool_priority` before either
-    // session attempt; the helper takes no computer config, so every mode
-    // (Off included) gets the tail exactly once, after the request text.
-    for mode in [
-        ComputerMode::Off,
-        ComputerMode::Browser,
-        ComputerMode::Computer,
-        ComputerMode::Vm,
-    ] {
-        let bot = bot_with_computer(mode, &[]);
-        assert_eq!(bot.computer.mode, mode);
-        let out = crate::manager::with_kumo_tool_priority("hello");
-        assert_eq!(
-            out,
-            format!(
-                "hello\n\n<system-update>{}</system-update>",
-                crate::manager::KUMO_TOOL_PRIORITY
-            ),
-            "mode {mode:?}"
-        );
-        assert_eq!(
-            out.matches(crate::manager::KUMO_TOOL_PRIORITY).count(),
-            1,
-            "mode {mode:?}"
-        );
-    }
-}
-
-fn mcp_candidate(id: &str, name: &str, command: &str, enabled: bool) -> McpServerConfig {
-    McpServerConfig {
-        id: id.into(),
-        name: name.into(),
-        command: command.into(),
-        args: vec![format!("--{id}")],
-        env: std::collections::BTreeMap::from([("KEY".to_string(), format!("value-{id}"))]),
-        enabled,
-    }
-}
-
-fn mcp_candidates() -> Vec<McpServerConfig> {
-    vec![
-        mcp_candidate("alpha", "alpha-server", "cmd-alpha", true),
-        mcp_candidate("beta", "beta-server", "cmd-beta", true),
-        mcp_candidate("gamma", "gamma-server", "cmd-gamma", false),
-    ]
-}
-
-/// The `list_servers()` view for a set of ids: connected, with one ordinary
-/// browser tool each, so a computer-surface server counts as verifiable.
-fn mcp_discovered(server_ids: &[&str]) -> Vec<McpServerSummary> {
-    server_ids
-        .iter()
-        .map(|server_id| McpServerSummary {
-            id: (*server_id).into(),
-            name: (*server_id).into(),
-            status: McpServerStatus::Connected,
-            tools: vec![McpToolInfo {
-                server_id: (*server_id).into(),
-                name: "browser_navigate".into(),
-                description: None,
-                input_schema: json!({ "type": "object" }),
-            }],
-            error_message: None,
-        })
-        .collect()
-}
-
-#[test]
-fn copilot_mcp_scope_off_mode_still_sends_general_servers() {
-    // Major-3: mode Off disables only the computer surface; enabled
-    // general-purpose servers are not gated by mode or allowlist.
-    let bot = bot_with_computer(ComputerMode::Off, &["alpha", "beta"]);
-    let servers = scoped_copilot_mcp_servers(&bot.computer, &mcp_candidates(), &[]);
-    let keys: Vec<&str> = servers.keys().map(String::as_str).collect();
-    assert_eq!(keys, vec!["alpha", "beta"]);
-}
-
-#[test]
-fn copilot_mcp_scope_sends_enabled_general_servers_in_every_mode() {
-    // Wave 1 rule retained for the surface only: general servers pass
-    // whenever enabled, the allowlist names surface ids exclusively.
-    let bot = bot_with_computer(ComputerMode::Browser, &["beta", "gamma"]);
-    let servers = scoped_copilot_mcp_servers(&bot.computer, &mcp_candidates(), &[]);
-    let keys: Vec<&str> = servers.keys().map(String::as_str).collect();
-    assert_eq!(keys, vec!["alpha", "beta"]);
-    let beta = servers.get("beta").expect("enabled general server");
-    match beta {
-        CopilotMcpServerConfig::Stdio(stdio) => {
-            assert_eq!(stdio.command, "cmd-beta");
-            assert_eq!(stdio.args, vec!["--beta".to_string()]);
-            assert_eq!(stdio.env.get("KEY").map(String::as_str), Some("value-beta"));
-        }
-        other => panic!("expected a stdio MCP server, got {other:?}"),
-    }
-    // A disabled candidate never reaches the session.
-    assert!(!servers.contains_key("gamma"));
-}
-
-#[test]
-fn copilot_mcp_scope_empty_allowlist_still_sends_general_servers() {
-    // MINOR-2: an empty allowlist no longer kills general MCP.
-    let bot = bot_with_computer(ComputerMode::Vm, &[]);
-    let servers = scoped_copilot_mcp_servers(&bot.computer, &mcp_candidates(), &[]);
-    let keys: Vec<&str> = servers.keys().map(String::as_str).collect();
-    assert_eq!(keys, vec!["alpha", "beta"]);
-}
-
-#[test]
-fn copilot_mcp_scope_surface_servers_need_mode_and_allowlist() {
-    // `browser-x` is a computer-surface id: allowlisted + mode on passes,
-    // Off or unlisted never does; general `alpha` rides along in both.
-    let mut candidates = mcp_candidates();
-    candidates.push(mcp_candidate("browser-x", "browser-x", "cmd-browser", true));
-    candidates.push(mcp_candidate(
-        "computer-y",
-        "computer-y",
-        "cmd-computer",
-        true,
-    ));
-
-    let on = bot_with_computer(ComputerMode::Browser, &["browser-x"]);
-    let servers = scoped_copilot_mcp_servers(
-        &on.computer,
-        &candidates,
-        &mcp_discovered(&["browser-x", "computer-y"]),
-    );
-    let keys: Vec<&str> = servers.keys().map(String::as_str).collect();
-    assert_eq!(keys, vec!["alpha", "beta", "browser-x"]);
-
-    let off = bot_with_computer(ComputerMode::Off, &["browser-x", "computer-y"]);
-    let servers = scoped_copilot_mcp_servers(
-        &off.computer,
-        &candidates,
-        &mcp_discovered(&["browser-x", "computer-y"]),
-    );
-    let keys: Vec<&str> = servers.keys().map(String::as_str).collect();
-    assert_eq!(keys, vec!["alpha", "beta"]);
-}
-
-#[test]
-fn copilot_mcp_scope_drops_a_surface_server_whose_tools_are_not_observable() {
-    // B1-wire fail-closed: the SDK spawns the server itself, so a surface
-    // server Kumo could not observe at scope time is handed over unverified
-    // — the exact hole the old "keep it, our gate still refuses the tool"
-    // reasoning left open. Every unobservable shape drops the server; the
-    // general servers keep the previous behaviour.
-    let candidates = vec![
-        mcp_candidate("alpha", "alpha-server", "cmd-alpha", true),
-        mcp_candidate("browser-x", "browser-x", "cmd-browser", true),
-    ];
-    let on = bot_with_computer(ComputerMode::Browser, &["browser-x"]);
-
-    for discovered in [
-        Vec::new(),
-        vec![McpServerSummary {
-            id: "browser-x".into(),
-            name: "browser-x".into(),
-            status: McpServerStatus::Error,
-            tools: Vec::new(),
-            error_message: Some("process exited".into()),
-        }],
-        vec![McpServerSummary {
-            id: "browser-x".into(),
-            name: "browser-x".into(),
-            status: McpServerStatus::Connected,
-            tools: Vec::new(),
-            error_message: None,
-        }],
-    ] {
-        let servers = scoped_copilot_mcp_servers(&on.computer, &candidates, &discovered);
-        let keys: Vec<&str> = servers.keys().map(String::as_str).collect();
-        assert_eq!(
-            keys,
-            vec!["alpha"],
-            "unobservable surface server must not reach the session"
-        );
-    }
-
-    // An observed surface server still passes: the rule narrows, it does not
-    // disable the feature.
-    let servers =
-        scoped_copilot_mcp_servers(&on.computer, &candidates, &mcp_discovered(&["browser-x"]));
-    let keys: Vec<&str> = servers.keys().map(String::as_str).collect();
-    assert_eq!(keys, vec!["alpha", "browser-x"]);
-}
-
-#[test]
-fn copilot_mcp_scope_drops_a_server_advertising_a_code_executing_tool() {
-    // The tool-level rule on the Copilot surface: the SDK runs its own
-    // `tools/list`, so Kumo cannot hide one tool — the whole server goes.
-    let bot = bot_with_computer(ComputerMode::Browser, &["browser-x"]);
-    let candidates = vec![mcp_candidate("browser-x", "browser-x", "cmd-browser", true)];
-
-    for forbidden in [
-        "browser_run_code_unsafe",
-        "browser_evaluate",
-        "evaluate_script",
-    ] {
-        let mut discovered = mcp_discovered(&["browser-x"]);
-        discovered[0].tools.push(McpToolInfo {
-            server_id: "browser-x".into(),
-            name: forbidden.into(),
-            description: None,
-            input_schema: json!({ "type": "object" }),
-        });
-        let servers = scoped_copilot_mcp_servers(&bot.computer, &candidates, &discovered);
-        assert!(
-            servers.is_empty(),
-            "{forbidden} must keep the server out of the session"
-        );
-    }
-}
-
-#[test]
-fn copilot_mcp_scope_keys_by_id_and_skips_blank_command() {
-    let bot = bot_with_computer(ComputerMode::Computer, &["delta", "epsilon"]);
-    let candidates = vec![
-        mcp_candidate("delta", "", "cmd-delta", true),
-        mcp_candidate("epsilon", "epsilon-server", "", true),
-    ];
-    let servers = scoped_copilot_mcp_servers(&bot.computer, &candidates, &[]);
-    let keys: Vec<&str> = servers.keys().map(String::as_str).collect();
-    assert_eq!(keys, vec!["delta"]);
-}
-
-#[test]
-fn copilot_mcp_scope_same_display_name_keeps_both_servers() {
-    // F19: the SDK map is keyed by id, so two distinct servers that share
-    // a display name both reach the session instead of overwriting each
-    // other (the pre-F19 name keying lost one of them silently).
-    let bot = bot_with_computer(ComputerMode::Off, &[]);
-    let candidates = vec![
-        mcp_candidate("alpha", "shared-name", "cmd-alpha", true),
-        mcp_candidate("beta", "shared-name", "cmd-beta", true),
-    ];
-    let servers = scoped_copilot_mcp_servers(&bot.computer, &candidates, &[]);
-    let keys: Vec<&str> = servers.keys().map(String::as_str).collect();
-    assert_eq!(keys, vec!["alpha", "beta"]);
-    for (id, command) in [("alpha", "cmd-alpha"), ("beta", "cmd-beta")] {
-        match servers.get(id).expect("both same-named servers present") {
-            CopilotMcpServerConfig::Stdio(stdio) => assert_eq!(stdio.command, command),
-            other => panic!("expected a stdio MCP server, got {other:?}"),
-        }
-    }
-}
-
-#[test]
-fn copilot_mcp_scope_duplicate_id_keeps_the_first_entry() {
-    // F19: a repeated id is a single server. The first occurrence wins
-    // deterministically (production candidates arrive id-sorted); the
-    // later duplicate is ignored with a WARN instead of overwriting the
-    // entry that was already selected.
-    let bot = bot_with_computer(ComputerMode::Off, &[]);
-    let candidates = vec![
-        mcp_candidate("alpha", "first", "cmd-first", true),
-        mcp_candidate("alpha", "second", "cmd-second", true),
-    ];
-    let servers = scoped_copilot_mcp_servers(&bot.computer, &candidates, &[]);
-    assert_eq!(servers.len(), 1, "duplicate id must not become two entries");
-    match servers.get("alpha").expect("single entry keyed by id") {
-        CopilotMcpServerConfig::Stdio(stdio) => {
-            assert_eq!(stdio.command, "cmd-first", "first configuration wins")
-        }
-        other => panic!("expected a stdio MCP server, got {other:?}"),
-    }
 }

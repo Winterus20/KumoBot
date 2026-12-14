@@ -452,10 +452,7 @@ mod vault_base_tests {
             ("https://openrouter.ai/api/v1", "openrouter_api_key"),
             ("https://ai-gateway.kilo.ai/api/v1", "kilocode_api_key"),
             ("https://api.cline.bot/api/v1", "cline_api_key"),
-            (
-                "https://api.commandcode.ai/provider/v1",
-                "commandcode_api_key",
-            ),
+            ("https://api.commandcode.ai/provider/v1", "commandcode_api_key"),
             ("https://api.x.ai/v1", "xai_api_key"),
         ] {
             let candidates = vault_candidates_for_openai_base(base, None);
@@ -467,16 +464,14 @@ mod vault_base_tests {
         }
         let openrouter = vault_candidates_for_openai_base("https://openrouter.ai/api/v1", None);
         assert!(
-            !openrouter
-                .iter()
-                .any(|k| k == "openai_api_key" || k == "openai"),
+            !openrouter.iter().any(|k| k == "openai_api_key" || k == "openai"),
             "OpenAI keys must not ride along to OpenRouter: {openrouter:?}"
         );
         let openai = vault_candidates_for_openai_base("https://api.openai.com/v1", None);
         assert!(
-            !openai.iter().any(|k| k == "openrouter_api_key"
-                || k == "cline_api_key"
-                || k == "kilocode_api_key"),
+            !openai
+                .iter()
+                .any(|k| k == "openrouter_api_key" || k == "cline_api_key" || k == "kilocode_api_key"),
             "rail keys must not ride along to OpenAI: {openai:?}"
         );
     }
@@ -558,11 +553,7 @@ mod vault_base_tests {
         let pair_count = acp_pairs.len();
         acp_pairs.sort();
         acp_pairs.dedup();
-        assert_eq!(
-            acp_pairs.len(),
-            pair_count,
-            "ACP (provider, preset) collision: {acp_pairs:?}"
-        );
+        assert_eq!(acp_pairs.len(), pair_count, "ACP (provider, preset) collision: {acp_pairs:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
