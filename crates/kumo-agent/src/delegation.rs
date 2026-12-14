@@ -487,8 +487,8 @@ mod tests {
     use super::*;
     use crate::AgentConfig;
     use kumo_proto::{
-        ApprovalDecision, BotProfile, BotRole, CreateBotRequest, DecideApprovalRequest,
-        EventEnvelope, EventKind,
+        ApprovalDecision, BotProfile, BotRole, ComputerConfig, ComputerPermissionLevel,
+        CreateBotRequest, DecideApprovalRequest, EventEnvelope, EventKind, UpdateBotRequest,
     };
     use kumo_provider::{MockProvider, MockTurn, ProviderRequest};
     use serde_json::Value;
@@ -907,6 +907,21 @@ mod tests {
         // Gate and the wait expires, which must beat the QA model's own
         // "pass" claim.
         let env = DelegateEnv::new("qa_approval", Duration::from_millis(300), false).await;
+        // Open-mode shell would run in the empty workspace; AskAll forces the
+        // gate path this test asserts on.
+        env.db
+            .update_bot(
+                &env.worker.id,
+                UpdateBotRequest {
+                    computer: Some(ComputerConfig {
+                        permission_level: ComputerPermissionLevel::AskAll,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         let (result, _worker_mock) = env
             .run_delegate(
                 qa_args("cargo test -p kumo-agent"),
