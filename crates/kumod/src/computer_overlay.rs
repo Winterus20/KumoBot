@@ -32,7 +32,7 @@
 //! events — which pass the hooks untouched — are the only ones
 //! that reach the desktop.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Approval card: pure geometry, button hit-testing, countdown math.
 // The overlay only runs on Windows; on other targets these helpers are
@@ -83,12 +83,6 @@ pub const TAKEOVER_DISABLE: Duration = Duration::from_secs(3);
 /// calls (10 s+), so the overlay must not exit on the first such poll;
 /// only 120 s of uninterrupted disconnected time ends it.
 pub const DISCONNECTED_GRACE: Duration = Duration::from_secs(120);
-/// Delay of the single confirmation pass that follows every
-/// hidden→visible flip: a topmost no-activate window that was created
-/// (or re-shown) hidden is composited by DWM only after it settles, so
-/// the first visible frame can be dropped on the floor. One present +
-/// raise ~120 ms later closes that window without any busy loop.
-pub const PRESENT_CONFIRM_DELAY: Duration = Duration::from_millis(120);
 
 /// Whether a continuous disconnected stretch has exhausted
 /// [`DISCONNECTED_GRACE`] (`>=`, so exactly 120 s already exits).
@@ -224,161 +218,6 @@ pub fn should_lock_for_state(state: StateKind, holder: HolderKind, should_exit: 
                 | StateKind::BotWaiting
                 | StateKind::Starting
         )
-}
-
-/// One overlay panel window the present/raise sequence tracks. The
-/// orbit lights are deliberately excluded: their ~33 ms timer already
-/// re-presents and re-raises them every frame — which is exactly the
-/// path the panel windows were missing (see [`PresentPlan`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(windows), allow(dead_code))]
-pub enum PresentSlot {
-    Pill,
-    Close,
-    Approval,
-    Bubble,
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-impl PresentSlot {
-    /// Every tracked slot, in paint order (pill, ×, card, bubble).
-    pub const ALL: [PresentSlot; 4] = [
-        PresentSlot::Pill,
-        PresentSlot::Close,
-        PresentSlot::Approval,
-        PresentSlot::Bubble,
-    ];
-
-    /// Single-bit mask for this slot inside a [`PresentPlan`] bitmask.
-    pub fn bit(self) -> u8 {
-        1u8 << self as u8
-    }
-}
-
-/// What one refresh frame must do to one window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(windows), allow(dead_code))]
-pub enum FrameAction {
-    /// Hidden and staying hidden: nothing to do, never raised.
-    Idle,
-    /// Visibility flipped hidden→visible: the full present sequence
-    /// (paint while hidden, one show+topmost call, one post-show
-    /// present) plus a single delayed confirmation pass.
-    PresentNow,
-    /// Already visible and the slow safety pass is due: z-order only.
-    Reassert,
-    /// Already visible, safety pass not due: repaint only.
-    Hold,
-    /// Visibility flipped visible→hidden: hide it.
-    Hide,
-}
-
-/// Visibility-transition + z-order bookkeeping behind the present
-/// sequence. Pure (no Win32): `win32::refresh_windows` feeds it the
-/// visibility it is about to command plus the timer throttle and then
-/// executes the returned [`FrameAction`], mirroring how
-/// [`should_lock_for_state`] is factored.
-///
-/// A hidden→visible flip ALWAYS yields [`FrameAction::PresentNow`] and
-/// is never gated by the reassert throttle: a second session's first
-/// snapshot presents at once instead of inheriting an "already shown"
-/// belief from a previous frame or a reused overlay process.
-#[derive(Debug, Clone)]
-#[cfg_attr(not(windows), allow(dead_code))]
-pub struct PresentPlan {
-    /// Slots currently commanded visible.
-    shown: u8,
-    /// Slots awaiting the delayed confirmation pass.
-    confirm: u8,
-    /// When that confirmation pass becomes due.
-    confirm_at: Option<Instant>,
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-impl PresentPlan {
-    pub fn new() -> Self {
-        Self {
-            shown: 0,
-            confirm: 0,
-            confirm_at: None,
-        }
-    }
-
-    /// Forget all visibility state (session teardown).
-    pub fn reset(&mut self) {
-        *self = Self::new();
-    }
-
-    /// Record the visibility `slot` is about to get and return what
-    /// this frame must do about it.
-    pub fn frame(&mut self, slot: PresentSlot, visible: bool, reassert_due: bool) -> FrameAction {
-        let bit = slot.bit();
-        let was_visible = self.shown & bit != 0;
-        if !visible {
-            self.shown &= !bit;
-            self.confirm &= !bit;
-            return if was_visible {
-                FrameAction::Hide
-            } else {
-                FrameAction::Idle
-            };
-        }
-        self.shown |= bit;
-        if !was_visible {
-            self.confirm |= bit;
-            self.confirm_at = Some(Instant::now() + PRESENT_CONFIRM_DELAY);
-            return FrameAction::PresentNow;
-        }
-        if reassert_due {
-            FrameAction::Reassert
-        } else {
-            FrameAction::Hold
-        }
-    }
-
-    /// Re-arm a slot whose window the OS reports hidden although the
-    /// plan believes it is on screen (a dropped compositor frame, or a
-    /// reused overlay process that no longer owns its z-order). The
-    /// next [`Self::frame`] then takes the full present path instead
-    /// of a no-op hold.
-    pub fn reconcile(&mut self, slot: PresentSlot, os_visible: bool) {
-        if !os_visible {
-            self.shown &= !slot.bit();
-            self.confirm &= !slot.bit();
-        }
-    }
-
-    /// Whether the periodic safety pass may touch `slot`: only a
-    /// window this plan believes is on screen *and* that the OS agrees
-    /// is visible. Hidden windows are never reasserted topmost.
-    pub fn reassert_permitted(&self, slot: PresentSlot, os_visible: bool) -> bool {
-        os_visible && self.shown & slot.bit() != 0
-    }
-
-    /// Slots commanded visible, as a mask.
-    pub fn visible_mask(&self) -> u8 {
-        self.shown
-    }
-
-    /// Take the delayed confirmation pass once its deadline has passed:
-    /// returns the slots to re-present and clears the schedule, so the
-    /// pass fires exactly once per visibility flip and never on
-    /// hidden windows (they are removed from the set on hide).
-    pub fn take_confirmation(&mut self, now: Instant) -> Option<u8> {
-        let at = self.confirm_at?;
-        if now < at {
-            return None;
-        }
-        self.confirm_at = None;
-        let slots = std::mem::take(&mut self.confirm);
-        (slots != 0).then_some(slots)
-    }
-}
-
-impl Default for PresentPlan {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 /// A monitor rectangle in logical pixels (the shape of `rcMonitor`).
@@ -1195,9 +1034,6 @@ mod http {
         /// Last time `reassert_topmost` ran on the orbit timer (throttled
         /// to avoid 33 ms `SetWindowPos` thrash).
         pub last_topmost_at: Option<Instant>,
-        /// UI-thread visibility transitions + z-order bookkeeping for
-        /// the present/raise sequence (see [`super::PresentPlan`]).
-        pub present: super::PresentPlan,
     }
 
     impl Default for SharedState {
@@ -1226,7 +1062,6 @@ mod http {
                 shown_light0: None,
                 shown_light1: None,
                 last_topmost_at: None,
-                present: super::PresentPlan::new(),
             }
         }
     }
@@ -1682,7 +1517,6 @@ mod win32 {
 
     use std::ffi::c_void;
     use std::sync::{Arc, Mutex, OnceLock};
-    use std::time::{Duration, Instant};
 
     use tracing::{info, warn};
 
@@ -1695,8 +1529,8 @@ mod win32 {
     use super::http::{on_approval_click, on_close_click, on_pill_click, poll_loop, Shared};
     use super::lock::WM_APP_EMERGENCY_TAKEOVER;
     use super::{
-        close_rect, pill_rect, FrameAction, HolderKind, MonitorRect, OverlayConfig, PresentSlot,
-        CLOSE_SIZE, EDGE_MARGIN, PILL_HEIGHT, PILL_WIDTH,
+        close_rect, pill_rect, HolderKind, MonitorRect, OverlayConfig, CLOSE_SIZE, EDGE_MARGIN,
+        PILL_HEIGHT, PILL_WIDTH,
     };
 
     type HWND = *mut c_void;
@@ -1728,20 +1562,10 @@ mod win32 {
     const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 
     const SW_HIDE: i32 = 0;
+    const SW_SHOWNOACTIVATE: i32 = 4;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOSIZE: u32 = 0x0001;
-    /// `SWP_SHOWWINDOW`: shows the window inside the same `SetWindowPos`
-    /// call that inserts it at the top of the topmost band, without
-    /// activating anything. This is the one atomic "show + raise" the
-    /// separate `ShowWindow`/`SetWindowPos` pair never was.
-    const SWP_SHOWWINDOW: u32 = 0x0040;
-    /// `HWND_TOPMOST` (`(HWND)-1`): top of the topmost band.
-    const HWND_TOPMOST_RAW: isize = -1;
-    /// Throttle for the periodic safety reassert: raising every timer
-    /// tick unconditionally is 33 ms `SetWindowPos` thrash, and a raise
-    /// that fires that often is ignored by the compositor anyway.
-    const REASSERT_THROTTLE_MS: u64 = 500;
 
     const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
     const MONITOR_DEFAULTTONEAREST: u32 = 2;
@@ -2347,8 +2171,8 @@ mod win32 {
     /// Raise one window to the top of the topmost band *without*
     /// touching geometry: `SetWindowPos` with `NOMOVE | NOSIZE`
     /// changes only z-order, so it can never fight ULW's
-    /// position/size. Used for the steady-state safety pass and by
-    /// [`present_now`] (which shows in the very same call).
+    /// position/size. This is the sole remaining `SetWindowPos`
+    /// role besides window creation.
     fn raise_topmost(hwnd: HWND) {
         if hwnd.is_null() {
             return;
@@ -2358,7 +2182,7 @@ mod win32 {
         unsafe {
             SetWindowPos(
                 hwnd,
-                HWND_TOPMOST_RAW as HWND,
+                (-1_isize) as HWND,
                 0,
                 0,
                 0,
@@ -2366,153 +2190,6 @@ mod win32 {
                 SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
             );
         }
-    }
-
-    /// The atomic "show + raise" used on every hidden→visible flip:
-    /// one `SetWindowPos` that inserts the window at the top of the
-    /// topmost band *and* shows it (`SWP_SHOWWINDOW`), never
-    /// activating it. A separate `ShowWindow` followed by a
-    /// `NOMOVE|NOSIZE` raise — what the refresh path used to do — is
-    /// a z-order no-op for a topmost window whose redirection surface
-    /// is not live yet, which is why the panel only appeared after
-    /// some other activation forced a DWM pass.
-    fn show_topmost(hwnd: HWND) {
-        if hwnd.is_null() {
-            return;
-        }
-        // SAFETY: our own window; NOACTIVATE keeps focus where it is,
-        // NOMOVE/NOSIZE keeps the ULW geometry untouched.
-        unsafe {
-            SetWindowPos(
-                hwnd,
-                HWND_TOPMOST_RAW as HWND,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-            );
-        }
-    }
-
-    /// One refresh frame's worth of present/raise for a single window:
-    /// paint, z-order, hide — or the full transition sequence.
-    ///
-    /// `dst` is the rect this frame wants the window presented at
-    /// (`None` keeps the current one, which for a visible window is
-    /// exactly what the last present used). `reassert_due` is the
-    /// frame-wide throttle decision (one per refresh, not one per
-    /// slot), so the slow safety raise stays shared.
-    fn apply_frame_action(
-        shared: &Shared,
-        slot: PresentSlot,
-        hwnd: HWND,
-        close_button: bool,
-        visible: bool,
-        dst: Option<(i32, i32)>,
-        reassert_due: bool,
-    ) {
-        let action = {
-            let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-            // A window the plan thinks is on screen but the OS reports
-            // hidden (compositor drop, reused overlay process) is
-            // re-armed here, so it takes the present path again
-            // instead of a no-op hold.
-            if !hwnd.is_null() {
-                // SAFETY: plain query on our own window.
-                let os_visible = unsafe { IsWindowVisible(hwnd) != 0 };
-                guard.present.reconcile(slot, os_visible);
-            }
-            guard.present.frame(slot, visible, reassert_due)
-        };
-        if hwnd.is_null() {
-            return;
-        }
-        match action {
-            FrameAction::PresentNow => present_now(hwnd, close_button, dst),
-            FrameAction::Reassert => {
-                render_window(hwnd, close_button, dst);
-                raise_topmost(hwnd);
-            }
-            FrameAction::Hold => {
-                render_window(hwnd, close_button, dst);
-            }
-            // SAFETY: hiding our own window.
-            FrameAction::Hide => unsafe {
-                ShowWindow(hwnd, SW_HIDE);
-            },
-            FrameAction::Idle => {}
-        }
-    }
-
-    /// Full present sequence for a window whose visibility just
-    /// flipped on:
-    ///
-    /// 1. paint into its layered surface and present with ULW while
-    ///    still hidden — pixels *and* geometry exist before the show,
-    ///    so the first visible frame is never stale/empty;
-    /// 2. one `SetWindowPos(HWND_TOPMOST, SWP_SHOWWINDOW)` that shows
-    ///    it and seats it at the top of the topmost band together,
-    ///    with `NOACTIVATE` (focus never moves);
-    /// 3. a post-show present (the frame DWM actually composites) plus
-    ///    `InvalidateRect` so a stray `WM_PAINT` re-presents the same
-    ///    content;
-    /// 4. the delayed confirmation pass armed by `PresentPlan::frame`,
-    ///    fired once by the 33 ms timer ~120 ms later.
-    fn present_now(hwnd: HWND, close_button: bool, dst: Option<(i32, i32)>) {
-        render_window(hwnd, close_button, dst);
-        show_topmost(hwnd);
-        // SAFETY: our own window; erase=FALSE keeps the layered
-        // surface (ULW owns the pixels).
-        unsafe {
-            InvalidateRect(hwnd, std::ptr::null(), 0);
-        }
-        render_window(hwnd, close_button, dst);
-    }
-
-    /// The one delayed confirmation pass after a visibility flip: re-present
-    /// and re-raise the windows that just appeared, so a compositor
-    /// settle that dropped the first frame still ends with the pill/×
-    /// on screen. Runs at most once per flip (the plan hands out the
-    /// set once) and never touches a window that has been hidden since.
-    fn confirm_present(shared: &Shared, slots: u8) {
-        for slot in PresentSlot::ALL {
-            if slots & slot.bit() == 0 {
-                continue;
-            }
-            let (hwnd, close_button) = slot_window(shared, slot);
-            if hwnd.is_null() {
-                continue;
-            }
-            present_now(hwnd, close_button, None);
-        }
-    }
-
-    /// The window handle and paint flag behind one tracked slot.
-    fn slot_window(shared: &Shared, slot: PresentSlot) -> (HWND, bool) {
-        let hwnd = match slot {
-            PresentSlot::Pill => shared.pill_hwnd.load(std::sync::atomic::Ordering::SeqCst),
-            PresentSlot::Close => shared.close_hwnd.load(std::sync::atomic::Ordering::SeqCst),
-            PresentSlot::Approval => shared
-                .approval_hwnd
-                .load(std::sync::atomic::Ordering::SeqCst),
-            PresentSlot::Bubble => shared.bubble_hwnd.load(std::sync::atomic::Ordering::SeqCst),
-        };
-        (hwnd as HWND, slot == PresentSlot::Close)
-    }
-
-    /// The shared reassert throttle: `true` (and re-armed) when the last
-    /// z-order pass is at least [`REASSERT_THROTTLE_MS`] old, so the
-    /// safety raise stays slow while a hidden→visible flip never waits
-    /// for it.
-    fn reassert_due(state: &mut super::http::SharedState, now: Instant) -> bool {
-        let due = state.last_topmost_at.is_none_or(|at| {
-            now.saturating_duration_since(at) >= Duration::from_millis(REASSERT_THROTTLE_MS)
-        });
-        if due {
-            state.last_topmost_at = Some(now);
-        }
-        due
     }
 
     /// Reposition + repaint both orbit lights for the current
@@ -2574,32 +2251,35 @@ mod win32 {
     /// vanished because their 33 ms timer re-raises them, the pill
     /// (raised only on poll refresh) did — it sat visibly correct
     /// in enumeration yet never composited above the active chat.
-    ///
-    /// Hidden windows are never reasserted: the pass reads the
-    /// visibility plan *and* the OS, so a hide that just landed (or a
-    /// window the compositor dropped) only costs z-order churn, never
-    /// an accidental show.
     fn reassert_topmost(shared: &Shared) {
-        let shown = {
-            let guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-            guard.present.visible_mask()
-        };
-        for slot in PresentSlot::ALL {
-            if shown & slot.bit() == 0 {
+        let topmost = (-1_isize) as HWND;
+        let windows = [
+            shared.pill_hwnd.load(std::sync::atomic::Ordering::SeqCst),
+            shared.close_hwnd.load(std::sync::atomic::Ordering::SeqCst),
+            shared
+                .approval_hwnd
+                .load(std::sync::atomic::Ordering::SeqCst),
+            shared.bubble_hwnd.load(std::sync::atomic::Ordering::SeqCst),
+        ];
+        for raw in windows {
+            if raw == 0 {
                 continue;
             }
-            let (hwnd, _) = slot_window(shared, slot);
-            if hwnd.is_null() {
-                continue;
-            }
-            // SAFETY: plain visibility query on our own window.
-            let os_visible = unsafe { IsWindowVisible(hwnd) != 0 };
-            let permitted = {
-                let guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-                guard.present.reassert_permitted(slot, os_visible)
-            };
-            if permitted {
-                raise_topmost(hwnd);
+            let hwnd = raw as HWND;
+            // SAFETY: our own windows; NOMOVE/NOSIZE keeps geometry,
+            // NOACTIVATE keeps focus where it is.
+            unsafe {
+                if IsWindowVisible(hwnd) != 0 {
+                    SetWindowPos(
+                        hwnd,
+                        topmost,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                    );
+                }
             }
         }
     }
@@ -2655,13 +2335,6 @@ mod win32 {
             // Unlock first: hardware input must come back even if
             // a DestroyWindow below stalls the message loop.
             super::lock::uninstall();
-            {
-                // Forget every visibility transition: the windows are
-                // about to be destroyed, so no confirmation pass may
-                // try to present one of them.
-                let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-                guard.present.reset();
-            }
             let light0 = shared.light0_hwnd.load(std::sync::atomic::Ordering::SeqCst) as HWND;
             let light1 = shared.light1_hwnd.load(std::sync::atomic::Ordering::SeqCst) as HWND;
             let approval = shared
@@ -2700,58 +2373,59 @@ mod win32 {
         });
         let pill_r = pill_rect(work, PILL_WIDTH, PILL_HEIGHT, EDGE_MARGIN);
         let close_r = close_rect(work, CLOSE_SIZE, EDGE_MARGIN);
-        // One throttle decision for the whole frame: the slow safety
-        // reassert is shared by all four panel slots, so the first
-        // visible window cannot consume it for the rest.
-        let due_now = {
-            let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-            reassert_due(&mut guard, now)
-        };
 
-        let pill_visible = snapshot
-            .as_ref()
-            .is_some_and(|snap| snap.decision.pill_visible);
-        // Visibility transitions are decided by the pure plan: a
-        // hidden→visible flip takes the full present sequence
-        // (paint → show+topmost → post-show present → delayed
-        // confirmation) and never waits for the reassert throttle;
-        // steady visible frames repaint and only raise when due.
-        apply_frame_action(
-            shared,
-            PresentSlot::Pill,
-            pill,
-            false,
-            pill_visible,
-            Some((pill_r.left, pill_r.top)),
-            due_now,
-        );
-        if let Some(snap) = snapshot.as_ref().filter(|_| pill_visible) {
-            let label = snap.decision.pill_label.map(str::to_string);
-            let disabled = shared.pill_disabled_now(now);
-            {
-                let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-                guard.shown_label = label;
-                guard.shown_disabled = disabled;
+        match &snapshot {
+            Some(snap) if snap.decision.pill_visible => {
+                // ULW owns geometry + pixels: render presents the
+                // surface at the pill rect, ShowWindow only flips
+                // visibility, raise_topmost only fixes z-order.
+                // Painting reads the snapshot directly, so no
+                // InvalidateRect round-trip is needed to move or
+                // relabel the pill (a later WM_PAINT re-renders
+                // the same content idempotently).
+                render_window(pill, false, Some((pill_r.left, pill_r.top)));
+                // SAFETY: showing our own window without activation.
+                unsafe {
+                    ShowWindow(pill, SW_SHOWNOACTIVATE);
+                }
+                raise_topmost(pill);
+                let label = snap.decision.pill_label.map(str::to_string);
+                let disabled = shared.pill_disabled_now(now);
+                {
+                    let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.shown_label = label;
+                    guard.shown_disabled = disabled;
+                }
+            }
+            _ => {
+                // SAFETY: hiding our own window.
+                unsafe {
+                    ShowWindow(pill, SW_HIDE);
+                }
             }
         }
 
-        let close_visible = snapshot
-            .as_ref()
-            .is_some_and(|snap| snap.decision.close_visible);
-        apply_frame_action(
-            shared,
-            PresentSlot::Close,
-            close,
-            true,
-            close_visible,
-            Some((close_r.left, close_r.top)),
-            due_now,
-        );
-        if close_visible {
-            let stop_disabled = shared.stop_disabled_now(now);
-            {
-                let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-                guard.shown_stop_disabled = stop_disabled;
+        match &snapshot {
+            Some(snap) if snap.decision.close_visible => {
+                // ULW presents at the close rect; see the pill
+                // branch above for the geometry/visibility/z split.
+                render_window(close, true, Some((close_r.left, close_r.top)));
+                // SAFETY: showing our own window without activation.
+                unsafe {
+                    ShowWindow(close, SW_SHOWNOACTIVATE);
+                }
+                raise_topmost(close);
+                let stop_disabled = shared.stop_disabled_now(now);
+                {
+                    let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.shown_stop_disabled = stop_disabled;
+                }
+            }
+            _ => {
+                // SAFETY: hiding our own window.
+                unsafe {
+                    ShowWindow(close, SW_HIDE);
+                }
             }
         }
 
@@ -2794,19 +2468,16 @@ mod win32 {
                     }
                 };
                 approval_button_rects = Some(absolute_button_rects(card_r));
-                // ULW presents at the card rect; the transition path
-                // (show+topmost, post-show present, one delayed
-                // confirmation) is shared with the pill. The countdown
-                // text is painted from the snapshot at render time.
-                apply_frame_action(
-                    shared,
-                    PresentSlot::Approval,
-                    approval_hwnd,
-                    false,
-                    true,
-                    Some((card_r.left, card_r.top)),
-                    due_now,
-                );
+                // ULW presents at the card rect; see the pill
+                // branch for the geometry/visibility/z split. The
+                // countdown text is painted from the snapshot at
+                // render time, so each refresh repaints it fresh.
+                render_window(approval_hwnd, false, Some((card_r.left, card_r.top)));
+                // SAFETY: showing our own window without activation.
+                unsafe {
+                    ShowWindow(approval_hwnd, SW_SHOWNOACTIVATE);
+                }
+                raise_topmost(approval_hwnd);
                 let remaining = pending
                     .deadline_unix_ms
                     .map(|deadline| remaining_seconds(deadline, now_unix_ms()))
@@ -2818,15 +2489,10 @@ mod win32 {
                     guard.shown_approval_remaining = remaining;
                 }
             } else {
-                apply_frame_action(
-                    shared,
-                    PresentSlot::Approval,
-                    approval_hwnd,
-                    false,
-                    false,
-                    None,
-                    due_now,
-                );
+                // SAFETY: hiding our own window.
+                unsafe {
+                    ShowWindow(approval_hwnd, SW_HIDE);
+                }
                 let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
                 guard.shown_approval_id = None;
                 guard.approval_card_rect = None;
@@ -2865,32 +2531,23 @@ mod win32 {
                         }
                     }
                 };
-                // ULW presents at the bubble rect; the transition path
-                // (show+topmost, post-show present, one delayed
-                // confirmation) is shared with the pill.
-                apply_frame_action(
-                    shared,
-                    PresentSlot::Bubble,
-                    bubble_hwnd,
-                    false,
-                    true,
-                    Some((bubble_r.left, bubble_r.top)),
-                    due_now,
-                );
+                // ULW presents at the bubble rect; see the pill
+                // branch for the geometry/visibility/z split.
+                render_window(bubble_hwnd, false, Some((bubble_r.left, bubble_r.top)));
+                // SAFETY: showing our own window without activation.
+                unsafe {
+                    ShowWindow(bubble_hwnd, SW_SHOWNOACTIVATE);
+                }
+                raise_topmost(bubble_hwnd);
                 {
                     let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
                     guard.shown_bubble_text = Some(narration.text.clone());
                 }
             } else {
-                apply_frame_action(
-                    shared,
-                    PresentSlot::Bubble,
-                    bubble_hwnd,
-                    false,
-                    false,
-                    None,
-                    due_now,
-                );
+                // SAFETY: hiding our own window.
+                unsafe {
+                    ShowWindow(bubble_hwnd, SW_HIDE);
+                }
                 let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
                 guard.bubble_rect = None;
                 guard.shown_bubble_text = None;
@@ -2919,11 +2576,7 @@ mod win32 {
         );
 
         // Orbit lights: shown only while the bot holds control,
-        // lapping from the moment it took over. Show first, then
-        // present + raise (a present that lands before the show is
-        // dropped on this Windows build); their ~33 ms timer keeps
-        // re-presenting them afterwards, which is the path the panel
-        // windows now get from `present_now` + the confirmation pass.
+        // lapping from the moment it took over.
         let light0 = shared.light0_hwnd.load(std::sync::atomic::Ordering::SeqCst) as HWND;
         let light1 = shared.light1_hwnd.load(std::sync::atomic::Ordering::SeqCst) as HWND;
         if bot_holds {
@@ -2933,14 +2586,16 @@ mod win32 {
                     guard.orbit_started_at = Some(now);
                 }
             }
-            // Show + raise both lights without activating anything.
-            if !light0.is_null() {
-                show_topmost(light0);
-            }
-            if !light1.is_null() {
-                show_topmost(light1);
-            }
             move_orbit_lights(shared);
+            // SAFETY: our own windows, shown without activation.
+            unsafe {
+                if !light0.is_null() {
+                    ShowWindow(light0, SW_SHOWNOACTIVATE);
+                }
+                if !light1.is_null() {
+                    ShowWindow(light1, SW_SHOWNOACTIVATE);
+                }
+            }
         } else {
             {
                 let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -3662,20 +3317,19 @@ mod win32 {
                 if _w_param == ORBIT_TIMER_ID {
                     if let Some(shared) = shared() {
                         let now = std::time::Instant::now();
-                        // Two things ride this 33 ms timer: the slow
-                        // safety reassert (throttled) and the ONE
-                        // confirmation pass a visibility flip arms for
-                        // ~120 ms later. Neither is a per-tick raise.
-                        let (should_reassert, confirmation) = {
+                        let should_reassert = {
                             let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-                            let due = reassert_due(&mut guard, now);
-                            (due, guard.present.take_confirmation(now))
+                            let due = guard.last_topmost_at.is_none_or(|at| {
+                                now.saturating_duration_since(at)
+                                    >= std::time::Duration::from_millis(500)
+                            });
+                            if due {
+                                guard.last_topmost_at = Some(now);
+                            }
+                            due
                         };
                         if should_reassert {
                             reassert_topmost(shared);
-                        }
-                        if let Some(slots) = confirmation {
-                            confirm_present(shared, slots);
                         }
                         move_orbit_lights(shared);
                     }
@@ -3747,9 +3401,8 @@ mod win32 {
         let ex_style = WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW;
         let pill_title = wide("");
         let pill_hwnd = {
-            // SAFETY: window created hidden (no WS_VISIBLE); the
-            // refresh path's present sequence (show_topmost plus a
-            // post-show present) is what first shows it.
+            // SAFETY: window created hidden (no WS_VISIBLE); shown
+            // later via SW_SHOWNOACTIVATE from the UI refresh path.
             let hwnd = unsafe {
                 CreateWindowExW(
                     ex_style,
@@ -3816,8 +3469,8 @@ mod win32 {
                 monitor,
                 super::lights::perimeter_point(monitor, phase),
             );
-            // SAFETY: created hidden like the buttons; the refresh
-            // path's show_topmost + present is what first shows them.
+            // SAFETY: created hidden like the buttons; shown later
+            // via SW_SHOWNOACTIVATE from the refresh path.
             unsafe {
                 CreateWindowExW(
                     light_ex_style,
@@ -3864,8 +3517,8 @@ mod win32 {
         // the refresh path anchors it at the cursor on first show.
         let approval_rect = card_rect_for_cursor(cursor_pos(), monitor);
         let approval_hwnd = {
-            // SAFETY: created hidden like the pill; the refresh path's
-            // present sequence shows it on the first snapshot.
+            // SAFETY: created hidden like the pill; shown later via
+            // SW_SHOWNOACTIVATE from the refresh path.
             let hwnd = unsafe {
                 CreateWindowExW(
                     ex_style,
@@ -3902,8 +3555,8 @@ mod win32 {
         // out of the input lock's pass-list besides).
         let bubble_rect = bubble_rect_for_cursor(cursor_pos(), monitor);
         let bubble_hwnd = {
-            // SAFETY: created hidden like the lights; the refresh path's
-            // present sequence shows it on first appearance.
+            // SAFETY: created hidden like the lights; shown later
+            // via SW_SHOWNOACTIVATE from the refresh path.
             let hwnd = unsafe {
                 CreateWindowExW(
                     light_ex_style,
@@ -4172,128 +3825,6 @@ mod tests {
         assert!(!disconnected_grace_exceeded(Duration::from_secs(119)));
         assert!(disconnected_grace_exceeded(Duration::from_secs(120)));
         assert!(disconnected_grace_exceeded(Duration::from_secs(121)));
-    }
-
-    #[test]
-    fn present_transition_raises_only_when_becoming_visible() {
-        // Scripted visibility flips for one window:
-        // hidden → visible → visible → hidden → visible.
-        // Exactly the two hidden→visible flips take the present
-        // sequence; the repeated-visible frame never does.
-        let mut plan = PresentPlan::new();
-        let script = [true, true, false, true];
-        let actions: Vec<FrameAction> = script
-            .into_iter()
-            .map(|visible| plan.frame(PresentSlot::Pill, visible, false))
-            .collect();
-        assert_eq!(
-            actions,
-            vec![
-                FrameAction::PresentNow,
-                FrameAction::Hold,
-                FrameAction::Hide,
-                FrameAction::PresentNow,
-            ]
-        );
-        // Exactly the two hidden→visible flips take the present
-        // sequence; the held frame never does.
-        let present_count = actions
-            .iter()
-            .filter(|action| **action == FrameAction::PresentNow)
-            .count();
-        assert_eq!(present_count, 2);
-
-        // Steady visible with the slow safety pass due raises z-order
-        // only — never a second full present.
-        assert_eq!(
-            plan.frame(PresentSlot::Pill, true, true),
-            FrameAction::Reassert
-        );
-        // Hiding from that state hides once, then stays a no-op.
-        assert_eq!(
-            plan.frame(PresentSlot::Pill, false, true),
-            FrameAction::Hide
-        );
-        assert_eq!(
-            plan.frame(PresentSlot::Pill, false, true),
-            FrameAction::Idle
-        );
-    }
-
-    #[test]
-    fn hidden_windows_are_never_reasserted_topmost() {
-        let mut plan = PresentPlan::new();
-        // Never shown: the safety pass may not touch it even when the
-        // OS still reports a stale visible state for it.
-        assert!(!plan.reassert_permitted(PresentSlot::Pill, true));
-        assert_eq!(
-            plan.frame(PresentSlot::Pill, false, true),
-            FrameAction::Idle
-        );
-        assert!(!plan.reassert_permitted(PresentSlot::Pill, true));
-
-        // Visible: permitted only while the OS agrees it is visible.
-        plan.frame(PresentSlot::Pill, true, false);
-        assert!(plan.reassert_permitted(PresentSlot::Pill, true));
-        assert!(!plan.reassert_permitted(PresentSlot::Pill, false));
-
-        // Hidden again: never reasserted, whatever the OS claims.
-        plan.frame(PresentSlot::Pill, false, false);
-        assert!(!plan.reassert_permitted(PresentSlot::Pill, true));
-        // Untouched slots stay out of the visible mask entirely.
-        assert_eq!(plan.visible_mask(), 0);
-    }
-
-    #[test]
-    fn second_session_start_presents_before_the_first_poll_completes() {
-        // A fresh overlay process (or a fresh plan) presents the panel
-        // on its FIRST snapshot: the 500 ms reassert throttle is not
-        // consulted for a hidden→visible flip.
-        let mut plan = PresentPlan::new();
-        assert_eq!(
-            plan.frame(PresentSlot::Pill, true, false),
-            FrameAction::PresentNow
-        );
-        assert_eq!(
-            plan.frame(PresentSlot::Close, true, false),
-            FrameAction::PresentNow
-        );
-        assert_eq!(
-            plan.visible_mask(),
-            PresentSlot::Pill.bit() | PresentSlot::Close.bit()
-        );
-        // The pill/× are not throttled into a Hold; a steady frame is.
-        assert_eq!(
-            plan.frame(PresentSlot::Pill, true, false),
-            FrameAction::Hold
-        );
-
-        // Reused overlay process (session.rs keeps the same child for
-        // the same bot): the plan believes the pill is on screen while
-        // the OS reports it hidden — reconcile re-arms the present.
-        plan.reconcile(PresentSlot::Pill, false);
-        assert_eq!(
-            plan.frame(PresentSlot::Pill, true, false),
-            FrameAction::PresentNow
-        );
-
-        // The confirmation pass fires once, ~120 ms after the flip,
-        // and covers exactly the windows that just appeared.
-        let now = Instant::now();
-        assert!(plan.take_confirmation(now).is_none(), "not due yet");
-        let slots = plan
-            .take_confirmation(now + PRESENT_CONFIRM_DELAY)
-            .expect("confirmation due after the delay");
-        assert_eq!(
-            slots,
-            PresentSlot::Pill.bit() | PresentSlot::Close.bit(),
-            "only transitioned slots are confirmed"
-        );
-        assert!(
-            plan.take_confirmation(now + Duration::from_secs(5))
-                .is_none(),
-            "the pass never repeats"
-        );
     }
 
     #[test]
