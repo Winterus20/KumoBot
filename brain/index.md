@@ -52,17 +52,17 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. **Oturum başında tam m
 
 <!-- BEGIN GENERATED:research -->
 - [research/README.md](research/README.md) — araştırma standardı ve kök docs/ köprüsü; tam harita ve docs listesi orada.
-Toplam 100 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+Toplam 105 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+- [Tur-tabanlı döngü vs sürekli video akışı — ölçülmüş gecikme muhasebesi (2026-12…](research/2026-12-14-turn-based-vs-streaming.md)
+- [Dexter-1 0.8B — System 1 yürütücü, ölçülmüş sonuç (2026-12-14 notu)](research/2026-12-14-dexter-1-08b.md)
+- [Karar katmanı örüntüleri — literatür/ürün taraması (2026-12-14)](research/2026-12-14-karar-katmani-oruntuleri.md)
+- [OpenAI Skydive — mimari çıkarımı ve KumoBot decision teziyle karşılaştırma](research/2026-12-14-skydive-mimarisi.md)
+- [Üretim Ajanlarının Runtime Loop'unda Hız Nereden Geliyor?](research/2026-12-14-uretim-ajan-runtime-hiz.md)
 - [Gemini Decision 1 + KumoBot computer use uygunluğu (2026-12-14 ek not)](research/2026-12-14-gemini-decision-1-uygunluk.md)
 - [Computer use'a decision model (eylem kararı veren küçük/hızlı model veya karar …](research/2026-12-14-computer-use-decision-model-dis.md)
 - [Computer-Use Maliyet Haritası (2026-12-14, kod kanıtlı)](research/2026-12-14-computer-use-decision-model-repo.md)
 - [Ayarlar Paneli — Sağlayıcı Gömme + Panel Cilasası Planı (ONAYLANDI)](research/2026-12-14-ayarlar-paneli-plan.md)
 - [Ayarlar Paneli + Sağlayıcılar Ekranı - Mevcut Durum Haritası](research/2026-12-14-ayarlar-paneli-mevcut-durum.md)
-- [Ayarlar Paneli — En İyi Pratikler (Birincil Kaynak Araştırması)](research/2026-12-14-ayarlar-paneli-en-iyi-pratikler.md)
-- [Sağ Inspector / Detay Paneli — En İyi Pratikler (Birincil Kaynak Araştırması)](research/2026-12-14-sag-panel-en-iyi-pratikler.md)
-- [Sağ panel — mevcut durum envanteri (2026-12-14)](research/2026-12-14-sag-panel-mevcut-durum.md)
-- [MCP klon süreçleri: tembel başlatma + boşta uyutma (idle eviction) - test kalıp…](research/2026-12-14-mcp-klon-test-ve-ornekler.md)
-- [MCP Klon Yaşam Döngüsü Haritası — tembel başlatma + boşta uyutma araştırması](research/2026-12-14-mcp-klon-yasam-dongusu.md)
 <!-- END GENERATED:research -->
 
 ---
