@@ -6,6 +6,7 @@
 
 use serde_json::{json, Value};
 
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct ScreenInfo {
     left: i32,
@@ -21,6 +22,7 @@ struct ScreenInfo {
     scale_factor: f64,
 }
 
+#[cfg(any(windows, test))]
 impl ScreenInfo {
     fn to_json(self) -> Value {
         json!({
@@ -41,6 +43,7 @@ impl ScreenInfo {
 
 /// One summary line per screen plus the coordinate-space note. Pure
 /// formatting, shared by the live enumeration and its tests.
+#[cfg(any(windows, test))]
 fn format_screens_text(screens: &[ScreenInfo]) -> String {
     let mut lines: Vec<String> = screens
         .iter()
@@ -68,6 +71,7 @@ fn format_screens_text(screens: &[ScreenInfo]) -> String {
     lines.join("\n")
 }
 
+#[cfg(any(windows, test))]
 fn screens_envelope(screens: Vec<ScreenInfo>) -> Value {
     let primary_index = screens.iter().position(|s| s.primary).unwrap_or(0);
     let count = screens.len();
