@@ -1364,6 +1364,13 @@ pub(crate) async fn client_worker_loop(
                             }
                         }
                     }
+                    Some(UiCommand::LoadComputerAudit { bot_id, limit }) => {
+                        let result = match api.list_computer_audit(&bot_id, limit).await {
+                            Ok(rows) => Ok(rows),
+                            Err(e) => Err(e.to_string()),
+                        };
+                        let _ = ev_tx.send(ClientEvent::ComputerAuditLoaded { bot_id, result });
+                    }
                 }
             }
         }

@@ -75,6 +75,38 @@ pub struct ComputerFrameBytes {
     pub bytes: Vec<u8>,
 }
 
+/// One durable computer-action audit row (`GET .../computer-audit`).
+///
+/// The wire shape mirrors `kumo_store::ComputerActionAudit` field for field:
+/// every token the gate stored (`permission_level`, `decision`, `reason`,
+/// `risk`, `hard_class`, `profile_kind`) travels verbatim so a surface can
+/// render the decision without a second lookup. A token this client does not
+/// know yet stays visible instead of being dropped on the way.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputerAuditEntry {
+    pub id: String,
+    pub bot_id: String,
+    pub turn_id: String,
+    pub server_id: String,
+    pub tool_name: String,
+    /// Approval mode in force: `ask_all`, `automatic` or `open`.
+    pub permission_level: String,
+    /// `auto_allow`, `asked_approved`, `asked_denied` or `ask_interrupted`.
+    pub decision: String,
+    /// Why the gate decided: `open_mode`, `read_exempt`,
+    /// `automatic_low_risk`, `ask_all_action`, `automatic_high_risk`,
+    /// `hard_class` (or `not_computer_surface`).
+    pub reason: String,
+    /// The model's own claim: `low`, `high` or `none`.
+    pub risk: String,
+    /// Sert sınıf class the tool name carried, when it carried one.
+    pub hard_class: Option<String>,
+    /// `isolated` or `real` browser profile at decision time.
+    pub profile_kind: String,
+    /// RFC3339 UTC stamp the store minted on insert.
+    pub created_at: String,
+}
+
 fn header_u64(get: &impl Fn(&str) -> Option<String>, name: &str) -> u64 {
     get(name)
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -115,6 +147,24 @@ impl KumoApiClient {
             DEFAULT_TIMEOUT,
         )
         .await
+    }
+
+    /// `GET /api/bots/{id}/computer-audit?limit=N` — the bot's newest
+    /// computer-action decisions (newest first). `limit` is sent as asked;
+    /// the server clamps it to `1..=1000`, so an out-of-range value is
+    /// bounded there rather than silently changed here.
+    pub async fn list_computer_audit(
+        &self,
+        bot_id: &str,
+        limit: u32,
+    ) -> Result<Vec<ComputerAuditEntry>, ClientError> {
+        let path = format!(
+            "{}{}",
+            Self::bot_path(bot_id, "/computer-audit"),
+            build_query(&[("limit".to_string(), limit.to_string())])
+        );
+        self.request(Method::GET, &path, None, DEFAULT_TIMEOUT)
+            .await
     }
 
     /// `POST /api/bots/{id}/computer/start` — the only call that may spawn

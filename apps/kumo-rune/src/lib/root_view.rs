@@ -159,13 +159,6 @@ pub(super) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             s, &kit, &theme, win_w, win_h,
         ));
     }
-    // Computer takeover toggle (Faz C §4.1): the one bottom-center
-    // Devral/Ajana-geri-ver button, keyed, no modal. It floats over
-    // the chat pane only while the selected bot's session is live;
-    // the palette (below) still paints above it.
-    if let Some(toggle) = computer_takeover_toggle(s, &theme, win_w, win_h) {
-        root = root.child(toggle);
-    }
     if s.palette_open {
         // Wave 2: the card drops in on `mot::popover()` from 96 % + -8 pt and leaves
         // on its 32 % shorter exit (`mot::pair`), instead of the default crossfade.
@@ -185,214 +178,6 @@ pub(super) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         );
     }
     root.on_key_preview(palette_shortcut)
-}
-
-/// Bottom-center overlay bar geometry (Faz C §4.1/§4.5): a 240×44
-/// bar (188 pt takeover pill + 8 pt gap + 44 pt `✕` stop button)
-/// centered horizontally, floating above the composer. Pure so the
-/// placement is testable without a running view. On a window narrower
-/// than the bar the width shrinks to the window instead of spilling
-/// past the right edge: x centers the *shrunk* width, never negative.
-pub(super) fn takeover_toggle_pos(win_w: f32, win_h: f32) -> (f32, f32, f32) {
-    let w = 240.0_f32.min(win_w.max(0.0));
-    (((win_w - w) / 2.0).max(0.0), (win_h - 84.0).max(0.0), w)
-}
-
-fn computer_action_error_banner(theme: &UiTheme, err: &str, w: f32) -> El {
-    use crate::theme::{radius, ts};
-    rune::el()
-        .key("computer-takeover-error")
-        .w(w)
-        .px(10.0)
-        .py(6.0)
-        .radius(radius::CARD)
-        .fill(theme.overlay)
-        .border(1.0, theme.danger)
-        .shadow(0.0, 8.0, theme.shadow_color())
-        .child(
-            rune::text(err.to_string())
-                .font(ts::CAPTION)
-                .color(theme.danger)
-                .wrap(),
-        )
-}
-
-/// The bottom-center floating bar (Faz C §4.1/§4.5): carries both the
-/// keyed Devral/Ajana-geri-ver pill (or disabled state label while
-/// starting/disconnected) and the paired `✕` stop button, present while
-/// the selected bot's session is live, starting, or disconnected. When
-/// the right panel's İş tab is closed, any action error (`409` or
-/// network error) renders cleanly above the bar using design tokens.
-fn computer_takeover_toggle(s: &AppState, theme: &UiTheme, win_w: f32, win_h: f32) -> Option<El> {
-    use crate::computer_labels::button::takeover_label;
-    use crate::theme::{hit, radius, ts, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH};
-    use rune::el;
-
-    let bot_id = s.selected_bot.as_ref()?;
-    if s.tab != RailTab::Chat {
-        return None;
-    }
-    let panel_showing_card = s.right_panel_open && s.right_panel_tab == 1;
-    // The live-frame overlay carries the same pill bottom-center of
-    // the computer screen while the İş panel shows a fresh frame;
-    // the window pill stands down then so exactly one Devral shows.
-    if panel_showing_card
-        && s.computer_frames.contains_key(bot_id)
-        && !crate::computer_labels::frame_image_closed(
-            s.computer_frame_state(bot_id),
-            s.computer_frame_age_ms(bot_id),
-        )
-    {
-        return None;
-    }
-    let bar_visible = s.computer_overlay_bar_visible(bot_id);
-    let action_error = if !panel_showing_card {
-        s.computer_action_error.get(bot_id).map(String::as_str)
-    } else {
-        None
-    };
-    if !bar_visible && action_error.is_none() {
-        return None;
-    }
-    let (x, y, w) = takeover_toggle_pos(win_w, win_h);
-    if !bar_visible {
-        let err = action_error?;
-        return Some(
-            rune::col()
-                .key("computer-takeover-wrap")
-                .absolute(x, (y + 12.0).max(0.0))
-                .w(w)
-                .child(computer_action_error_banner(theme, err, w)),
-        );
-    }
-    let session = s.computer_session(bot_id)?;
-    // During Starting / Disconnected, Devral stays disabled with its
-    // honest state label while the paired ✕ button remains enabled so
-    // the user can cancel startup or reset a disconnected session.
-    // While a takeover is in flight the pill shows the flight's own
-    // direction and takes no press: a second click can never send a
-    // second Take (the state seam refuses it too).
-    let is_starting = session.state == kumo_proto::ComputerSessionState::Starting;
-    let is_disconnected = session.state == kumo_proto::ComputerSessionState::Disconnected;
-    let pending = s.computer_pending_takeover.get(bot_id).copied();
-    let (label, takeover_disabled) = if is_starting || is_disconnected {
-        (
-            crate::computer_labels::session_state_label(session.state),
-            true,
-        )
-    } else {
-        let l = match pending {
-            Some(action) => crate::computer_labels::pending_takeover_line(action),
-            None => takeover_label(session.holder),
-        };
-        (l, pending.is_some())
-    };
-    let stopping = s.computer_stopping.contains(bot_id);
-    let stop_w = hit::MD.min(w);
-    let pill_w = (w - stop_w - 8.0).max(0.0);
-    let takeover_bot_id = bot_id.clone();
-    let stop_bot_id = bot_id.clone();
-    let mut toggle = el()
-        .key("computer-takeover-toggle")
-        .w(pill_w)
-        .h(hit::MD)
-        .shrink_by(0.0)
-        .role("button")
-        .label(label.to_string())
-        .focusable(true)
-        .radius(radius::CARD)
-        .fill(theme.overlay)
-        .border(1.0, theme.separator)
-        .shadow(0.0, 8.0, theme.shadow_color())
-        .hover(theme.hover_fill)
-        .hover_scale(1.03)
-        .press_scale(0.97)
-        .token_hover_motion(mot::hover(), mot::hover())
-        .token_press_motion(mot::press(), mot::press())
-        .transition(
-            Transition::offset(0.0, 12.0)
-                .combined(Transition::opacity())
-                .springs(mot::pair(mot::popover())),
-        )
-        .disabled(takeover_disabled)
-        .center()
-        .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring);
-    if !takeover_disabled {
-        toggle =
-            toggle.on_press(move |st: &mut AppState| st.toggle_computer_takeover(&takeover_bot_id));
-    }
-    let pill = toggle.child(
-        rune::text(label.to_string())
-            .font(ts::LABEL)
-            .color(theme.text),
-    );
-    let mut stop_btn = el()
-        .key("computer-stop-toggle")
-        .size(stop_w, hit::MD)
-        .shrink_by(0.0)
-        .role("button")
-        .label("Bilgisayar oturumunu durdur")
-        .help("Durdur (Esc)")
-        .focusable(true)
-        .radius(radius::CARD)
-        .fill(theme.overlay)
-        .border(1.0, theme.separator)
-        .shadow(0.0, 8.0, theme.shadow_color())
-        .hover(theme.hover_fill)
-        .hover_scale(1.04)
-        .press_scale(0.96)
-        .token_hover_motion(mot::hover(), mot::hover())
-        .token_press_motion(mot::press(), mot::press())
-        .transition(
-            Transition::offset(0.0, 12.0)
-                .combined(Transition::opacity())
-                .springs(mot::pair(mot::popover())),
-        )
-        .disabled(stopping)
-        .center()
-        .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring);
-    if !stopping {
-        stop_btn =
-            stop_btn.on_press(move |st: &mut AppState| st.stop_computer_session(&stop_bot_id));
-    }
-    let stop_btn = stop_btn.child(
-        rune::text("✕".to_string())
-            .font(ts::LABEL)
-            .color(theme.text),
-    );
-    let wrap_y = if action_error.is_some() {
-        (y - 36.0).max(0.0)
-    } else {
-        y
-    };
-    let mut col_wrap = rune::col()
-        .key("computer-takeover-wrap")
-        .absolute(x, wrap_y)
-        .w(w)
-        .gap(4.0);
-    if let Some(err) = action_error {
-        col_wrap = col_wrap.child(computer_action_error_banner(theme, err, w));
-    }
-    // The Esc hint rides under the bar too: Durdur's shortcut is only
-    // discoverable where the session is actually being driven.
-    Some(
-        col_wrap
-            .child(
-                rune::row()
-                    .w(w)
-                    .gap(8.0)
-                    .center_y()
-                    .child(pill)
-                    .child(stop_btn),
-            )
-            .child(
-                el().key("computer-takeover-esc-hint").w(w).center().child(
-                    rune::text(crate::computer_labels::button::STOP_ESC_HINT.to_string())
-                        .font(ts::CAPTION)
-                        .color(theme.text_secondary),
-                ),
-            ),
-    )
 }
 
 /// Ctrl+K, Ctrl+/, Ctrl+1-9, Alt+Up/Down and Escape for the command
@@ -464,63 +249,17 @@ pub(super) fn palette_shortcut(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
         s.palette_open = false;
         return true;
     }
-    if matches!(ev.key, Key::Escape) && s.tab == RailTab::Chat && !tx.text_focused() {
-        // Durdur (Faz C §4.5): Esc stops the selected bot's computer
-        // session — only here, where keys already mean "this window
-        // has focus" (on_key_preview / AppSpec::on_key never fire for
-        // another app's window), and only on the Chat tab (the guard
-        // above): on Providers/Settings/etc. Esc keeps its own tab
-        // meaning and never stops a session behind another screen.
-        // Menus and the palette above keep their Esc priority; there
-        // is no global shortcut.
-        //
-        // The text-focus guard is load-bearing (Rune dispatch,
-        // crates/rune/src/runtime/input/focus/keys.rs `element_key_preview`
-        // + el/focus.rs `on_key_preview`): the root preview runs
-        // outermost-first for focused text fields too, *before* the
-        // field's own handlers and text editing. Without the guard,
-        // Esc inside the composer (or any search/settings field)
-        // would stop the session instead of doing the field's job —
-        // the preview consumes the key before the field ever sees it.
-        if let Some(bot_id) = s.selected_bot.clone() {
-            if s.computer_session_stoppable(&bot_id) {
-                s.stop_computer_session(&bot_id);
-                return true;
-            }
-        }
-    }
     false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune::{Cx, Env, Key, KeyEvent, Runtime, Tx};
-
-    #[test]
-    fn takeover_toggle_is_bottom_center_on_a_normal_window() {
-        let (x, y, w) = takeover_toggle_pos(1280.0, 800.0);
-        assert_eq!(x, (1280.0 - 240.0) / 2.0, "horizontally centered");
-        assert_eq!(y, 800.0 - 84.0, "bottom-anchored above the composer");
-        assert_eq!(w, 240.0, "the full bar width on a normal window");
-    }
-
-    #[test]
-    fn takeover_toggle_clamps_inside_tiny_windows() {
-        let (x, y, w) = takeover_toggle_pos(120.0, 60.0);
-        assert_eq!((x, y), (0.0, 0.0), "never negative off-window");
-        assert_eq!(w, 120.0, "the bar shrinks to the window width");
-        assert!(x + w <= 120.0, "no spill past the right edge");
-        for win_w in [0.0, 80.0, 187.0, 188.0, 239.0, 240.0, 241.0] {
-            let (x, _, w) = takeover_toggle_pos(win_w, 800.0);
-            assert!(x >= 0.0 && x + w <= win_w.max(0.0), "win {win_w}: {x}+{w}");
-        }
-    }
+    use rune::{Key, KeyEvent, Tx};
 
     /// Contract-shaped session for the Esc tests (same JSON-through
     /// fixture as state/computer.rs, so a C2 field addition cannot
-    /// break it). No bot profile is needed: the stop gate reads the
-    /// session map and the selection only.
+    /// break it).
     fn dto(bot_id: &str, state: &str, holder: &str) -> kumo_proto::ComputerSessionDto {
         serde_json::from_value(serde_json::json!({
             "bot_id": bot_id,
@@ -544,7 +283,7 @@ mod tests {
         .expect("contract-shaped session DTO parses")
     }
 
-    fn stoppable_state() -> AppState {
+    fn live_session() -> AppState {
         let mut s = AppState::new();
         s.selected_bot = Some("bot-1".to_string());
         s.apply_computer_session(dto("bot-1", "bot_driving", "bot"));
@@ -558,30 +297,9 @@ mod tests {
     }
 
     #[test]
-    fn esc_stops_the_session_when_no_surface_is_open() {
-        let mut s = stoppable_state();
-        assert!(esc(&mut s), "the stop consumes the key");
-        assert!(
-            s.computer_stopping.contains("bot-1"),
-            "stop_computer_session fired (stopping marked)"
-        );
-    }
-
-    #[test]
-    fn esc_off_the_chat_tab_never_stops_the_session() {
-        let mut s = stoppable_state();
-        s.tab = RailTab::Providers;
-        assert!(!esc(&mut s), "Esc belongs to the Providers tab there");
-        assert!(
-            !s.computer_stopping.contains("bot-1"),
-            "no stop fired off the Chat tab"
-        );
-    }
-
-    #[test]
-    fn esc_closes_open_surfaces_instead_of_stopping() {
-        // Context menu open: Esc closes it; the session keeps running.
-        let mut s = stoppable_state();
+    fn esc_closes_the_surfaces_that_own_it() {
+        // Context menu open: Esc closes it.
+        let mut s = live_session();
         s.bot_context_menu = Some(crate::state::BotContextMenu {
             bot_id: "bot-1".to_string(),
             x: 10.0,
@@ -589,306 +307,36 @@ mod tests {
         });
         assert!(esc(&mut s));
         assert!(s.bot_context_menu.is_none(), "the menu took the Esc");
-        assert!(!s.computer_stopping.contains("bot-1"), "no stop fired");
 
         // Header model menu open: same priority.
-        let mut s = stoppable_state();
+        let mut s = live_session();
         s.header_model_menu_open = true;
         assert!(esc(&mut s));
         assert!(!s.header_model_menu_open, "the header menu took the Esc");
-        assert!(!s.computer_stopping.contains("bot-1"), "no stop fired");
 
         // Palette open: same priority.
-        let mut s = stoppable_state();
+        let mut s = live_session();
         s.palette_open = true;
         assert!(esc(&mut s));
         assert!(!s.palette_open, "the palette took the Esc");
-        assert!(!s.computer_stopping.contains("bot-1"), "no stop fired");
     }
 
-    /// The toggle on its own: the view tree the Runtime lays out is
-    /// exactly the toggle fn, so the test counts what a user gets —
-    /// one keyed pill, whose press really toggles, once.
-    fn toggle_only_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
-        let theme = UiTheme::new(s.theme_pref.is_dark(cx.system_dark()));
-        let (win_w, win_h) = cx.window_size();
-        computer_takeover_toggle(s, &theme, win_w, win_h).unwrap_or_else(rune::el)
-    }
-
+    /// The window no longer owns a Durdur shortcut: stopping a computer
+    /// session is the desktop overlay's control surface, whose hardware
+    /// `Esc` handler takes control back system-wide. A second in-app
+    /// binding on the same key would fire against the same session from
+    /// a different window state, so Esc here must stay a no-op.
     #[test]
-    fn takeover_toggle_is_a_single_keyed_button_that_toggles_once() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut state = stoppable_state();
-        state.cmd_tx = Some(tx);
-        let mut rt = Runtime::new(
-            state,
-            toggle_only_view,
-            (1280.0, 800.0),
-            Env::new(true, 1.0),
-        );
-        rt.frame(1.0 / 60.0);
-        let toggles: Vec<_> = rt
-            .elements()
-            .into_iter()
-            .filter(|e| e.key.as_deref() == Some("computer-takeover-toggle"))
-            .collect();
-        assert_eq!(toggles.len(), 1, "exactly one toggle in the tree");
-        assert_eq!(toggles[0].label.as_deref(), Some("Devral"));
-        let rect = toggles[0].rect;
-        let centre = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
-        let click = |rt: &mut Runtime<AppState>| {
-            rt.pointer_move(centre.0, centre.1);
-            rt.pointer_down(centre.0, centre.1);
-            rt.pointer_up(centre.0, centre.1);
-            rt.frame(1.0 / 60.0);
-        };
-        click(&mut rt);
-        assert_eq!(
-            rt.state.computer_pending_takeover.get("bot-1"),
-            Some(&kumo_proto::ComputerTakeoverAction::Take),
-            "the press toggled"
-        );
-        // In flight the pill shows the flight and refuses the press.
-        let flying: Vec<_> = rt
-            .elements()
-            .into_iter()
-            .filter(|e| e.key.as_deref() == Some("computer-takeover-toggle"))
-            .collect();
-        assert_eq!(flying.len(), 1, "still one toggle while pending");
-        assert_eq!(flying[0].label.as_deref(), Some("Devralınıyor…"));
-        click(&mut rt);
-        let mut takeovers = 0;
-        while let Ok(cmd) = rx.try_recv() {
-            if matches!(cmd, crate::state::UiCommand::ComputerTakeover { .. }) {
-                takeovers += 1;
-            }
-        }
-        assert_eq!(takeovers, 1, "the pending press sent no second Take");
-    }
-
-    #[test]
-    fn stop_toggle_renders_beside_takeover_and_stops_once() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut state = stoppable_state();
-        state.cmd_tx = Some(tx);
-        let mut rt = Runtime::new(
-            state,
-            toggle_only_view,
-            (1280.0, 800.0),
-            Env::new(true, 1.0),
-        );
-        rt.frame(1.0 / 60.0);
-        let toggles: Vec<_> = rt
-            .elements()
-            .into_iter()
-            .filter(|e| e.key.as_deref() == Some("computer-takeover-toggle"))
-            .collect();
-        let stops: Vec<_> = rt
-            .elements()
-            .into_iter()
-            .filter(|e| e.key.as_deref() == Some("computer-stop-toggle"))
-            .collect();
-        assert_eq!(toggles.len(), 1, "takeover pill renders");
-        assert_eq!(stops.len(), 1, "exactly one stop toggle in the tree");
-        assert_eq!(
-            stops[0].label.as_deref(),
-            Some("Bilgisayar oturumunu durdur")
-        );
+    fn in_app_esc_never_stops_a_live_computer_session() {
+        let mut s = live_session();
+        assert!(s.computer_session_stoppable("bot-1"), "really stoppable");
+        assert!(!esc(&mut s), "Esc is not consumed for a computer session");
         assert!(
-            stops[0].rect[0] >= toggles[0].rect[0] + toggles[0].rect[2],
-            "stop button sits beside the takeover pill"
+            s.computer_stopping.is_empty(),
+            "no stop fired from the app (the overlay owns Durdur)"
         );
-        let rect = stops[0].rect;
-        let centre = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
-        let click = |rt: &mut Runtime<AppState>| {
-            rt.pointer_move(centre.0, centre.1);
-            rt.pointer_down(centre.0, centre.1);
-            rt.pointer_up(centre.0, centre.1);
-            rt.frame(1.0 / 60.0);
-        };
-        click(&mut rt);
-        assert!(
-            rt.state.computer_stopping.contains("bot-1"),
-            "stopping marked after stop press"
-        );
-        let mut stops_sent = 0;
-        while let Ok(cmd) = rx.try_recv() {
-            if let crate::state::UiCommand::StopComputerSession { bot_id, .. } = cmd {
-                assert_eq!(bot_id, "bot-1");
-                stops_sent += 1;
-            }
-        }
-        assert_eq!(stops_sent, 1, "first click sends one StopComputerSession");
-        click(&mut rt);
-        let mut second_stops = 0;
-        while let Ok(cmd) = rx.try_recv() {
-            if matches!(cmd, crate::state::UiCommand::StopComputerSession { .. }) {
-                second_stops += 1;
-            }
-        }
-        assert_eq!(
-            second_stops, 0,
-            "while stopping, a second click refuses to send another stop"
-        );
-    }
-
-    #[test]
-    fn background_loading_never_disables_stop_or_blocks_esc() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut state = stoppable_state();
-        state.cmd_tx = Some(tx);
-        state.computer_loading.insert("bot-1".to_string());
-        let mut rt = Runtime::new(
-            state,
-            toggle_only_view,
-            (1280.0, 800.0),
-            Env::new(true, 1.0),
-        );
-        rt.frame(1.0 / 60.0);
-        let stops: Vec<_> = rt
-            .elements()
-            .into_iter()
-            .filter(|e| e.key.as_deref() == Some("computer-stop-toggle"))
-            .collect();
-        assert_eq!(stops.len(), 1);
-        let rect = stops[0].rect;
-        let centre = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
-        rt.pointer_move(centre.0, centre.1);
-        rt.pointer_down(centre.0, centre.1);
-        rt.pointer_up(centre.0, centre.1);
-        rt.frame(1.0 / 60.0);
-        assert!(
-            rt.state.computer_stopping.contains("bot-1"),
-            "2s GET poll loading must not disable the ✕ stop button"
-        );
-
-        let mut esc_state = stoppable_state();
-        esc_state.computer_loading.insert("bot-1".to_string());
-        assert!(esc(&mut esc_state), "Esc must still stop while GET loading");
-        assert!(esc_state.computer_stopping.contains("bot-1"));
-
-        let mut stops_sent = 0;
-        while let Ok(cmd) = rx.try_recv() {
-            if matches!(cmd, crate::state::UiCommand::StopComputerSession { .. }) {
-                stops_sent += 1;
-            }
-        }
-        assert_eq!(stops_sent, 1);
-    }
-
-    #[test]
-    fn disconnected_session_shows_disabled_pill_and_enabled_stop() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut state = AppState::new();
-        state.cmd_tx = Some(tx);
-        state.selected_bot = Some("bot-1".to_string());
-        state.apply_computer_session(dto("bot-1", "disconnected", "bot"));
-        let mut rt = Runtime::new(
-            state,
-            toggle_only_view,
-            (1280.0, 800.0),
-            Env::new(true, 1.0),
-        );
-        rt.frame(1.0 / 60.0);
-        let toggles: Vec<_> = rt
-            .elements()
-            .into_iter()
-            .filter(|e| e.key.as_deref() == Some("computer-takeover-toggle"))
-            .collect();
-        let stops: Vec<_> = rt
-            .elements()
-            .into_iter()
-            .filter(|e| e.key.as_deref() == Some("computer-stop-toggle"))
-            .collect();
-        assert_eq!(toggles.len(), 1);
-        assert_eq!(toggles[0].label.as_deref(), Some("Bağlantı koptu"));
-        let pill_rect = toggles[0].rect;
-        let pill_centre = (
-            pill_rect[0] + pill_rect[2] / 2.0,
-            pill_rect[1] + pill_rect[3] / 2.0,
-        );
-        rt.pointer_move(pill_centre.0, pill_centre.1);
-        rt.pointer_down(pill_centre.0, pill_centre.1);
-        rt.pointer_up(pill_centre.0, pill_centre.1);
-        rt.frame(1.0 / 60.0);
-        assert!(
-            rt.state.computer_pending_takeover.is_empty(),
-            "disconnected pill must ignore clicks"
-        );
-
-        assert_eq!(stops.len(), 1);
-        let stop_rect = stops[0].rect;
-        let stop_centre = (
-            stop_rect[0] + stop_rect[2] / 2.0,
-            stop_rect[1] + stop_rect[3] / 2.0,
-        );
-        rt.pointer_move(stop_centre.0, stop_centre.1);
-        rt.pointer_down(stop_centre.0, stop_centre.1);
-        rt.pointer_up(stop_centre.0, stop_centre.1);
-        rt.frame(1.0 / 60.0);
-        assert!(
-            rt.state.computer_stopping.contains("bot-1"),
-            "disconnected stop button remains clickable"
-        );
-        let (mut takeovers, mut stops_sent) = (0, 0);
-        while let Ok(cmd) = rx.try_recv() {
-            match cmd {
-                crate::state::UiCommand::ComputerTakeover { .. } => takeovers += 1,
-                crate::state::UiCommand::StopComputerSession { .. } => stops_sent += 1,
-                _ => {}
-            }
-        }
-        assert_eq!(takeovers, 0);
-        assert_eq!(stops_sent, 1);
-    }
-
-    #[test]
-    fn action_error_renders_on_bottom_bar_only_when_right_panel_closed() {
-        let mut state = stoppable_state();
-        state
-            .computer_action_error
-            .insert("bot-1".to_string(), "Sürücü bulunamadı".to_string());
-        let mut rt = Runtime::new(
-            state,
-            toggle_only_view,
-            (1280.0, 800.0),
-            Env::new(true, 1.0),
-        );
-        rt.frame(1.0 / 60.0);
-        let errs: Vec<_> = rt
-            .elements()
-            .into_iter()
-            .filter(|e| e.key.as_deref() == Some("computer-takeover-error"))
-            .collect();
-        assert_eq!(
-            errs.len(),
-            1,
-            "error banner renders when İş panel is closed"
-        );
-        assert!(
-            errs[0].rect[2] <= 240.0 + 0.5,
-            "error banner keeps explicit bounded width"
-        );
-
-        // When İş tab is open, computer_card shows the error so the bottom bar hides its duplicate.
-        let mut open_state = stoppable_state();
-        open_state
-            .computer_action_error
-            .insert("bot-1".to_string(), "Sürücü bulunamadı".to_string());
-        open_state.right_panel_open = true;
-        open_state.right_panel_tab = 1;
-        let mut rt_open = Runtime::new(
-            open_state,
-            toggle_only_view,
-            (1280.0, 800.0),
-            Env::new(true, 1.0),
-        );
-        rt_open.frame(1.0 / 60.0);
-        let errs_open: Vec<_> = rt_open
-            .elements()
-            .into_iter()
-            .filter(|e| e.key.as_deref() == Some("computer-takeover-error") && !e.exiting)
-            .collect();
-        assert!(errs_open.is_empty());
+        s.tab = RailTab::Providers;
+        assert!(!esc(&mut s), "Esc stays with the Providers tab");
+        assert!(s.computer_stopping.is_empty());
     }
 }

@@ -2,6 +2,7 @@
 //! and official Rust `copilot-sdk` runner.
 
 pub mod acp;
+pub(crate) mod audit;
 pub mod codex_appserver;
 pub mod copilot;
 pub mod manager;

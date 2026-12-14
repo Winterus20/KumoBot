@@ -804,6 +804,25 @@ impl AppState {
             ClientEvent::ComputerFrameFailed { bot_id, .. } => {
                 self.note_computer_frame_failed(&bot_id);
             }
+            ClientEvent::ComputerAuditLoaded { bot_id, result } => {
+                // An answer for a bot the list no longer shows is stale
+                // (the user switched bots before it landed): dropped whole,
+                // including its loading flag, so the newer request keeps
+                // owning the panel.
+                if self.computer_audit_bot.as_deref() != Some(bot_id.as_str()) {
+                    return;
+                }
+                self.computer_audit_loading = false;
+                match result {
+                    Ok(rows) => {
+                        self.computer_audit = rows;
+                        self.computer_audit_error = None;
+                    }
+                    Err(e) => {
+                        self.computer_audit_error = Some(e);
+                    }
+                }
+            }
             ClientEvent::ArchivedBotDeleted { bot_id } => {
                 self.archived_bots.retain(|b| b.id != bot_id);
                 if self.archived_delete_confirm.as_deref() == Some(bot_id.as_str()) {

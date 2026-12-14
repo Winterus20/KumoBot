@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use kumo_proto::{
-    computer_surface_allowed, computer_surface_forbidden_tool, is_model_surface_tool_allowed,
-    ComputerConfig, McpServerConfig, McpServerStatus, McpServerSummary, McpToolInfo,
-    MCP_NONASCII_SEGMENT_MARKER,
+    computer_surface_allowed, computer_surface_forbidden_tool, is_model_hidden_computer_tool,
+    is_model_visible_computer_tool, ComputerConfig, McpServerConfig, McpServerStatus,
+    McpServerSummary, McpToolInfo, MCP_NONASCII_SEGMENT_MARKER,
 };
 use serde_json::Value;
 use tokio::sync::RwLock;
@@ -23,15 +23,22 @@ use kumo_provider::{ChatToolDef, ExternalToolProvider};
 
 use super::client::{call_output_from_result, McpClient};
 use super::computer_middleware::{
-    augment_computer_tool_schema, execute_computer_tool, synthetic_batch_actions_mcp_info,
+    augment_browser_tool_schema, augment_computer_tool_schema, execute_computer_tool,
+    synthetic_batch_actions_mcp_info, synthetic_list_screens_mcp_info,
     synthetic_scroll_into_view_mcp_info, synthetic_wait_for_change_mcp_info,
-    ComputerMiddlewareState, RawDriverInvoker,
+    synthetic_wait_for_window_mcp_info, ComputerMiddlewareState, RawDriverInvoker,
 };
 use super::{McpError, McpResult};
 
 /// Optional holder-check callback wired by `kumod` (`(bot_id, tool_name) -> Option<refusal>`)
 /// so native `batch_actions` / `scroll` repeat loops abort immediately on user takeover.
 pub type ComputerHolderGuard = Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
+
+/// Optional step-caption sink wired by `kumod` (`(bot_id, caption) -> ()`)
+/// so native single/batch computer calls narrate beside the agent cursor.
+/// An empty caption finishes the narration (see
+/// [`RawDriverInvoker::note_caption`]).
+pub type ComputerCaptionSink = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const COMPUTER_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -101,7 +108,13 @@ impl McpRegistry {
                     .insert(fqn, (server_id.clone(), tool.name.clone()));
             }
             if server_id.starts_with("computer-") {
-                for synthetic in ["batch_actions", "wait_for_change", "scroll_into_view"] {
+                for synthetic in [
+                    "batch_actions",
+                    "wait_for_change",
+                    "scroll_into_view",
+                    "wait_for_window",
+                    "list_screens",
+                ] {
                     let fqn = format_mcp_tool_name(server_id, synthetic);
                     self.tool_index
                         .insert(fqn, (server_id.clone(), synthetic.to_string()));
@@ -119,6 +132,7 @@ pub struct McpManager {
     computer_middleware:
         Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<ComputerMiddlewareState>>>>>,
     computer_holder_guard: Arc<std::sync::RwLock<Option<ComputerHolderGuard>>>,
+    computer_caption_sink: Arc<std::sync::RwLock<Option<ComputerCaptionSink>>>,
 }
 
 impl std::fmt::Debug for McpManager {
@@ -146,6 +160,7 @@ impl McpManager {
             request_timeout,
             computer_middleware: Arc::new(std::sync::Mutex::new(HashMap::new())),
             computer_holder_guard: Arc::new(std::sync::RwLock::new(None)),
+            computer_caption_sink: Arc::new(std::sync::RwLock::new(None)),
         }
     }
 
@@ -154,6 +169,15 @@ impl McpManager {
     pub fn set_computer_holder_guard(&self, guard: ComputerHolderGuard) {
         if let Ok(mut slot) = self.computer_holder_guard.write() {
             *slot = Some(guard);
+        }
+    }
+
+    /// Wire an optional step-caption sink used by the computer middleware
+    /// (`(bot_id, caption) -> ()`); an empty caption finishes the
+    /// narration.
+    pub fn set_computer_caption_sink(&self, sink: ComputerCaptionSink) {
+        if let Ok(mut slot) = self.computer_caption_sink.write() {
+            *slot = Some(sink);
         }
     }
 
@@ -405,18 +429,33 @@ impl McpManager {
             if server.status != McpServerStatus::Connected {
                 continue;
             }
+            // Every computer-surface server is augmented, not only the
+            // `computer-` driver: a `browser-` (Playwright clone) action is
+            // gated by the same approval modes, so the native turn path has
+            // to advertise the same `risk` claim the relay does — otherwise
+            // the model using this path could never learn the argument.
+            let is_computer_surface = is_computer_surface_server(server_id);
             let is_computer_driver = server_id.starts_with("computer-");
             for tool in &server.tools {
                 let fqn = format_mcp_tool_name(server_id, &tool.name);
                 let mut input_schema = tool.input_schema.clone();
-                let desc_opt = if is_computer_driver {
+                let desc_opt = if !is_computer_surface {
+                    tool.description.clone()
+                } else if is_computer_driver {
                     augment_computer_tool_schema(
                         &tool.name,
                         tool.description.as_deref(),
                         &mut input_schema,
                     )
                 } else {
-                    tool.description.clone()
+                    // A `browser-` surface gets the approval claim only:
+                    // its tool set is Playwright's, not KumoBot's, so no
+                    // driver-only parameter and no synthetic tool is added.
+                    augment_browser_tool_schema(
+                        &tool.name,
+                        tool.description.as_deref(),
+                        &mut input_schema,
+                    )
                 };
                 let description = match desc_opt {
                     Some(desc) if !desc.trim().is_empty() => {
@@ -435,6 +474,8 @@ impl McpManager {
                     synthetic_batch_actions_mcp_info(server_id),
                     synthetic_wait_for_change_mcp_info(server_id),
                     synthetic_scroll_into_view_mcp_info(server_id),
+                    synthetic_wait_for_window_mcp_info(server_id),
+                    synthetic_list_screens_mcp_info(server_id),
                 ] {
                     let fqn = format_mcp_tool_name(server_id, &info.name);
                     let description = match &info.description {
@@ -498,9 +539,10 @@ impl McpManager {
     ///
     /// - On a computer-surface server (`browser-`/`computer-`), a forbidden
     ///   code-exec name or an unverifiable (non-ASCII/control) name is refused.
-    /// - On a `computer-` server, anything outside the model-surface
-    ///   allowlist is refused (default-deny; `browser-` servers are not
-    ///   squeezed through the driver allowlist).
+    /// - On a `computer-` server, anything outside the model-visible surface
+    ///   ([`is_model_visible_computer_tool`]: allowlist minus the withheld
+    ///   operating/diagnostic mask) is refused (default-deny; `browser-`
+    ///   servers are not squeezed through the driver allowlist).
     ///
     /// The unverifiable check runs on BOTH strings it can legitimately
     /// appear in (F1): the raw server-side name carries the non-ASCII or
@@ -514,30 +556,55 @@ impl McpManager {
         if !is_computer_surface_server(server_id) {
             return Ok(());
         }
-        let refused = |message: String| McpError::ToolExecution {
-            server_id: server_id.to_string(),
-            tool_name: raw_name.to_string(),
-            message,
-        };
+        if let Some(message) = Self::computer_safety_refusal(raw_name, tool_fqn) {
+            return Err(McpError::ToolExecution {
+                server_id: server_id.to_string(),
+                tool_name: raw_name.to_string(),
+                message,
+            });
+        }
+        if server_id.starts_with("computer-") && is_model_hidden_computer_tool(raw_name) {
+            return Err(McpError::ToolExecution {
+                server_id: server_id.to_string(),
+                tool_name: raw_name.to_string(),
+                message: format!(
+                    "tool '{raw_name}' is not exposed to the model surface \
+                     (withheld driver-internal operating/diagnostic tool)"
+                ),
+            });
+        }
+        if !is_model_visible_computer_tool(server_id, raw_name) {
+            return Err(McpError::ToolExecution {
+                server_id: server_id.to_string(),
+                tool_name: raw_name.to_string(),
+                message: format!("tool '{raw_name}' is not exposed to the model surface"),
+            });
+        }
+        Ok(())
+    }
+
+    /// The safety half of the surface gate — unverifiable name, forbidden
+    /// code-exec class — shared by the model gate above and the internal
+    /// (non-model) door below.
+    ///
+    /// Visibility is deliberately **not** part of it: withholding a tool from
+    /// the model is a selection decision, while these two classes are
+    /// unsafe to run at all.
+    fn computer_safety_refusal(raw_name: &str, tool_fqn: &str) -> Option<String> {
         if raw_name.chars().any(|c| !c.is_ascii() || c.is_control())
             || tool_fqn.contains(MCP_NONASCII_SEGMENT_MARKER)
         {
-            return Err(refused(format!(
-                "tool '{raw_name}' is not exposed for computer use \
+            return Some(format!(
+                "tool '{raw_name}' is not exposed to the model surface \
                  (unverifiable non-ASCII tool name)"
-            )));
+            ));
         }
         if let Some(reason) = computer_surface_forbidden_tool(raw_name) {
-            return Err(refused(format!(
-                "tool '{raw_name}' is not exposed for computer use: {reason}"
-            )));
+            return Some(format!(
+                "tool '{raw_name}' is not exposed to the model surface: {reason}"
+            ));
         }
-        if !is_model_surface_tool_allowed(server_id, raw_name) {
-            return Err(refused(format!(
-                "tool '{raw_name}' is not exposed for computer use"
-            )));
-        }
-        Ok(())
+        None
     }
 
     /// Direct raw driver call for passive UI frame capture (`capture_frame`).
@@ -590,6 +657,98 @@ impl McpManager {
         }
     }
 
+    /// Internal (non-model) driver call for KumoBot's own diagnostics — the
+    /// registration readiness probe in particular
+    /// (`computer_registration::ensure_computer_clone_with_config`).
+    ///
+    /// Why a separate door exists: the probe is a `get_screen_size` call, and
+    /// that tool is withheld from the model surface
+    /// ([`kumo_proto::MODEL_HIDDEN_COMPUTER_TOOLS`]). The model gate
+    /// ([`Self::computer_surface_gate`]) therefore refuses it by design, while
+    /// the probe must keep proving that the driver answers — a healthy driver
+    /// is not less healthy for losing a model-facing tool.
+    ///
+    /// The door is deliberately narrow:
+    ///
+    /// - `computer-` servers only: no `browser-` or general server is reachable
+    ///   through it, so it can never become a general gate bypass;
+    /// - the safety floor ([`Self::computer_safety_refusal`]) still runs — a
+    ///   forbidden code-exec class name or an unverifiable (non-ASCII/control)
+    ///   name is refused exactly as on the model path;
+    /// - the tool index is not consulted and the name is not advertised, so the
+    ///   model cannot spell its way here (a call arrives as an exposed name,
+    ///   and this function takes a raw driver name plus a server id);
+    /// - the computer middleware is bypassed, like [`Self::call_computer_frame_raw`]:
+    ///   a diagnostic read must not mutate agent snapshots, revisions or the
+    ///   pending-approval state.
+    ///
+    /// Transport and process failures isolate the server exactly like the
+    /// model path; a tool-level `isError` result comes back as `Ok` output with
+    /// `is_error` set, so the caller can tell "driver answered with an error"
+    /// from "driver never answered".
+    pub async fn call_computer_internal_tool(
+        &self,
+        server_id: &str,
+        tool_name: &str,
+        args: Value,
+    ) -> McpResult<crate::client::McpCallOutput> {
+        if !server_id.starts_with("computer-") {
+            return Err(McpError::ToolExecution {
+                server_id: server_id.to_string(),
+                tool_name: tool_name.to_string(),
+                message: format!(
+                    "internal computer diagnostics are only available on a `computer-` server \
+                     (got '{server_id}')"
+                ),
+            });
+        }
+        let fqn = format_mcp_tool_name(server_id, tool_name);
+        if let Some(message) = Self::computer_safety_refusal(tool_name, &fqn) {
+            return Err(McpError::ToolExecution {
+                server_id: server_id.to_string(),
+                tool_name: tool_name.to_string(),
+                message,
+            });
+        }
+        let client = {
+            let reg = self.inner.read().await;
+            let server = reg
+                .servers
+                .get(server_id)
+                .ok_or_else(|| McpError::ServerNotFound(server_id.to_string()))?;
+            if server.status != McpServerStatus::Connected {
+                return Err(McpError::ServerUnavailable {
+                    server_id: server_id.to_string(),
+                    status: server.status,
+                });
+            }
+            server
+                .scope
+                .as_ref()
+                .map(|s| s.client().clone())
+                .ok_or_else(|| McpError::ServerUnavailable {
+                    server_id: server_id.to_string(),
+                    status: server.status,
+                })?
+        };
+        match client.call_tool(tool_name, args).await {
+            Ok(output) => Ok(output),
+            Err(
+                err @ (McpError::ProcessExited { .. } | McpError::Timeout { .. } | McpError::Io(_)),
+            ) => {
+                warn!(
+                    server_id = %server_id,
+                    tool_name = %tool_name,
+                    error = %err,
+                    "MCP server failed during an internal computer diagnostic; isolating server"
+                );
+                let _ = self.mark_server_error(server_id, err.to_string()).await;
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Invoke an MCP tool and keep the full payload (images + structured
     /// content). Transport/process failures isolate the server exactly like
     /// [`Self::call_tool`]; a tool-level `isError` result is returned as
@@ -619,10 +778,16 @@ impl McpManager {
                 .read()
                 .ok()
                 .and_then(|g| g.clone());
+            let caption_sink = self
+                .computer_caption_sink
+                .read()
+                .ok()
+                .and_then(|s| s.clone());
             let mut invoker = McpClientInvoker {
                 client: &client,
                 bot_id: bot_id.as_deref(),
                 holder_guard: holder_guard.as_ref(),
+                caption_sink: caption_sink.as_ref(),
                 last_error: None,
             };
             match execute_computer_tool(&mut mw, &mut invoker, &raw_name, args, false).await {
@@ -748,6 +913,7 @@ struct McpClientInvoker<'a> {
     client: &'a McpClient,
     bot_id: Option<&'a str>,
     holder_guard: Option<&'a ComputerHolderGuard>,
+    caption_sink: Option<&'a ComputerCaptionSink>,
     last_error: Option<McpError>,
 }
 
@@ -769,6 +935,13 @@ impl RawDriverInvoker for McpClientInvoker<'_> {
             return None;
         };
         guard(bot_id, tool_name)
+    }
+
+    fn note_caption(&self, caption: &str) {
+        let (Some(bot_id), Some(sink)) = (self.bot_id, self.caption_sink) else {
+            return;
+        };
+        sink(bot_id, caption);
     }
 }
 
@@ -1062,16 +1235,106 @@ rl.on("line", (line) => {
 });
 "#;
 
+    /// Driver stub whose `get_window_state` ships the bare
+    /// `{"type": "object"}` schema the bundled 0.73.7 shim really
+    /// advertises (probed live over stdio `tools/list`), so the native
+    /// surface has to create the KumoBot-only params from nothing.
+    const GWS_MOCK_JS: &str = r#"
+const readline = require("readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  const reply = (id, result) =>
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
+  if (msg.method === "initialize") {
+    reply(msg.id, { protocolVersion: "2024-11-05", capabilities: { tools: {} },
+      serverInfo: { name: "gws-mock", version: "0.73.7" } });
+  } else if (msg.method === "tools/list") {
+    reply(msg.id, { tools: [
+      { name: "get_window_state", description: "Walk", inputSchema: { type: "object" } },
+      { name: "click", description: "ok", inputSchema: { type: "object" } },
+    ] });
+  } else if (msg.method === "tools/call") {
+    reply(msg.id, { content: [{ type: "text", text: "ok" }], isError: false });
+  }
+});
+"#;
+
     fn node_mock(id: &str) -> McpServerConfig {
+        node_mock_with(id, IMAGE_MOCK_JS)
+    }
+
+    /// Driver stub that advertises the withheld diagnostic tools exactly like
+    /// the real pinned shim does (the driver's 63-tool surface is unchanged by
+    /// the model-visibility mask), so the manager's routing index really holds
+    /// `get_screen_size` and the gate — not the index — is what refuses it.
+    const HIDDEN_TOOLS_MOCK_JS: &str = r#"
+const readline = require("readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  const reply = (id, result) =>
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
+  if (msg.method === "initialize") {
+    reply(msg.id, { protocolVersion: "2024-11-05", capabilities: { tools: {} },
+      serverInfo: { name: "hidden-mock", version: "0.73.7" } });
+  } else if (msg.method === "tools/list") {
+    reply(msg.id, { tools: [
+      { name: "get_window_state", description: "Walk", inputSchema: { type: "object" } },
+      { name: "click", description: "ok", inputSchema: { type: "object" } },
+      { name: "get_screen_size", description: "size", inputSchema: { type: "object" } },
+      { name: "health_report", description: "health", inputSchema: { type: "object" } },
+      { name: "start_session", description: "session", inputSchema: { type: "object" } },
+    ] });
+  } else if (msg.method === "tools/call") {
+    reply(msg.id, { content: [{ type: "text", text: "called:" + msg.params.name }],
+      isError: false });
+  }
+});
+"#;
+
+    fn node_mock_with(id: &str, script: &str) -> McpServerConfig {
         McpServerConfig {
             id: id.into(),
             name: format!("mock-{id}"),
             command: "node".into(),
-            args: vec!["-e".into(), IMAGE_MOCK_JS.into()],
+            args: vec!["-e".into(), script.into()],
             env: BTreeMap::new(),
             enabled: true,
         }
     }
+
+    /// `browser-` (Playwright clone) stub: bare `{"type": "object"}` schemas
+    /// for two actions and two reads from the proto read partition, so the
+    /// native surface's own claim advertisement is what the test measures.
+    const BROWSER_TOOLS_MOCK_JS: &str = r#"
+const readline = require("readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  const reply = (id, result) =>
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
+  if (msg.method === "initialize") {
+    reply(msg.id, { protocolVersion: "2024-11-05", capabilities: { tools: {} },
+      serverInfo: { name: "browser-mock", version: "0.1.0" } });
+  } else if (msg.method === "tools/list") {
+    reply(msg.id, { tools: [
+      { name: "browser_click", description: "Click", inputSchema: { type: "object" } },
+      { name: "browser_navigate", description: "Go", inputSchema: { type: "object" } },
+      { name: "browser_snapshot", description: "Snap", inputSchema: { type: "object" } },
+      { name: "browser_find", description: "Find", inputSchema: { type: "object" } },
+    ] });
+  } else if (msg.method === "tools/call") {
+    reply(msg.id, { content: [{ type: "text", text: "ok" }], isError: false });
+  }
+});
+"#;
 
     #[tokio::test]
     async fn image_blocks_are_kept_but_not_for_the_model() {
@@ -1155,19 +1418,289 @@ rl.on("line", (line) => {
     }
 
     #[tokio::test]
-    async fn computer_server_advertises_all_three_synthetics() {
+    async fn withheld_diagnostic_tools_are_model_denied_but_answered_internally() {
+        // The mask is a visibility decision, not a safety one: the driver still
+        // advertises `get_screen_size`, the routing index still holds it, and
+        // only the model gate refuses it. The registration readiness probe
+        // reaches the same tool through the internal door.
+        let manager = McpManager::with_timeout(std::time::Duration::from_secs(5));
+        manager
+            .add_or_update_server(node_mock_with("computer-ccddeeff", HIDDEN_TOOLS_MOCK_JS))
+            .await;
+
+        let fqn = format_mcp_tool_name("computer-ccddeeff", "get_screen_size");
+        let refused = manager
+            .call_tool(&fqn, serde_json::json!({}))
+            .await
+            .expect_err("the model path must refuse a withheld diagnostic tool");
+        let text = refused.to_string();
+        assert!(
+            text.contains("not exposed to the model surface"),
+            "the refusal names the model surface: {text}"
+        );
+        assert!(text.contains("withheld"), "the refusal names the cause: {text}");
+        assert!(
+            !text.contains("called:"),
+            "the refusal happens before the driver is called: {text}"
+        );
+
+        // Every name of the mask is refused the same way on the model path.
+        for hidden in kumo_proto::MODEL_HIDDEN_COMPUTER_TOOLS {
+            if !["get_screen_size", "health_report", "start_session"].contains(hidden) {
+                continue;
+            }
+            let fqn = format_mcp_tool_name("computer-ccddeeff", hidden);
+            let refused = manager
+                .call_tool(&fqn, serde_json::json!({}))
+                .await
+                .expect_err("withheld tool must be refused");
+            assert!(refused.to_string().contains("withheld"), "{refused}");
+        }
+
+        // The internal door answers the withheld tool: this is the readiness
+        // probe's path, and it is not the model's.
+        let output = manager
+            .call_computer_internal_tool("computer-ccddeeff", "get_screen_size", serde_json::json!({}))
+            .await
+            .expect("the internal diagnostic path answers");
+        assert_eq!(output.text.trim(), "called:get_screen_size");
+        assert!(!output.is_error);
+
+        // A model-visible tool keeps working on the model path (no regression
+        // from the mask).
+        let clicked = manager
+            .call_tool("mcp__computer-ccddeeff__click", serde_json::json!({}))
+            .await
+            .expect("allowlisted click passes the gate");
+        assert!(clicked.contains("called:click"), "{clicked}");
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn internal_door_is_computer_only_and_keeps_the_safety_floor() {
+        // The internal gate exists so diagnostics survive the mask — it must
+        // never become a general bypass: no other server family, no forbidden
+        // code-exec class, no unverifiable name.
+        let manager = McpManager::with_timeout(std::time::Duration::from_secs(5));
+        for server in ["alpha", "browser-ccddeeff", "github"] {
+            let err = manager
+                .call_computer_internal_tool(server, "echo", serde_json::json!({}))
+                .await
+                .expect_err("only computer- servers open the internal door");
+            assert!(
+                err.to_string().contains("only available on a `computer-` server"),
+                "{err}"
+            );
+        }
+        manager
+            .add_or_update_server(node_mock_with("computer-ccddeeff", HIDDEN_TOOLS_MOCK_JS))
+            .await;
+        // The safety floor still refuses the code-exec class on this door.
+        let err = manager
+            .call_computer_internal_tool("computer-ccddeeff", "run_script", serde_json::json!({}))
+            .await
+            .expect_err("run_script is refused even internally");
+        assert!(err.to_string().contains("code-execution"), "{err}");
+        // Unverifiable (non-ASCII) names are refused on this door too.
+        let err = manager
+            .call_computer_internal_tool("computer-ccddeeff", "clïck", serde_json::json!({}))
+            .await
+            .expect_err("an unverifiable name is refused even internally");
+        assert!(err.to_string().contains("unverifiable"), "{err}");
+        // A server that is not connected is unavailable, never silent.
+        let err = manager
+            .call_computer_internal_tool("computer-ffffffff", "get_screen_size", serde_json::json!({}))
+            .await
+            .expect_err("an unknown server is reported");
+        assert!(err.to_string().contains("not found") || err.to_string().contains("unavailable"), "{err}");
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn native_tools_list_advertises_content_only_controls() {
+        // The native turn path hands the model `McpManager::list_tool_defs`
+        // (through `ExternalToolProvider::list_tools` → the bot tool
+        // collector). The driver stub advertises a bare
+        // `{"type": "object"}`, so every read-shaping param below proves the
+        // augmentation ran on THIS surface, not just on the relay payload.
+        let manager = McpManager::with_timeout(std::time::Duration::from_secs(5));
+        manager
+            .add_or_update_server(node_mock_with("computer-ccddeeff", GWS_MOCK_JS))
+            .await;
+
+        let defs = manager.list_tool_defs().await;
+        let fqn = format_mcp_tool_name("computer-ccddeeff", "get_window_state");
+        let def = defs
+            .iter()
+            .find(|def| def.name == fqn)
+            .unwrap_or_else(|| panic!("{fqn} must be advertised"));
+
+        for key in ["content_only", "exclude_offscreen", "compact"] {
+            let prop = &def.input_schema["properties"][key];
+            assert_eq!(prop["type"], "boolean", "{key}: {prop}");
+            assert_eq!(prop["default"], false, "{key}: {prop}");
+            assert!(
+                prop["description"]
+                    .as_str()
+                    .is_some_and(|d| !d.trim().is_empty()),
+                "{key} must document itself: {prop}"
+            );
+        }
+
+        let cap = &def.input_schema["properties"]["max_elements"];
+        assert_eq!(cap["type"], "integer", "{cap}");
+        assert_eq!(cap["minimum"], 1, "{cap}");
+        assert_eq!(
+            cap["maximum"],
+            crate::computer_middleware::MAX_DRIVER_ELEMENTS,
+            "{cap}"
+        );
+        assert_eq!(cap["default"], 250, "{cap}");
+
+        let desc = def.description.as_str();
+        assert!(
+            desc.contains("bookmarks") && desc.contains("Chromium-family"),
+            "the advertised description must say content_only skips browser chrome: {desc}"
+        );
+        assert!(desc.contains("max_elements"), "{desc}");
+        assert!(desc.contains("compact"), "{desc}");
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn native_tools_list_advertises_the_browser_risk_claim() {
+        // Same native surface (`McpManager::list_tool_defs` → bot tool
+        // collector), but on a `browser-` (Playwright clone) server: the
+        // approval gate gates those tools too, so the claim must be
+        // advertised here as well. Actions get it, the proto read partition
+        // does not, and no driver-only parameter is invented.
+        let manager = McpManager::with_timeout(std::time::Duration::from_secs(5));
+        manager
+            .add_or_update_server(node_mock_with("browser-ccddeeff", BROWSER_TOOLS_MOCK_JS))
+            .await;
+
+        let defs = manager.list_tool_defs().await;
+        // Four advertised Playwright tools and no synthetic `computer-` tool.
+        assert_eq!(defs.len(), 4, "{:?}", defs.iter().map(|d| &d.name).collect::<Vec<_>>());
+        for action in ["browser_click", "browser_navigate"] {
+            let fqn = format_mcp_tool_name("browser-ccddeeff", action);
+            let def = defs
+                .iter()
+                .find(|def| def.name == fqn)
+                .unwrap_or_else(|| panic!("{fqn} must be advertised"));
+            let prop = &def.input_schema["properties"]["risk"];
+            assert_eq!(prop["type"], "string", "{action}: {prop}");
+            assert_eq!(prop["enum"], serde_json::json!(["low", "high"]), "{action}");
+            assert!(
+                prop["description"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("no `risk` claim is treated as an approval request")),
+                "{action}: the claim must state that a missing claim asks: {prop}"
+            );
+            assert!(
+                def.description.contains("KUMOBOT ENHANCEMENTS: pass `risk`"),
+                "{action}: {def:?}"
+            );
+            // The claim is the only KumoBot addition here.
+            for driver_key in ["content_only", "max_elements", "auto_scroll"] {
+                assert!(
+                    def.input_schema["properties"].get(driver_key).is_none(),
+                    "{action} must not gain the driver-only `{driver_key}`"
+                );
+            }
+        }
+        for read in ["browser_snapshot", "browser_find"] {
+            let fqn = format_mcp_tool_name("browser-ccddeeff", read);
+            let def = defs
+                .iter()
+                .find(|def| def.name == fqn)
+                .unwrap_or_else(|| panic!("{fqn} must be advertised"));
+            assert!(
+                def.input_schema["properties"].get("risk").is_none(),
+                "{read} is a browser read and must not advertise `risk`: {def:?}"
+            );
+            assert!(
+                !def.description.contains("KUMOBOT ENHANCEMENTS"),
+                "{read}: a read carries no claim note: {def:?}"
+            );
+        }
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn computer_driver_claim_and_driver_params_survive_the_wider_gate() {
+        // Regression for the widened gate: a `computer-` server keeps its
+        // driver parameters AND now advertises the claim on its action tool
+        // (the read `get_window_state` takes none).
+        let manager = McpManager::with_timeout(std::time::Duration::from_secs(5));
+        manager
+            .add_or_update_server(node_mock_with("computer-eeff0011", GWS_MOCK_JS))
+            .await;
+
+        let defs = manager.list_tool_defs().await;
+        let click_fqn = format_mcp_tool_name("computer-eeff0011", "click");
+        let click = defs
+            .iter()
+            .find(|def| def.name == click_fqn)
+            .unwrap_or_else(|| panic!("{click_fqn} must be advertised"));
+        assert_eq!(
+            click.input_schema["properties"]["risk"]["enum"],
+            serde_json::json!(["low", "high"]),
+            "the driver action keeps its claim: {click:?}"
+        );
+        assert_eq!(
+            click.input_schema["properties"]["auto_scroll"]["type"],
+            "boolean",
+            "the widened gate must not lose the driver params: {click:?}"
+        );
+
+        let gws_fqn = format_mcp_tool_name("computer-eeff0011", "get_window_state");
+        let gws = defs
+            .iter()
+            .find(|def| def.name == gws_fqn)
+            .unwrap_or_else(|| panic!("{gws_fqn} must be advertised"));
+        assert_eq!(gws.input_schema["properties"]["content_only"]["type"], "boolean");
+        assert!(
+            gws.input_schema["properties"].get("risk").is_none(),
+            "a driver read must not advertise the claim: {gws:?}"
+        );
+        // The five synthetics still land on a `computer-` server only.
+        for synthetic in [
+            "batch_actions",
+            "wait_for_change",
+            "scroll_into_view",
+            "wait_for_window",
+            "list_screens",
+        ] {
+            let fqn = format_mcp_tool_name("computer-eeff0011", synthetic);
+            assert!(
+                defs.iter().any(|def| def.name == fqn),
+                "{synthetic} must stay advertised on a computer- server"
+            );
+        }
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn computer_server_advertises_all_five_synthetics() {
         // The mock driver advertises 4 raw tools; a `computer-` server adds
-        // the three KumoBot synthetics to both the advertised defs and the
+        // the five KumoBot synthetics to both the advertised defs and the
         // routing index (4 raw + batch_actions + wait_for_change +
-        // scroll_into_view = 7 advertised defs).
+        // scroll_into_view + wait_for_window + list_screens = 9 defs).
         let manager = McpManager::with_timeout(std::time::Duration::from_secs(5));
         manager
             .add_or_update_server(node_mock("computer-ccddeeff"))
             .await;
 
         let defs = manager.list_tool_defs().await;
-        assert_eq!(defs.len(), 7);
-        for synthetic in ["batch_actions", "wait_for_change", "scroll_into_view"] {
+        assert_eq!(defs.len(), 9);
+        for synthetic in [
+            "batch_actions",
+            "wait_for_change",
+            "scroll_into_view",
+            "wait_for_window",
+            "list_screens",
+        ] {
             let fqn = format_mcp_tool_name("computer-ccddeeff", synthetic);
             assert!(
                 defs.iter().any(|def| def.name == fqn),
@@ -1175,7 +1708,13 @@ rl.on("line", (line) => {
             );
         }
         let reg = manager.inner.read().await;
-        for synthetic in ["batch_actions", "wait_for_change", "scroll_into_view"] {
+        for synthetic in [
+            "batch_actions",
+            "wait_for_change",
+            "scroll_into_view",
+            "wait_for_window",
+            "list_screens",
+        ] {
             let fqn = format_mcp_tool_name("computer-ccddeeff", synthetic);
             assert_eq!(
                 reg.tool_index.get(&fqn),

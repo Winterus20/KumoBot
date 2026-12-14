@@ -31,6 +31,8 @@ use kumo_proto::{
 };
 use rune::{FileHandle, TextEdit};
 
+use kumo_client::ComputerAuditEntry;
+
 use crate::avatar::motion::AvatarState;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -57,6 +59,7 @@ mod tick;
 mod types;
 
 pub use header::{PickerRow, PickerStateKind};
+pub use computer::COMPUTER_AUDIT_LIMIT;
 pub use helpers::{
     avatar_done_pulse, day_label, fold_tr, human_model_label, human_model_name,
     model_capability_label, model_capability_suffix, model_context_label, model_context_suffix,
@@ -596,6 +599,16 @@ pub struct AppState {
     /// until the answer lands, so a slow server cannot build an
     /// unbounded command tail at 2 polls a second.
     pub computer_frame_in_flight: HashSet<String>,
+    /// Bot panel > Bilgisayar > Denetim kaydı: the newest durable
+    /// computer-action decisions of the bot the list belongs to
+    /// (`computer_audit_bot`, so an answer for another bot never lands).
+    /// Reloaded by the poll tick while the Bot tab is open and by the
+    /// list's own Yenile button.
+    pub computer_audit: Vec<ComputerAuditEntry>,
+    pub computer_audit_bot: Option<String>,
+    pub computer_audit_loading: bool,
+    pub computer_audit_error: Option<String>,
+    pub computer_audit_last_poll: f64,
     computer_image_cache: Option<rune::ImageCache>,
 }
 

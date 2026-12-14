@@ -104,7 +104,7 @@ fn maps_copilot_permission_kinds_and_summarizes() {
 async fn copilot_permission_handler_bridges_approve_and_deny_via_approval_gate() {
     let db = Db::open_in_memory().unwrap();
     let (event_tx, mut event_rx) = broadcast::channel::<EventEnvelope>(32);
-    let gate = ApprovalGate::with_broadcaster(db, event_tx);
+    let gate = ApprovalGate::with_broadcaster(db.clone(), event_tx);
 
     let gate_for_decider = gate.clone();
     let decider = tokio::spawn(async move {
@@ -139,7 +139,8 @@ async fn copilot_permission_handler_bridges_approve_and_deny_via_approval_gate()
     let handler = KumoCopilotPermissionHandler {
         approval_gate: gate,
         bot_id: "bot_cp".into(),
-        permission_level: ComputerPermissionLevel::Sor,
+        permission_level: ComputerPermissionLevel::AskAll,
+        db: db.clone(),
         timeout: Duration::from_secs(10),
         event_tx: None,
         cancel_notify: Arc::new(Notify::new()),

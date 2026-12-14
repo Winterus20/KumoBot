@@ -980,3 +980,51 @@ async fn stop_preserves_no_driver_state() {
         Some(kumo_proto::ComputerDriverUnavailableReason::MissingBinary)
     );
 }
+
+#[tokio::test]
+async fn computer_audit_trail_route_answers_a_deleted_bot_and_registers_globally() {
+    let h = setup_test_app().await;
+    // A bot that is not in `bots` at all: exactly the "deleted bot" the
+    // trail is designed to answer for (the store keeps no foreign key).
+    let ghost = "bot_deleted_ghost";
+    for (decision, hard) in [("auto_allow", None), ("asked_denied", Some("send"))] {
+        h.state
+            .db
+            .insert_computer_action_audit(&kumo_store::NewComputerActionAudit {
+                bot_id: ghost.to_string(),
+                turn_id: "turn_ghost".to_string(),
+                server_id: "browser-b1".to_string(),
+                tool_name: "mcp__browser-b1__browser_click".to_string(),
+                permission_level: "open".to_string(),
+                decision: decision.to_string(),
+                reason: "open_mode".to_string(),
+                risk: "none".to_string(),
+                hard_class: hard.map(str::to_string),
+                profile_kind: "isolated".to_string(),
+            })
+            .await
+            .unwrap();
+    }
+
+    // The global route exists at the top level (not under /bots) and answers
+    // the deleted bot's decisions instead of a 404.
+    let resp = get_with_router(&h.router, &format!("/api/computer-audit?bot_id={ghost}")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let rows: Vec<serde_json::Value> = read_json(resp).await;
+    assert_eq!(rows.len(), 2, "the deleted bot's trail comes back: {rows:?}");
+    assert!(rows.iter().all(|row| row["bot_id"] == json!(ghost)));
+    assert_eq!(rows[0]["decision"], json!("asked_denied"), "newest first");
+    assert_eq!(rows[0]["gate_kind"], json!("mcp"), "v22 column is on the wire");
+    assert_eq!(rows[1]["permission_level"], json!("open"));
+
+    // Unfiltered: the whole trail, the deleted bot included.
+    let resp = get_with_router(&h.router, "/api/computer-audit").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let all: Vec<serde_json::Value> = read_json(resp).await;
+    assert_eq!(all.len(), 2);
+
+    // The bot-scoped endpoint keeps its own contract: an unknown bot is a
+    // 404 there, which is exactly why the trail route had to exist.
+    let resp = get_with_router(&h.router, &format!("/api/bots/{ghost}/computer-audit")).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}

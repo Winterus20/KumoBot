@@ -16,9 +16,11 @@ use kumo_proto::{
 };
 use serde::{Deserialize, Serialize};
 
+use std::path::PathBuf;
+
 use super::ApiError;
 use crate::computer::frames::{frame_response_headers, FrameFetch, FrameTargetKind};
-use crate::computer::session::{SessionDeps, TargetBindError};
+use crate::computer::session::{SessionDeps, TargetBindError, NARRATION_TAIL_MAX_CHARS};
 use crate::AppState;
 
 fn deps<'a>(state: &'a AppState) -> SessionDeps<'a> {
@@ -51,6 +53,148 @@ pub async fn get_computer_session(
         .snapshot(&deps(&state), &bot.id, bot.computer.mode)
         .await;
     Ok(Json(dto))
+}
+
+/// Rows a bare `GET /api/bots/{id}/computer-audit` returns when the caller
+/// names no `limit`: the recent reading budget, never the whole table.
+pub const COMPUTER_AUDIT_DEFAULT_LIMIT: u32 = 50;
+
+/// The audit endpoint's ceiling. The store clamps to the same range; the
+/// boundary clamps too so the contract (`1..=1000`) is enforced here instead
+/// of being inferred from a layer below.
+pub const COMPUTER_AUDIT_MAX_LIMIT: u32 = 1_000;
+
+#[derive(Debug, Deserialize)]
+pub struct ComputerAuditQuery {
+    /// Rows to read, newest first. Unset means
+    /// [`COMPUTER_AUDIT_DEFAULT_LIMIT`]; a value outside `1..=1000` is
+    /// clamped, never rejected (an audit query always answers rows).
+    pub limit: Option<u32>,
+}
+
+/// Query of the trail-wide endpoint: `bot_id` narrows the read, it never
+/// gates it.
+#[derive(Debug, Deserialize)]
+pub struct ComputerAuditTrailQuery {
+    /// Optional bot filter. Because the trail deliberately outlives a deleted
+    /// bot (no foreign key), this names a *scope*, not an entity: a bot id
+    /// that no longer exists still answers its rows, and an unknown id simply
+    /// matches nothing. Unset (or blank) reads the whole trail.
+    pub bot_id: Option<String>,
+    /// Same contract as the bot-scoped endpoint's `limit`.
+    pub limit: Option<u32>,
+}
+
+/// One durable audit row as the API returns it.
+///
+/// The shape mirrors `kumo_store::ComputerActionAudit` field for field
+/// (every token the gate stored travels verbatim: `permission_level`,
+/// `decision`, `reason`, `risk`, `hard_class`, `profile_kind`). A client can
+/// render every decision without a second lookup, and a token this server
+/// does not know yet stays visible instead of being dropped on the way.
+#[derive(Debug, Serialize)]
+pub struct ComputerAuditRow {
+    pub id: String,
+    pub bot_id: String,
+    pub turn_id: String,
+    pub server_id: String,
+    pub tool_name: String,
+    pub permission_level: String,
+    pub decision: String,
+    pub reason: String,
+    pub risk: String,
+    pub hard_class: Option<String>,
+    pub profile_kind: String,
+    /// `builtin` or `mcp` (schema v22): which gate produced the row.
+    pub gate_kind: String,
+    pub created_at: String,
+}
+
+impl ComputerAuditRow {
+    fn from_stored(row: kumo_store::ComputerActionAudit) -> Self {
+        Self {
+            id: row.id,
+            bot_id: row.bot_id,
+            turn_id: row.turn_id,
+            server_id: row.server_id,
+            tool_name: row.tool_name,
+            permission_level: row.permission_level,
+            decision: row.decision,
+            reason: row.reason,
+            risk: row.risk,
+            hard_class: row.hard_class,
+            profile_kind: row.profile_kind,
+            gate_kind: row.gate_kind,
+            created_at: row.created_at,
+        }
+    }
+}
+
+/// `GET /api/bots/{id}/computer-audit?limit=N` — the bot's newest
+/// computer-action decisions, straight from the durable audit table
+/// (schema v21). Every decision was stored by the gate itself, including
+/// the ones that never asked anyone (Açık and Otomatik low-risk), so
+/// "the bot did something without prompting me" always has a stored answer.
+///
+/// Bot scope is enforced here (404 for an unknown bot) and the store query
+/// is filtered by `bot_id`: another bot's rows can never appear in this
+/// bot's list. An empty table is an empty array, not an error.
+pub async fn list_computer_audit(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<ComputerAuditQuery>,
+) -> Result<Json<Vec<ComputerAuditRow>>, ApiError> {
+    let bot = require_bot(&state, &id).await?;
+    let limit = audit_limit(query.limit);
+    let rows = state
+        .db
+        .list_computer_action_audit(Some(&bot.id), limit)
+        .await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(ComputerAuditRow::from_stored)
+            .collect(),
+    ))
+}
+
+/// The requested audit row count, clamped at the boundary.
+fn audit_limit(asked: Option<u32>) -> u32 {
+    asked
+        .unwrap_or(COMPUTER_AUDIT_DEFAULT_LIMIT)
+        .clamp(1, COMPUTER_AUDIT_MAX_LIMIT)
+}
+
+/// `GET /api/computer-audit?bot_id=&limit=N` — the trail-wide read.
+///
+/// The bot-scoped endpoint above cannot answer for a bot that no longer
+/// exists (it 404s on `require_bot`), yet the trail is explicitly designed to
+/// outlive a deleted bot (no foreign key, see the store's contract): a user
+/// deleting a bot must still be able to read what it did. This route is the
+/// answer to that: `bot_id` is an optional **filter**, not an entity check —
+/// nothing here proves the bot exists, so a deleted bot's rows come back
+/// instead of a 404, and an id that never existed is simply an empty list.
+pub async fn list_computer_audit_trail(
+    State(state): State<AppState>,
+    Query(query): Query<ComputerAuditTrailQuery>,
+) -> Result<Json<Vec<ComputerAuditRow>>, ApiError> {
+    // A blank `bot_id` is "no scope asked", never a bot named "" — the empty
+    // string is exactly the token the store's gate kind uses for an
+    // unattributed row, so it must not be mistaken for a filter value.
+    let bot_id = query
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let limit = audit_limit(query.limit);
+    let rows = state
+        .db
+        .list_computer_action_audit(bot_id, limit)
+        .await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(ComputerAuditRow::from_stored)
+            .collect(),
+    ))
 }
 
 /// `POST /api/bots/{id}/computer/start` — the only place the direct
@@ -243,6 +387,97 @@ pub struct OverlayNarration {
     pub streaming: bool,
 }
 
+/// One parsed proxy caption stamp (`<home>/computer/<bot_id>/caption.stamp`):
+/// line 1 unix ms, line 2 streaming (`0`/`1`), the rest (possibly
+/// multi-line) the caption text. Written atomically by the proxy
+/// (temp + rename); a racing partial read just fails to parse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CaptionStamp {
+    at_unix_ms: i64,
+    streaming: bool,
+    text: String,
+}
+
+fn caption_stamp_path(home: &std::path::Path, bot_id: &str) -> PathBuf {
+    home.join("computer").join(bot_id).join("caption.stamp")
+}
+
+fn parse_caption_stamp(content: &str) -> Option<CaptionStamp> {
+    let mut lines = content.lines();
+    let at_unix_ms: i64 = lines.next()?.trim().parse().ok()?;
+    let streaming = match lines.next()?.trim() {
+        "1" => true,
+        "0" => false,
+        _ => return None,
+    };
+    let text = lines.collect::<Vec<_>>().join("\n");
+    // An empty text is only meaningful as a finish stamp
+    // (`streaming=0`, written by the proxy at batch end): it closes
+    // the previous caption. An empty streaming stamp is malformed.
+    if text.is_empty() && streaming {
+        return None;
+    }
+    Some(CaptionStamp {
+        at_unix_ms,
+        streaming,
+        text,
+    })
+}
+
+fn read_caption_stamp(home: &std::path::Path, bot_id: &str) -> Option<CaptionStamp> {
+    let content = std::fs::read_to_string(caption_stamp_path(home, bot_id)).ok()?;
+    parse_caption_stamp(&content)
+}
+
+fn caption_tail(text: &str) -> String {
+    let count = text.chars().count();
+    if count <= NARRATION_TAIL_MAX_CHARS {
+        return text.to_string();
+    }
+    text.chars()
+        .skip(count - NARRATION_TAIL_MAX_CHARS)
+        .collect()
+}
+
+/// Overlay narration after adopting a proxy caption stamp: a stamp at
+/// least as new as the recorded narration (`>=`) replaces it; an older
+/// stamp never overwrites a fresher record. With no record yet, the
+/// stamp is the only narration source and wins by default.
+fn overlay_narration_with_caption_stamp(
+    existing: Option<OverlayNarration>,
+    stamp: Option<CaptionStamp>,
+) -> Option<OverlayNarration> {
+    let Some(stamp) = stamp else {
+        return existing;
+    };
+    match existing {
+        Some(existing) if stamp.at_unix_ms < existing.at_unix_ms => Some(existing),
+        Some(existing) => Some(OverlayNarration {
+            // Finish stamp (empty text): keep the last caption text
+            // visible during the bubble's fade-out window, just stop
+            // streaming so the bubble closes on schedule.
+            text: if stamp.text.is_empty() {
+                existing.text
+            } else {
+                caption_tail(&stamp.text)
+            },
+            at_unix_ms: stamp.at_unix_ms,
+            streaming: stamp.streaming,
+        }),
+        None => {
+            if stamp.text.is_empty() {
+                None
+            } else {
+                Some(OverlayNarration {
+                    text: caption_tail(&stamp.text),
+                    at_unix_ms: stamp.at_unix_ms,
+                    streaming: stamp.streaming,
+                })
+            }
+        }
+    }
+}
+
 /// `GET /api/bots/{id}/computer/overlay-state` response. `state` /
 /// `holder` serialize exactly like the session DTO's fields (same
 /// serde values, read off the snapshot DTO).
@@ -373,7 +608,7 @@ pub async fn get_overlay_state(
     } else {
         dto.state
     };
-    let narration = state
+    let recorded = state
         .computer_sessions
         .narration_for(&bot.id)
         .map(|n| OverlayNarration {
@@ -381,6 +616,14 @@ pub async fn get_overlay_state(
             at_unix_ms: n.at_unix_ms,
             streaming: n.streaming,
         });
+    // The proxy's batch caption stamp (when present and parseable)
+    // wins over the recorded narration whenever it is at least as
+    // new; a missing/corrupt stamp silently keeps the record.
+    let caption_stamp = match crate::handlers::resolve_data_home(&state).await {
+        Some(home) => read_caption_stamp(&home, &bot.id),
+        None => None,
+    };
+    let narration = overlay_narration_with_caption_stamp(recorded, caption_stamp);
     Ok(Json(OverlayStateResponse {
         state: serde_string(&effective_state),
         holder: serde_opt_string(&dto.holder),
@@ -724,6 +967,114 @@ mod tests {
     }
 
     #[test]
+    fn caption_stamp_parses_meta_lines_and_multiline_text() {
+        let stamp = parse_caption_stamp("1700000000000\n1\nOpening the app\nthen clicking Save")
+            .expect("valid stamp parses");
+        assert_eq!(stamp.at_unix_ms, 1_700_000_000_000);
+        assert!(stamp.streaming);
+        assert_eq!(stamp.text, "Opening the app\nthen clicking Save");
+
+        let done = parse_caption_stamp("42\n0\nFinished").expect("valid stamp parses");
+        assert!(!done.streaming);
+
+        // Missing/corrupt/partial (racing atomic rename) content is
+        // ignored, never guessed at.
+        assert!(parse_caption_stamp("").is_none());
+        assert!(parse_caption_stamp("not-a-number\n1\ntext").is_none());
+        assert!(parse_caption_stamp("42\nmaybe\ntext").is_none());
+        assert!(parse_caption_stamp("42\n1").is_none());
+        assert!(parse_caption_stamp("42\n1\n").is_none());
+    }
+
+    #[test]
+    fn caption_stamp_adopt_ordering_newer_wins_older_never_overwrites() {
+        let recorded = |at: i64| {
+            Some(OverlayNarration {
+                text: "recorded narration".to_string(),
+                at_unix_ms: at,
+                streaming: true,
+            })
+        };
+        let stamp = |at: i64, streaming: bool| {
+            Some(CaptionStamp {
+                at_unix_ms: at,
+                streaming,
+                text: "batch caption".to_string(),
+            })
+        };
+
+        // Newer (and equal-age) stamps replace the record.
+        for at in [1001, 1000] {
+            let adopted = overlay_narration_with_caption_stamp(recorded(1000), stamp(at, false))
+                .expect("stamp adopted");
+            assert_eq!(adopted.text, "batch caption", "stamp at {at} wins");
+            assert_eq!(adopted.at_unix_ms, at);
+            assert!(!adopted.streaming);
+        }
+
+        // An older stamp never overwrites a fresher record.
+        let kept = overlay_narration_with_caption_stamp(recorded(1000), stamp(999, true))
+            .expect("record kept");
+        assert_eq!(kept.text, "recorded narration");
+        assert_eq!(kept.at_unix_ms, 1000);
+        assert!(kept.streaming);
+
+        // No stamp: the record stands. No record: the stamp shows.
+        let kept = overlay_narration_with_caption_stamp(recorded(1000), None)
+            .expect("record kept without stamp");
+        assert_eq!(kept.text, "recorded narration");
+        let adopted = overlay_narration_with_caption_stamp(None, stamp(5, true))
+            .expect("stamp is the only narration source");
+        assert_eq!(adopted.text, "batch caption");
+        assert!(overlay_narration_with_caption_stamp(None, None).is_none());
+    }
+
+    #[test]
+    fn caption_finish_stamp_closes_streaming_and_keeps_last_text() {
+        // Proxy batch-end stamp: streaming=0, empty text (`42\n0` and
+        // the trailing-newline form both occur from the writer).
+        for content in ["10\n0", "10\n0\n"] {
+            let finish = parse_caption_stamp(content).expect("finish stamp parses");
+            assert!(!finish.streaming, "finish stamp for {content:?}");
+            assert!(finish.text.is_empty());
+        }
+        let recorded = Some(OverlayNarration {
+            text: "Clicking Save".to_string(),
+            at_unix_ms: 5,
+            streaming: true,
+        });
+        let finish = parse_caption_stamp("10\n0\n").expect("finish stamp parses");
+        let adopted = overlay_narration_with_caption_stamp(recorded, Some(finish))
+            .expect("finish adopted over the streaming record");
+        assert_eq!(
+            adopted.text, "Clicking Save",
+            "last caption stays during fade-out"
+        );
+        assert_eq!(adopted.at_unix_ms, 10);
+        assert!(!adopted.streaming, "bubble can close on schedule");
+
+        // Nothing to finish without a record: stays absent.
+        let finish = parse_caption_stamp("10\n0\n").expect("finish stamp parses");
+        assert!(overlay_narration_with_caption_stamp(None, Some(finish)).is_none());
+    }
+
+    #[test]
+    fn caption_stamp_adopt_trims_defensively_to_400_chars() {
+        let long = "x".repeat(450) + "end";
+        let adopted = overlay_narration_with_caption_stamp(
+            None,
+            Some(CaptionStamp {
+                at_unix_ms: 7,
+                streaming: true,
+                text: long,
+            }),
+        )
+        .expect("stamp adopted");
+        assert_eq!(adopted.text.chars().count(), NARRATION_TAIL_MAX_CHARS);
+        assert!(adopted.text.ends_with("end"));
+    }
+
+    #[test]
     fn rfc3339_parser_round_trips_known_timestamps() {
         assert_eq!(parse_rfc3339_unix_ms("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(
@@ -949,5 +1300,202 @@ mod tests {
         control.take(&bot.id, "req-1");
         let resp_user = overlay_state(&h.state, &bot.id).await.unwrap();
         assert_eq!(resp_user.state, "user_driving");
+    }
+
+    async fn audit_rows(
+        state: &AppState,
+        bot_id: &str,
+        limit: Option<u32>,
+    ) -> Result<Vec<ComputerAuditRow>, ApiError> {
+        let Json(rows) = list_computer_audit(
+            State(state.clone()),
+            Path(bot_id.to_string()),
+            Query(ComputerAuditQuery { limit }),
+        )
+        .await?;
+        Ok(rows)
+    }
+
+    /// One stored decision through the same gate-shaped fields the agent
+    /// writes (`permission_level`/`decision`/`reason` tokens).
+    fn audit_row(bot_id: &str, decision: &str, hard_class: Option<&str>) -> kumo_store::NewComputerActionAudit {
+        kumo_store::NewComputerActionAudit {
+            bot_id: bot_id.to_string(),
+            turn_id: "turn_1".to_string(),
+            server_id: "browser-b1".to_string(),
+            tool_name: "mcp__browser-b1__browser_click".to_string(),
+            permission_level: "automatic".to_string(),
+            decision: decision.to_string(),
+            reason: "automatic_low_risk".to_string(),
+            risk: "low".to_string(),
+            hard_class: hard_class.map(str::to_string),
+            profile_kind: "isolated".to_string(),
+        }
+    }
+
+    #[test]
+    fn audit_limit_is_clamped_at_the_boundary() {
+        assert_eq!(audit_limit(None), COMPUTER_AUDIT_DEFAULT_LIMIT);
+        assert_eq!(audit_limit(Some(0)), 1, "never zero rows");
+        assert_eq!(audit_limit(Some(20)), 20, "an in-range ask passes through");
+        assert_eq!(
+            audit_limit(Some(COMPUTER_AUDIT_MAX_LIMIT + 1)),
+            COMPUTER_AUDIT_MAX_LIMIT,
+            "the ceiling is the contract's 1000"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_endpoint_scopes_to_the_bot_and_clamps_the_limit() {
+        let h = setup_state().await;
+        let bot_a = create_bot(&h.state, "Audited", ComputerMode::Computer, None).await;
+        let bot_b = create_bot(&h.state, "Other", ComputerMode::Computer, None).await;
+        for (bot_id, decision, hard) in [
+            (bot_a.id.as_str(), "auto_allow", None),
+            (bot_a.id.as_str(), "asked_denied", Some("send")),
+            (bot_b.id.as_str(), "asked_approved", None),
+        ] {
+            h.state
+                .db
+                .insert_computer_action_audit(&audit_row(bot_id, decision, hard))
+                .await
+                .unwrap();
+        }
+
+        // Bot scope: the other bot's row never appears in this list.
+        let rows = audit_rows(&h.state, &bot_a.id, None).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.bot_id == bot_a.id));
+        assert_eq!(rows[0].decision, "asked_denied", "newest first");
+        assert_eq!(rows[0].hard_class.as_deref(), Some("send"));
+        assert_eq!(rows[1].decision, "auto_allow");
+        // The wire row keeps every gate token verbatim.
+        assert_eq!(rows[1].permission_level, "automatic");
+        assert_eq!(rows[1].reason, "automatic_low_risk");
+        assert_eq!(rows[1].risk, "low");
+        assert_eq!(rows[1].profile_kind, "isolated");
+        assert_eq!(rows[1].tool_name, "mcp__browser-b1__browser_click");
+        assert_eq!(rows[1].gate_kind, "mcp", "a named server is an MCP tool");
+        assert!(!rows[1].created_at.is_empty());
+
+        // Limit 0 is clamped to one row, not to an empty answer.
+        let one = audit_rows(&h.state, &bot_a.id, Some(0)).await.unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].decision, "asked_denied");
+
+        // An out-of-range ceiling ask is clamped, not rejected.
+        let capped = audit_rows(&h.state, &bot_a.id, Some(u32::MAX))
+            .await
+            .unwrap();
+        assert_eq!(capped.len(), 2, "the ceiling never errors, it bounds");
+
+        // Bot scope again: bot_b answers its own single row, never bot_a's.
+        let other = audit_rows(&h.state, &bot_b.id, Some(50)).await.unwrap();
+        assert_eq!(other.len(), 1, "bot_b owns exactly its own row");
+        assert_eq!(other[0].permission_level, "automatic");
+
+        // A bot with no decisions answers an empty array (an honest empty
+        // list, never a 404 and never another bot's rows).
+        let silent = create_bot(&h.state, "Silent", ComputerMode::Computer, None).await;
+        let empty = audit_rows(&h.state, &silent.id, None).await.unwrap();
+        assert!(empty.is_empty());
+
+        // An unknown bot is a 404 like every per-bot handler.
+        let err = audit_rows(&h.state, "bot_missing", None)
+            .await
+            .expect_err("unknown bot must 404");
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+    }
+
+    async fn audit_trail_rows(
+        state: &AppState,
+        bot_id: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Vec<ComputerAuditRow>, ApiError> {
+        let Json(rows) = list_computer_audit_trail(
+            State(state.clone()),
+            Query(ComputerAuditTrailQuery {
+                bot_id: bot_id.map(str::to_string),
+                limit,
+            }),
+        )
+        .await?;
+        Ok(rows)
+    }
+
+    #[tokio::test]
+    async fn trail_endpoint_answers_a_deleted_bot_instead_of_404() {
+        let h = setup_state().await;
+        // A bot that no longer exists in `bots` at all is exactly what the
+        // trail is for: its rows were written before the delete and must stay
+        // readable. Nothing here calls `create_bot` for it on purpose.
+        let ghost = "bot_deleted_ghost";
+        h.state
+            .db
+            .insert_computer_action_audit(&audit_row(ghost, "auto_allow", Some("send")))
+            .await
+            .unwrap();
+        h.state
+            .db
+            .insert_computer_action_audit(&audit_row(ghost, "asked_approved", None))
+            .await
+            .unwrap();
+        // And a live bot's row, so the unfiltered read proves the global
+        // scope really is global.
+        let live = create_bot(&h.state, "StillHere", ComputerMode::Computer, None).await;
+        h.state
+            .db
+            .insert_computer_action_audit(&audit_row(&live.id, "asked_denied", Some("delete")))
+            .await
+            .unwrap();
+
+        // The deleted bot's trail comes back, newest first — no existence
+        // check anywhere on this path.
+        let ghost_rows = audit_trail_rows(&h.state, Some(ghost), None)
+            .await
+            .expect("a deleted bot must not 404");
+        assert_eq!(ghost_rows.len(), 2);
+        assert!(ghost_rows.iter().all(|row| row.bot_id == ghost));
+        assert_eq!(ghost_rows[0].decision, "asked_approved", "newest first");
+        assert_eq!(ghost_rows[1].hard_class.as_deref(), Some("send"));
+
+        // Unfiltered: every bot's decisions, the deleted one included.
+        let all = audit_trail_rows(&h.state, None, None).await.unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().any(|row| row.bot_id == ghost));
+        assert!(all.iter().any(|row| row.bot_id == live.id));
+
+        // The wire row carries the gate kind and every stored token.
+        let live_rows = audit_trail_rows(&h.state, Some(&live.id), None)
+            .await
+            .unwrap();
+        assert_eq!(live_rows.len(), 1);
+        assert_eq!(live_rows[0].decision, "asked_denied");
+        assert_eq!(live_rows[0].gate_kind, "mcp");
+        assert_eq!(live_rows[0].permission_level, "automatic");
+
+        // An id that never existed is an honest empty list, not an error.
+        let nobody = audit_trail_rows(&h.state, Some("bot_never_existed"), None)
+            .await
+            .expect("an unknown filter is not a failure");
+        assert!(nobody.is_empty());
+
+        // A blank filter is "no scope asked", never a bot named "".
+        for blank in [Some(""), Some("   ")] {
+            let unfiltered = audit_trail_rows(&h.state, blank, Some(2))
+                .await
+                .unwrap();
+            assert_eq!(unfiltered.len(), 2, "blank bot_id reads the whole trail");
+        }
+
+        // Same limit contract as the bot-scoped endpoint.
+        let one = audit_trail_rows(&h.state, Some(ghost), Some(0))
+            .await
+            .unwrap();
+        assert_eq!(one.len(), 1);
+        let capped = audit_trail_rows(&h.state, Some(ghost), Some(u32::MAX))
+            .await
+            .unwrap();
+        assert_eq!(capped.len(), 2, "the ceiling bounds, never errors");
     }
 }

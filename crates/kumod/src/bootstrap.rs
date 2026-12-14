@@ -269,6 +269,10 @@ pub async fn bootstrap_state(
                 None
             }
         }));
+        let sessions_for_mcp = Arc::new(computer_sessions.clone());
+        mcp_manager.set_computer_caption_sink(Arc::new(move |bot_id, caption| {
+            sessions_for_mcp.note_caption(bot_id, caption);
+        }));
     }
 
     let state = AppState {

@@ -52,17 +52,17 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. **Oturum başında tam m
 
 <!-- BEGIN GENERATED:research -->
 - [research/README.md](research/README.md) — araştırma standardı ve kök docs/ köprüsü; tam harita ve docs listesi orada.
-Toplam 83 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+Toplam 89 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+- [Harness Entegrasyon Araştırması](research/2026-12-13-harness-entegrasyon-arastirmasi.md)
+- [Computer Use — Tek Plan (2026-12-13 Karar Toplamı)](research/2026-12-13-computer-use-plan.md)
+- [Computer Use Planı Değerlendirmesi (2026-12-13)](research/2026-12-13-computer-use-plan-degerlendirme.md)
+- [Computer Use Kod Çalıştırma Güvenliği](research/2026-12-13-computer-use-kod-calistirma-guvenligi.md)
+- [Computer Use Araç Optimizasyonu (2026-12-13)](research/2026-12-13-computer-use-arac-optimizasyon.md)
+- [Computer Use Rakip Fark Analizi (2026-12-13)](research/2026-12-13-computer-use-rakip-fark-analizi.md)
 - [Faz D Spike Koşu Kitabı — S-D1..S-D4 (Admin Oturumu)](research/2026-12-13-faz-d-spike-runbook.md)
 - [OpenRouter Sağlayıcı Araştırması (KumoBot)](research/2026-12-12-provider-openrouter.md)
-- [OpenRouter Ori CLI — stdio ACP sunucu modu doğrulaması](research/2026-12-12-provider-ori-verify.md)
 - [Sağlayıcı ekranları UI/UX araştırması ve tasarım brief'i](research/2026-12-12-provider-ui-arastirma.md)
-- [Kilo Code (Kilo) sağlayıcı araştırması](research/2026-12-12-provider-kilocode.md)
-- [Provider Araştırması: Grok (xAI) — 2026-12-12](research/2026-12-12-provider-grok.md)
-- [Grok Build CLI abonelik yolu — legal/ToS araştırması (2026-12-12)](research/2026-12-12-provider-grok-legal.md)
-- [Grok Build CLI: Abonelik Girişi ile Kullanım (2026-12-12)](research/2026-12-12-provider-grok-limits.md)
-- [Saglayici Ekleme Plani — 6 Saglayici Sentezi (2026-12-12)](research/2026-12-12-provider-ekleme-plani.md)
-- [Codex Yolu — Legal/ToS Araştırması (KumoBot)](research/2026-12-12-provider-codex-legal.md)
+- [OpenRouter Ori CLI — stdio ACP sunucu modu doğrulaması](research/2026-12-12-provider-ori-verify.md)
 <!-- END GENERATED:research -->
 
 ---
@@ -70,22 +70,22 @@ Toplam 83 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 200 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 209 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-14** — [2026-12-14 — Computer Use: onay üçlüsü, araç sadeleştirme, hız ve etiket](log/2026-12-14-computer-use-onay-uclu-hiz-etiket.md)
+- **2026-12-13** — [Verifier tetiği kullanıcıya bağlandı + izinli durma noktaları netleşti](log/2026-12-13-verifier-tetigi-kullanici-onayi.md)
+- **2026-12-13** — [Global görev akışı: brief → paralel araştırma → plan tartışması → orkestrasyon → verifier…](log/2026-12-13-global-gorev-akisi-arastir-tartis-orkestre-dogrula-kapi.md)
+- **2026-12-13** — [Kapı ajanı: ağır doğrulama ana ajanın çağırdığı ayrı ajan; ana ajan büyük görevde yalnız …](log/2026-12-13-kapi-ajani-ve-ana-ajan-orkestrasyon.md)
+- **2026-12-13** — [Ucuz doğrulama subagent'ta, ağır doğrulama görev sonunda tek ajanda](log/2026-12-13-ucuz-katman-subagent-agir-katman-tek-ajan.md)
+- **2026-12-13** — [Subagent doğrulaması yalnız `cargo check` — ağır kapı tek zincire taşındı](log/2026-12-13-subagent-check-only-kapisi.md)
+- **2026-12-13** — [2026-12-13 — Harness Entegrasyon Araştırması (angelX / Nomos / Andorra Code)](log/2026-12-13-harness-entegrasyon-arastirmasi.md)
+- **2026-12-13** — [2026-12-13 — Computer Use: ikinci geri bildirim turu (pano metni, okuma bütçesi, tek Devr…](log/2026-12-13-computer-geri-bildirim-ikinci-tur.md)
+- **2026-12-13** — [2026-12-13 — Bot geri bildirim araçları (pano, compact, wait_for_window, list_screens, ca…](log/2026-12-13-bot-geri-bildirim-araclari.md)
 - **2026-12-13** — [2026-12-13 — Computer Use: Devral tıklaması, girdi kilidi ve pencere odağı](log/2026-12-13-computer-use-devral-kilit-odak.md)
 - **2026-12-13** — [UI/UX ve Motion Overhaul (Dalga 1 + Dalga 2)](log/2026-12-13-ui-ux-motion-overhaul.md)
 - **2026-12-13** — [2026-12-13 — Overlay görünmezliği + DPI tıklama düzeltmesi (canlı doğrulamalı)](log/2026-12-13-overlay-gorunmezlik-dpi-duzeltme.md)
 - **2026-12-13** — [2026-12-13 — Masaüstü overlay genişlemesi: onay kartı, anlatım balonu, girdi kilidi, onay…](log/2026-12-13-desktop-overlay-onay-anlatim-kilit.md)
 - **2026-12-13** — [2026-12-13 — Computer Use Middleware, Görünürlük Koruması ve Onay/Durum Senkronu](log/2026-12-13-computer-use-middleware-ve-senkron.md)
 - **2026-12-13** — [2026-12-13 — Computer Use Wave 3 (Faz C artıkları + Faz D hazırlığı)](log/2026-12-13-computer-use-faz-d-hazirlik.md)
-- **2026-12-13** — [2026-12-13 — Computer-use araç iyileştirmeleri + sistem geneli overlay](log/2026-12-13-computer-use-arac-iyilestirmeleri-overlay.md)
-- **2026-12-13** — [2026-12-13 — Bilgisayar Oturumu Bot-Tetiklemeli Otomatik Başlatma ve Ekran Üstü Devral / ✕](log/2026-12-13-computer-otomatik-baslatma.md)
-- **2026-12-13** — [2026-12-13 — Canlı ekran overlay: orbit ışıkları, Devral hapı, sağ üst çıkış](log/2026-12-13-canli-ekran-overlay.md)
-- **2026-12-13** — [2026-12-13 — Büyük Dosya Auditi ve Bölme Standardı](log/2026-12-13-buyuk-dosya-auditi.md)
-- **2026-12-12** — [2026-12-12 — UI overhaul + beş denetçinin MAJOR/MINOR bulgularının düzeltmesi (toplu)](log/2026-12-12-ui-overhaul-ve-denetim-duzeltmeleri.md)
-- **2026-12-12** — [2026-12-12 — Sessiz hatalar düzeltme paketi + sağlayıcı birleştirmesi](log/2026-12-12-sessiz-hatalar-provider-duzeltmeleri.md)
-- **2026-12-12** — [2026-12-12 — Sağ panel overhaul (Bot ayarları + İş sekmeleri)](log/2026-12-12-sag-panel-overhaul.md)
-- **2026-12-12** — [2026-12-12 — Sağlayıcı yaşam döngüsü: kurulum/güncelleme/giriş/model favorileri](log/2026-12-12-provider-lifecycle.md)
-- **2026-12-12** — [2026-12-12 — Çoklu sağlayıcı genişletmesi (araştırma + Faz 1/2 uygulama)](log/2026-12-12-provider-genisletme.md)
 <!-- END GENERATED:log -->
 
 ---

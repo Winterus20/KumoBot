@@ -160,7 +160,8 @@ struct PersistentAcp {
     /// server selected or dropped by the mode/allowlist rule), so the fast
     /// path must not reuse this process as-is. The mode itself is not part
     /// of the signature (F14 m1): an unchanged active list reuses the
-    /// session. The permission level *is* part of it (SEC-FIX-A, v5):
+    /// session. The permission level *is* part of it (SEC-FIX-A, v5; retagged
+    /// v6 with the durable-audit parity change):
     /// unlike the mode it is not visible in the server list, it is baked
     /// into the spawn-time permission context.
     computer_mcp_signature: String,
@@ -186,7 +187,7 @@ impl ExternalAgentManager {
         workspace_root: impl Into<PathBuf>,
         db: Db,
     ) -> Self {
-        let copilot = CopilotSdkManager::new(vault.clone(), approval_gate.clone());
+        let copilot = CopilotSdkManager::new(vault.clone(), approval_gate.clone(), db.clone());
         let codex = CodexAppServerManager::new();
         Self {
             vault,
@@ -821,6 +822,9 @@ impl ExternalAgentManager {
                     // therefore gated on the cached level still matching
                     // (SEC-FIX-A); a change evicts to a fresh spawn.
                     permission_level: bot.computer.permission_level,
+                    // The open-level auto-allow writes its durable audit row
+                    // here; an unwritable row denies the action.
+                    db: self.db.clone(),
                     timeout: ACP_PERMISSION_TIMEOUT,
                     // Session working directory, per AcpPermissionContext's
                     // own contract — same root the reverse handlers and
@@ -937,7 +941,7 @@ impl ExternalAgentManager {
                         && cached.cwd == working_dir
                         && cached.isolated_profile == isolated_profile;
                     // Spawn-time level vs this turn's level (SEC-FIX-A). The
-                    // signature already encodes the level (v5), so the fast
+                    // signature already encodes the level (v6), so the fast
                     // path would fail on a change anyway; the explicit check
                     // is what keeps the resume branch below from re-attaching
                     // the stale permission context in-process.

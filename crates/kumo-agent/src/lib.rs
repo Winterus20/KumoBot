@@ -1,6 +1,7 @@
 //! Thin agent state-machine loop, streaming, cancellation, loop breaker, and tool dispatch.
 
 mod background;
+mod browser_elements;
 pub mod computer_gate;
 mod computer_status;
 mod control;
@@ -17,6 +18,7 @@ mod tool_exec;
 mod tools;
 mod turn_entry;
 mod turn_loop;
+mod untrusted;
 pub mod usage_meter;
 
 pub use computer_gate::{ComputerControlPort, ComputerSessionLifecycle};

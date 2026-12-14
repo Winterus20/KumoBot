@@ -1,5 +1,6 @@
 //! Computer-session state (Faz C §3/§4/§5): the proto snapshot per bot,
-//! the Devral/Ajana-geri-ver toggle and Durdur actions, and the live
+//! the takeover/stop state seam (the in-app controls are gone; the
+//! system-wide desktop overlay owns them) and the live
 //! frame poll. State changes arrive two ways and land in the same place
 //! (`apply_computer_session`): the `ComputerSessionChanged` envelope
 //! (state/events.rs) and the GET/start/takeover/stop responses the
@@ -28,6 +29,17 @@ const COMPUTER_FRAME_POLL_SECS: f64 = 0.5;
 /// hammering a dead endpoint every half second.
 const COMPUTER_FRAME_MAX_ERRORS: u32 = 3;
 
+/// Rows the bot panel's Denetim kaydı lists. The endpoint clamps to
+/// `1..=1000`; this is the panel's reading budget, not a wire ceiling —
+/// enough decisions to see a session's shape, few enough to stay one
+/// glance.
+pub const COMPUTER_AUDIT_LIMIT: u32 = 20;
+
+/// Audit refresh cadence while the Bot tab is open: a decision a turn just
+/// made appears without the user pressing anything, at a pace that cannot
+/// be mistaken for live streaming.
+const COMPUTER_AUDIT_POLL_SECS: f64 = 5.0;
+
 fn frame_mime(bytes: &[u8]) -> &'static str {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         "image/png"
@@ -42,9 +54,11 @@ impl AppState {
         self.computer_sessions.get(bot_id)
     }
 
-    /// Whether the selected bot's session can be stopped right now
-    /// (Esc and the card's Durdur button share this gate): any active,
-    /// starting, pending, or transiently disconnected session.
+    /// Whether the selected bot's session can be stopped right now: any
+    /// active, starting, pending, or transiently disconnected session.
+    /// The desktop overlay's stop `✕` and hardware `Esc` answer to the
+    /// same state machine on the server; this gate guards the state
+    /// seam's own stop request.
     pub fn computer_session_stoppable(&self, bot_id: &str) -> bool {
         self.computer_sessions.get(bot_id).is_some_and(|s| {
             matches!(
@@ -59,41 +73,6 @@ impl AppState {
                     | ComputerSessionState::Disconnected
             )
         })
-    }
-
-    /// Whether the bottom-center Devral toggle shows for `bot_id`:
-    /// a live session the human could take over or hand back. Off,
-    /// stopped, disconnected and driverless sessions have no toggle —
-    /// there is nothing to hand over.
-    pub fn computer_takeover_toggle_visible(&self, bot_id: &str) -> bool {
-        self.computer_sessions.get(bot_id).is_some_and(|s| {
-            // Unwired (`holder: None`, SEC-F4): there is no holder to
-            // take from or hand back to — the toggle stays hidden.
-            s.holder.is_some()
-                && matches!(
-                    s.state,
-                    ComputerSessionState::Ready
-                        | ComputerSessionState::BotDriving
-                        | ComputerSessionState::UserDriving
-                        | ComputerSessionState::BotWaiting
-                        | ComputerSessionState::LoginPending
-                        | ComputerSessionState::ApprovalPending
-                )
-        })
-    }
-
-    /// Whether the bottom-center floating overlay bar shows for `bot_id`:
-    /// a live takeover-capable session, a session that is starting, or
-    /// a transiently disconnected session (so the user still sees status
-    /// and can cancel/stop via ✕).
-    pub fn computer_overlay_bar_visible(&self, bot_id: &str) -> bool {
-        self.computer_takeover_toggle_visible(bot_id)
-            || self.computer_sessions.get(bot_id).is_some_and(|s| {
-                matches!(
-                    s.state,
-                    ComputerSessionState::Starting | ComputerSessionState::Disconnected
-                )
-            })
     }
 
     /// Frame freshness for the card, from server-reported ages only:
@@ -188,9 +167,11 @@ impl AppState {
         });
     }
 
-    /// The one Devral/Ajana-geri-ver toggle (Faz C §4.1): bot-held →
-    /// take, human-held → hand back, always with a fresh request id
-    /// (the server's replay key). No auto-return exists anywhere.
+    /// The takeover seam (Faz C §4.1): bot-held → take, human-held →
+    /// hand back, always with a fresh request id (the server's replay
+    /// key). No auto-return exists anywhere. The in-app buttons that
+    /// used to press this are gone (the desktop overlay owns both
+    /// controls); the seam stays the app's one state-machine path.
     pub fn toggle_computer_takeover(&mut self, bot_id: &str) {
         // Single-flight at the state seam: a press while a flight is
         // pending never sends a second takeover (the toggle also
@@ -221,10 +202,11 @@ impl AppState {
     }
 
     /// Durdur (Faz C §4.5): stops the session (which cancels the bot
-    /// turn server-side). Esc reaches this only while the Rune window
-    /// has focus (root_view's key path); the card button always works.
+    /// turn server-side). The stop controls are the desktop overlay's
+    /// (`✕` and hardware `Esc` in its lock module), so no in-app button
+    /// or key calls this any more; the state seam stays here.
     /// Tracked in `computer_stopping` (separate from `computer_loading`
-    /// so periodic 2 s session GET polls never block stop or Esc).
+    /// so periodic 2 s session GET polls never block the stop).
     pub fn stop_computer_session(&mut self, bot_id: &str) {
         if !self.computer_session_stoppable(bot_id) {
             return;
@@ -404,6 +386,67 @@ impl AppState {
             self.send_command(UiCommand::PollComputerFrame { bot_id });
         }
     }
+
+    /// Fetch the selected bot's newest audit rows (`force` = the Yenile
+    /// button and the poll tick, which must refetch even though the list
+    /// already belongs to this bot). Single-flight: a request already in
+    /// flight is never doubled. A failed list keeps its error line and is
+    /// retried by the next due tick.
+    pub fn request_computer_audit_load(&mut self, force: bool) {
+        let Some(bot_id) = self.selected_bot.clone() else {
+            self.computer_audit.clear();
+            self.computer_audit_bot = None;
+            self.computer_audit_loading = false;
+            self.computer_audit_error = None;
+            return;
+        };
+        if self.computer_audit_loading {
+            return;
+        }
+        if !force
+            && self.computer_audit_bot.as_deref() == Some(bot_id.as_str())
+            && self.computer_audit_error.is_none()
+        {
+            return;
+        }
+        if self.computer_audit_bot.as_deref() != Some(bot_id.as_str()) {
+            // Another bot's decisions are not this bot's evidence: drop
+            // them before asking, so the panel never shows one bot's
+            // history under another bot's name while the answer is due.
+            self.computer_audit.clear();
+        }
+        self.computer_audit_bot = Some(bot_id.clone());
+        self.computer_audit_loading = true;
+        self.computer_audit_error = None;
+        self.computer_audit_last_poll = self.last_poll_secs;
+        self.send_command(UiCommand::LoadComputerAudit {
+            bot_id,
+            limit: COMPUTER_AUDIT_LIMIT,
+        });
+    }
+
+    /// Audit refresh while the Bot tab is open (the panel is the only
+    /// surface that lists the decisions). A closed panel or the İş tab asks
+    /// the server for nothing; a bot switch in the open panel loads its own
+    /// list on the first due tick.
+    pub fn tick_computer_audit(&mut self, now_secs: f64) {
+        if self.connection != ConnectionStatus::Live {
+            return;
+        }
+        if !self.right_panel_open || self.right_panel_tab != 0 {
+            return;
+        }
+        if self.selected_bot.is_none() || self.computer_audit_loading {
+            return;
+        }
+        // A bot the list does not belong to yet is due immediately (a
+        // switch must not wait a whole cadence to show its own decisions).
+        let list_is_this_bot = self.computer_audit_bot.as_deref() == self.selected_bot.as_deref();
+        if list_is_this_bot && now_secs - self.computer_audit_last_poll < COMPUTER_AUDIT_POLL_SECS {
+            return;
+        }
+        self.request_computer_audit_load(true);
+    }
 }
 
 #[cfg(test)]
@@ -536,8 +579,9 @@ mod tests {
             "the landed snapshot clears the pending marker"
         );
         assert_eq!(
-            computer_labels::button::takeover_label(Some(ComputerControlHolder::User)),
-            "Ajana geri ver"
+            computer_labels::button::HAND_BACK,
+            "Ajana geri ver",
+            "the dictionary keeps the overlay's wording"
         );
         s.toggle_computer_takeover("bot-1");
         assert_eq!(
@@ -572,7 +616,6 @@ mod tests {
             !s.computer_session_stoppable("bot-1"),
             "a driverless session cannot be stopped into existence"
         );
-        assert!(!s.computer_takeover_toggle_visible("bot-1"));
     }
 
     #[test]
@@ -797,10 +840,10 @@ mod tests {
     }
 
     #[test]
-    fn unwired_holder_hides_the_toggle_and_sends_no_takeover() {
-        // SEC-F4: `holder: None` (unwired) proves no holder — the
-        // toggle must not offer Devral/Ajana-geri-ver against a
-        // fabricated Bot, and a stray press sends nothing.
+    fn unwired_holder_refuses_a_takeover_press() {
+        // SEC-F4: `holder: None` (unwired) proves no holder — a stray
+        // takeover press must not fabricate a Bot holder, and it sends
+        // nothing to the server.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut raw = serde_json::to_value(dto("bot-1", "ready", "bot")).unwrap();
         raw["holder"] = serde_json::Value::Null;
@@ -808,10 +851,6 @@ mod tests {
         assert_eq!(session.holder, None);
         let mut s = app_with(session);
         s.cmd_tx = Some(tx);
-        assert!(
-            !s.computer_takeover_toggle_visible("bot-1"),
-            "no holder, no toggle"
-        );
         s.toggle_computer_takeover("bot-1");
         assert!(
             s.computer_pending_takeover.is_empty(),
@@ -977,16 +1016,116 @@ mod tests {
     }
 
     #[test]
-    fn starting_and_disconnected_are_stoppable_and_keep_overlay_bar() {
-        for state in ["starting", "disconnected"] {
+    fn the_audit_poll_runs_only_with_the_bot_tab_open_single_flight() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut s = app_with(dto("bot-1", "ready", "bot"));
+        s.cmd_tx = Some(tx);
+        s.last_poll_secs = 100.0;
+
+        // Panel closed: the audit list asks the server for nothing.
+        s.tick_computer_audit(100.0);
+        assert!(rx.try_recv().is_err(), "a closed panel never polls");
+
+        // The İş tab (index 1) is not the Bot tab: decisions are listed
+        // only where the Bilgisayar section lives.
+        s.right_panel_open = true;
+        s.right_panel_tab = 1;
+        s.tick_computer_audit(100.0);
+        assert!(rx.try_recv().is_err(), "only the Bot tab lists decisions");
+
+        // Bot tab: one request, carrying the panel's reading budget.
+        s.right_panel_tab = 0;
+        s.tick_computer_audit(100.0);
+        match rx.try_recv().expect("the open Bot tab loads the list") {
+            UiCommand::LoadComputerAudit { bot_id, limit } => {
+                assert_eq!(bot_id, "bot-1");
+                assert_eq!(limit, COMPUTER_AUDIT_LIMIT);
+            }
+            _ => panic!("expected LoadComputerAudit"),
+        }
+        assert!(s.computer_audit_loading, "the list is marked in flight");
+        assert_eq!(s.computer_audit_bot.as_deref(), Some("bot-1"));
+
+        // While the answer is unanswered, a due tick sends no second one.
+        s.tick_computer_audit(110.0);
+        assert!(rx.try_recv().is_err(), "single-flight: no doubled request");
+
+        // The landing releases the slot; the 5 s cadence still gates the
+        // next refresh, so a poll tick loop cannot hammer the endpoint.
+        s.computer_audit_loading = false;
+        s.tick_computer_audit(103.0);
+        assert!(rx.try_recv().is_err(), "the cadence has not elapsed yet");
+        s.tick_computer_audit(105.0);
+        assert!(
+            matches!(rx.try_recv(), Ok(UiCommand::LoadComputerAudit { .. })),
+            "5 s after the last request the list refreshes"
+        );
+    }
+
+    #[test]
+    fn the_audit_list_belongs_to_its_bot_and_refetches_on_a_bot_switch() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut s = app_with(dto("bot-1", "ready", "bot"));
+        s.cmd_tx = Some(tx);
+        s.computer_audit_bot = Some("bot-1".to_string());
+        s.apply_client_event(ClientEvent::ComputerAuditLoaded {
+            bot_id: "bot-1".to_string(),
+            result: Ok(Vec::new()),
+        });
+
+        // A settled list for this bot is left in place.
+        s.request_computer_audit_load(false);
+        assert!(rx.try_recv().is_err(), "a loaded list is not refetched");
+
+        // Yenile forces a refetch of the same bot.
+        s.request_computer_audit_load(true);
+        match rx.try_recv().expect("force refetches") {
+            UiCommand::LoadComputerAudit { bot_id, .. } => assert_eq!(bot_id, "bot-1"),
+            _ => panic!("expected LoadComputerAudit"),
+        }
+
+        // A bot switch makes the next load a different question, and the
+        // previous bot's rows leave with it: the panel never shows one
+        // bot's decisions under another bot's name.
+        s.computer_audit_loading = false;
+        s.computer_audit = vec![kumo_client::ComputerAuditEntry {
+            decision: "auto_allow".to_string(),
+            created_at: "2026-12-13T14:05:09+00:00".to_string(),
+            ..Default::default()
+        }];
+        s.selected_bot = Some("bot-2".to_string());
+        s.request_computer_audit_load(false);
+        assert!(
+            s.computer_audit.is_empty(),
+            "another bot's decisions are not this bot's evidence"
+        );
+        match rx.try_recv().expect("a bot switch loads the new bot's list") {
+            UiCommand::LoadComputerAudit { bot_id, .. } => assert_eq!(bot_id, "bot-2"),
+            _ => panic!("expected LoadComputerAudit for the new bot"),
+        }
+
+        // An answer for the bot the panel no longer shows is dropped whole.
+        s.apply_client_event(ClientEvent::ComputerAuditLoaded {
+            bot_id: "bot-1".to_string(),
+            result: Ok(Vec::new()),
+        });
+        assert!(
+            s.computer_audit_loading,
+            "a stale answer neither replaces the list nor clears the flight"
+        );
+        assert_eq!(
+            s.computer_audit_bot.as_deref(),
+            Some("bot-2"),
+            "the panel keeps belonging to the selected bot"
+        );
+    }
+
+    #[test]
+    fn starting_and_disconnected_are_stoppable() {        for state in ["starting", "disconnected"] {
             let s = app_with(dto("bot-1", state, "bot"));
             assert!(
                 s.computer_session_stoppable("bot-1"),
                 "{state} must be stoppable"
-            );
-            assert!(
-                s.computer_overlay_bar_visible("bot-1"),
-                "{state} must keep the overlay bar visible"
             );
         }
         for state in ["off", "stopped", "no_driver"] {
@@ -994,10 +1133,6 @@ mod tests {
             assert!(
                 !s.computer_session_stoppable("bot-1"),
                 "{state} must not be stoppable"
-            );
-            assert!(
-                !s.computer_overlay_bar_visible("bot-1"),
-                "{state} must hide the overlay bar"
             );
         }
     }

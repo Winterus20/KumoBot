@@ -192,19 +192,17 @@ pub(super) fn right_panel(
             .map(|m| (m.2, m.3))
             .unwrap_or((960, 540));
         let frame_height = crate::computer_card::frame_height_for_panel(width, src_w, src_h);
-        // Live-frame overlay (Devral pill / top-right exit; the orbit
-        // lights live on the real desktop now): the panel owns the
-        // frame width.
-        let frame_overlay = crate::computer_card::FrameOverlay {
-            width: (width - 52.0).max(120.0),
-        };
+        // No live-frame overlay: the Devral pill and the stop ✕ are the
+        // system-wide desktop overlay's controls, so the panel passes
+        // the card its status facts only. The panel still owns the
+        // frame width through `frame_height`.
         let frame_stopped = s.computer_frame_poll_stopped.contains(&bot_id);
         let pending_takeover = s.computer_pending_takeover.get(&bot_id).copied();
         let action_error = s.computer_action_error.get(&bot_id).map(String::as_str);
         let loading = s.computer_stopping.contains(&bot_id);
         let driver_reason = s.computer_driver_reason(&bot_id);
         body = body.child(panel_section_header("Bilgisayar", theme)).child(
-            crate::computer_card::computer_card_with_overlay(
+            crate::computer_card::computer_card(
                 theme,
                 &facts,
                 s.selected_bot_profile(),
@@ -218,7 +216,6 @@ pub(super) fn right_panel(
                 action_error,
                 loading,
                 driver_reason,
-                frame_overlay,
             ),
         );
         let prompts = [

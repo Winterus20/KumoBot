@@ -527,6 +527,278 @@ async fn batch_actions_enforces_allowlist_sensitive_form_takeover_and_observe() 
     assert_eq!(takeover_driver.calls().len(), 1);
 }
 
+/// `batch_actions` with `observe_after` ends with ONE observe read — the
+/// batch's own post-state walk — which is screenshot-free by default and
+/// marked `observed: true` so the dispatch gate can consume it instead of
+/// taking a second walk.
+#[tokio::test]
+async fn batch_observe_after_is_one_screenshot_free_walk_and_marks_observed() {
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![
+        Ok(edge_window_state_payload(1797123428894416, "s00000001")),
+        Ok(json!({ "content": [{ "type": "text", "text": "clicked" }], "isError": false })),
+        Ok(edge_window_state_payload(1797123428895555, "s00000002")),
+    ]);
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({ "pid": 7700, "window_id": 132144 }),
+        true,
+    )
+    .await
+    .unwrap();
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "batch_actions",
+        json!({
+            "pid": 7700,
+            "window_id": 132144,
+            "delay_ms": 0,
+            "observe_after": true,
+            "steps": [{ "tool": "click", "args": { "element_token": "s00000001:99" } }]
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["isError"], false);
+    assert_eq!(res["structuredContent"]["executed"], 1);
+    assert_eq!(
+        res["structuredContent"]["observed"], true,
+        "the gate consumes this read instead of walking again: {res}"
+    );
+    let calls = driver.calls();
+    assert_eq!(calls.len(), 3, "seed + click + one observe read: {calls:?}");
+    assert_eq!(calls[2].0, "get_window_state");
+    assert_eq!(
+        calls[2].1["include_screenshot"], false,
+        "re-read default is screenshot-free: {:?}",
+        calls[2].1
+    );
+    assert!(
+        calls[2].1.get("max_image_dimension").is_none(),
+        "no screenshot was asked for, so no downscale bound either: {:?}",
+        calls[2].1
+    );
+    // The whole batch costs exactly one tree walk (its observe read).
+    assert_eq!(
+        state.last_read_cost(),
+        ReadCostStats {
+            full_tree_reads: 1,
+            light_polls: 0,
+        }
+    );
+}
+
+/// A batch that did not ask for an observation carries no `observed`
+/// marker and no revision: the gate then takes its own single post-read.
+#[tokio::test]
+async fn batch_without_observe_after_marks_nothing_observed() {
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![
+        Ok(edge_window_state_payload(1797123428894416, "s00000001")),
+        Ok(json!({ "content": [{ "type": "text", "text": "clicked" }], "isError": false })),
+    ]);
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({ "pid": 7700, "window_id": 132144 }),
+        true,
+    )
+    .await
+    .unwrap();
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "batch_actions",
+        json!({
+            "pid": 7700,
+            "window_id": 132144,
+            "delay_ms": 0,
+            "steps": [{ "tool": "click", "args": { "element_token": "s00000001:99" } }]
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["isError"], false);
+    assert!(res["structuredContent"].get("observed").is_none(), "{res}");
+    assert!(res["structuredContent"].get("observation").is_none(), "{res}");
+    // No observe read happened: the batch itself walks nothing.
+    assert_eq!(state.last_read_cost().full_tree_reads, 0);
+}
+
+/// `observe_screenshot: true` still asks for a frame, pre-downscaled to the
+/// 1280x720 class; the batch's own bounds win over that default.
+#[tokio::test]
+async fn batch_observe_screenshot_is_pre_downscaled() {
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![
+        Ok(edge_window_state_payload(1797123428894416, "s00000001")),
+        Ok(json!({ "content": [{ "type": "text", "text": "clicked" }], "isError": false })),
+        Ok(edge_window_state_payload(1797123428895555, "s00000002")),
+    ]);
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({ "pid": 7700, "window_id": 132144 }),
+        true,
+    )
+    .await
+    .unwrap();
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "batch_actions",
+        json!({
+            "pid": 7700,
+            "window_id": 132144,
+            "delay_ms": 0,
+            "observe_after": true,
+            "observe_screenshot": true,
+            "steps": [{ "tool": "click", "args": { "element_token": "s00000001:99" } }]
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["isError"], false);
+    let calls = driver.calls();
+    let observe = &calls[2].1;
+    assert_eq!(observe["include_screenshot"], true);
+    assert_eq!(
+        observe["max_image_dimension"], 1280,
+        "the 1280x720 class is the re-read default: {observe}"
+    );
+    assert!(
+        observe.get("max_width").is_none() && observe.get("max_height").is_none(),
+        "KumoBot keys never reach the driver: {observe}"
+    );
+    // The default box is the 1280x720 class (checked on the observe args
+    // builder itself, so the batch input and the forwarded read can never
+    // drift apart).
+    let default_observe = super::actions::observe_read_args(
+        &json!({ "observe_screenshot": true }),
+        7700,
+        132144,
+    );
+    assert_eq!(default_observe["max_width"], SCREENSHOT_WIDTH);
+    assert_eq!(default_observe["max_height"], SCREENSHOT_HEIGHT);
+
+    // The batch's own bound wins over the default box.
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![
+        Ok(edge_window_state_payload(1797123428894416, "s00000003")),
+        Ok(json!({ "content": [{ "type": "text", "text": "clicked" }], "isError": false })),
+        Ok(edge_window_state_payload(1797123428895555, "s00000004")),
+    ]);
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({ "pid": 7700, "window_id": 132144 }),
+        true,
+    )
+    .await
+    .unwrap();
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "batch_actions",
+        json!({
+            "pid": 7700,
+            "window_id": 132144,
+            "delay_ms": 0,
+            "observe_after": true,
+            "observe_screenshot": true,
+            "observe_max_width": 800,
+            "observe_max_height": 600,
+            "steps": [{ "tool": "click", "args": { "element_token": "s00000003:99" } }]
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    let calls = driver.calls();
+    assert_eq!(
+        calls[2].1["max_image_dimension"], 800,
+        "the batch's own box long edge wins: {:?}",
+        calls[2].1
+    );
+}
+
+/// The KumoBot pre-downscale box (`max_width`/`max_height`) collapses into
+/// the driver's single long-edge bound, the KumoBot keys never reach the
+/// driver, a caller-supplied driver bound is never overwritten, and an
+/// out-of-range box is clamped instead of trusted.
+#[tokio::test]
+async fn get_window_state_translates_pre_downscale_box_to_long_edge_bound() {
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![
+        Ok(edge_window_state_payload(1797123428894416, "s1")),
+        Ok(edge_window_state_payload(1797123428894416, "s2")),
+        Ok(edge_window_state_payload(1797123428894416, "s3")),
+    ]);
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({
+            "pid": 7700, "window_id": 132144, "include_screenshot": true,
+            "max_width": 1280, "max_height": 720
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({
+            "pid": 7700, "window_id": 132144, "include_screenshot": true,
+            "max_width": 900, "max_height": 600, "max_image_dimension": 400
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({ "pid": 7700, "window_id": 132144, "max_width": 99999 }),
+        true,
+    )
+    .await
+    .unwrap();
+    let calls = driver.calls();
+    assert_eq!(
+        calls[0].1["max_image_dimension"], 1280,
+        "1280x720 collapses to the 1280 long edge: {:?}",
+        calls[0].1
+    );
+    assert!(
+        calls[0].1.get("max_width").is_none() && calls[0].1.get("max_height").is_none(),
+        "KumoBot keys are stripped before forwarding: {:?}",
+        calls[0].1
+    );
+    assert_eq!(
+        calls[1].1["max_image_dimension"], 400,
+        "the driver's own bound is never overwritten: {:?}",
+        calls[1].1
+    );
+    assert_eq!(
+        calls[2].1["max_image_dimension"], MAX_SCREENSHOT_LONG_EDGE,
+        "an absurd box is clamped: {:?}",
+        calls[2].1
+    );
+}
+
 #[test]
 fn augment_tools_list_adds_batch_actions_and_new_parameters() {
     let mut resp = json!({
@@ -560,7 +832,7 @@ fn augment_tools_list_adds_batch_actions_and_new_parameters() {
     });
     augment_tools_list_response(&mut resp, "computer-ccddeeff");
     let tools = resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 7);
     assert!(tools.iter().any(|t| t["name"] == "batch_actions"));
     assert!(tools.iter().any(|t| t["name"] == "wait_for_change"));
     assert!(tools.iter().any(|t| t["name"] == "scroll_into_view"));
@@ -1130,6 +1402,247 @@ async fn read_tools_are_never_escalated_on_background_unavailable() {
     let calls = driver.calls();
     assert_eq!(calls.len(), 1, "read must not retry: {calls:?}");
     assert!(calls[0].1.get("delivery_mode").is_none());
+}
+
+/// Driver-shaped `clipboard_read` result: status sentence in the text
+/// layer, payload (when the driver returned one) in `structuredContent.text`.
+fn clipboard_read_result(message: &str, payload: Option<&str>) -> Value {
+    let mut sc = json!({
+        "types": ["Text", "UnicodeText", "HTML Format", "PNG"],
+        "has_text": payload.is_some(),
+    });
+    if let Some(text) = payload {
+        sc["text"] = json!(text);
+        sc["length"] = json!(text.chars().count());
+    }
+    json!({
+        "content": [{ "type": "text", "text": message }],
+        "structuredContent": sc,
+        "isError": false
+    })
+}
+
+const CLIPBOARD_TEXT_REQUESTED_MESSAGE: &str =
+    "Clipboard read succeeded (4 available type(s); text requested)";
+
+/// The model reads the text layer first: the requested clipboard string must
+/// be there, with a size marker, while `structuredContent` stays intact.
+#[tokio::test]
+async fn clipboard_read_text_layer_carries_the_clipboard_text() {
+    let payload = "merhaba dünya\nsecond line ✓";
+    let fixture = clipboard_read_result(CLIPBOARD_TEXT_REQUESTED_MESSAGE, Some(payload));
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![Ok(fixture.clone())]);
+
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "clipboard_read",
+        json!({ "include_text": true }),
+        false,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res["isError"], false);
+    let text = res["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with(CLIPBOARD_TEXT_REQUESTED_MESSAGE),
+        "driver message must stay first: {text}"
+    );
+    assert!(text.contains(payload), "clipboard text missing: {text}");
+    assert!(
+        text.contains(&format!(
+            "--- clipboard text ({} chars) ---",
+            payload.chars().count()
+        )),
+        "size marker missing: {text}"
+    );
+    assert!(!text.contains("[truncated"), "short payload: {text}");
+    assert_eq!(
+        res["structuredContent"], fixture["structuredContent"],
+        "structuredContent must stay byte-identical"
+    );
+    assert_eq!(res["content"].as_array().unwrap().len(), 1);
+}
+
+/// No payload key, or `include_text: false`: the driver sentence is the
+/// whole text layer, byte for byte.
+#[tokio::test]
+async fn clipboard_read_without_payload_or_request_keeps_driver_message() {
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![
+        // `include_text: true` but a binary/image-only read (no `text` key).
+        Ok(clipboard_read_result(
+            "Clipboard read succeeded (4 available type(s); text requested)",
+            None,
+        )),
+        // Text payload present, but the caller opted out.
+        Ok(clipboard_read_result(
+            "Clipboard read succeeded (4 available type(s); text not requested)",
+            Some("secret-ish clipboard body"),
+        )),
+        // Argument omitted and the driver never claimed to return text.
+        Ok(clipboard_read_result(
+            "Clipboard read succeeded (4 available type(s); text not requested)",
+            None,
+        )),
+    ]);
+
+    for args in [
+        json!({ "include_text": true }),
+        json!({ "include_text": false }),
+        json!({}),
+    ] {
+        let res = execute_computer_tool(&mut state, &mut driver, "clipboard_read", args, false)
+            .await
+            .unwrap();
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(
+            !text.contains("--- clipboard text"),
+            "no clipboard block expected: {text}"
+        );
+        assert_eq!(res["content"].as_array().unwrap().len(), 1);
+    }
+}
+
+/// Missing `include_text` falls back to the driver's own wording: when it
+/// says "text requested" the payload is surfaced, matching call 1 above.
+#[tokio::test]
+async fn clipboard_read_unspecified_follows_driver_wording() {
+    let payload = "pano içeriği";
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![Ok(clipboard_read_result(
+        CLIPBOARD_TEXT_REQUESTED_MESSAGE,
+        Some(payload),
+    ))]);
+
+    let res = execute_computer_tool(&mut state, &mut driver, "clipboard_read", json!({}), false)
+        .await
+        .unwrap();
+    let text = res["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains(payload), "{text}");
+    assert!(
+        text.contains(&format!(
+            "--- clipboard text ({} chars) ---",
+            payload.chars().count()
+        )),
+        "{text}"
+    );
+}
+
+/// A driver that already embedded the payload gets no second copy, and the
+/// transform stays out of non-clipboard tools and error results.
+#[tokio::test]
+async fn clipboard_read_does_not_duplicate_already_embedded_text() {
+    let payload = "already echoed by the driver";
+    let embedded = clipboard_read_result(
+        &format!("Clipboard read succeeded (1 available type(s)): {payload}"),
+        Some(payload),
+    );
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![
+        Ok(embedded),
+        // Error result: never touched.
+        Ok(json!({
+            "content": [{ "type": "text", "text": "clipboard_unavailable: locked" }],
+            "structuredContent": { "text": "should not surface", "error_code": "clipboard_unavailable" },
+            "isError": true
+        })),
+        Ok(clipboard_read_result(
+            CLIPBOARD_TEXT_REQUESTED_MESSAGE,
+            Some("typed text"),
+        )),
+    ]);
+
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "clipboard_read",
+        json!({ "include_text": true }),
+        false,
+    )
+    .await
+    .unwrap();
+    let text = res["content"][0]["text"].as_str().unwrap();
+    assert_eq!(text.matches(payload).count(), 1, "{text}");
+    assert!(!text.contains("--- clipboard text"), "{text}");
+
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "clipboard_read",
+        json!({ "include_text": true }),
+        false,
+    )
+    .await
+    .unwrap();
+    let text = res["content"][0]["text"].as_str().unwrap();
+    assert_eq!(text, "clipboard_unavailable: locked", "{text}");
+
+    // Same payload on a non-clipboard tool stays in `structuredContent`.
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_cursor_position",
+        json!({}),
+        false,
+    )
+    .await
+    .unwrap();
+    let text = res["content"][0]["text"].as_str().unwrap();
+    assert!(!text.contains("typed text"), "{text}");
+    assert_eq!(text, CLIPBOARD_TEXT_REQUESTED_MESSAGE, "{text}");
+}
+
+/// A payload above the bound is excerpted and the omission is stated.
+#[tokio::test]
+async fn clipboard_read_truncation_is_marked() {
+    let payload: String = "0123456789".repeat(500); // 5000 chars
+    let total = payload.chars().count();
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![Ok(clipboard_read_result(
+        CLIPBOARD_TEXT_REQUESTED_MESSAGE,
+        Some(payload.as_str()),
+    ))]);
+
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "clipboard_read",
+        json!({ "include_text": true }),
+        false,
+    )
+    .await
+    .unwrap();
+    let text = res["content"][0]["text"].as_str().unwrap();
+    let header = format!("--- clipboard text ({total} chars) ---");
+    assert!(text.contains(&header), "{text}");
+    let body = &text[text.find(&header).unwrap() + header.len()..];
+    let excerpt = body
+        .split_once("\n…[truncated:")
+        .expect("truncation marker")
+        .0
+        .trim_start_matches('\n');
+    assert_eq!(excerpt.chars().count(), MAX_CLIPBOARD_TEXT_CHARS);
+    assert_eq!(excerpt, &payload[..MAX_CLIPBOARD_TEXT_CHARS]);
+    assert!(
+        body.contains(&format!(
+            "…[truncated: {} chars]",
+            total - MAX_CLIPBOARD_TEXT_CHARS
+        )),
+        "{body}"
+    );
+    assert!(
+        text.chars().count() < total,
+        "the text layer must stay bounded: {}",
+        text.chars().count()
+    );
+    assert_eq!(
+        res["structuredContent"]["text"].as_str().unwrap(),
+        payload,
+        "the full payload stays in structuredContent"
+    );
 }
 
 /// The no-token write refusal keeps the guard intact but states the

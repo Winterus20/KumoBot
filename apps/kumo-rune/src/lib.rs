@@ -22,6 +22,7 @@ mod chat;
 // surfaces will call it too).
 mod command_palette;
 mod composer;
+mod computer_audit;
 #[path = "chat/computer_card.rs"]
 mod computer_card;
 mod computer_labels;

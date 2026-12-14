@@ -70,6 +70,17 @@ pub(crate) fn build_router_with_static_dir(
         .route("/bots/{id}/clear", post(handlers::clear_bot))
         .route("/bots/{id}/computer", get(handlers::get_computer_session))
         .route(
+            "/bots/{id}/computer-audit",
+            get(handlers::list_computer_audit),
+        )
+        // The trail outlives its bots (no foreign key in the store), so the
+        // trail-wide read is its own top-level route: `bot_id` is a filter,
+        // never an existence check.
+        .route(
+            "/computer-audit",
+            get(handlers::list_computer_audit_trail),
+        )
+        .route(
             "/bots/{id}/computer/start",
             post(handlers::start_computer_session),
         )

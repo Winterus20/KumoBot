@@ -299,11 +299,18 @@ pub(crate) fn forbidden_tool_for_server<'a>(
 ///   policy and must be evicted exactly once.
 /// - `v5` (SEC-FIX-A, AUDIT-SEC #4): the encoding gained the computer
 ///   **permission level**. The level is captured in the spawn-time ACP
-///   permission context, so a live session spawned under `Rahat` must not
-///   survive a tightening to `Sor`/`Siki` (its auto-allow would outlive
+///   permission context, so a live session spawned under `Open` must not
+///   survive a tightening to `AskAll` (its auto-allow would outlive
 ///   the user's change until the process died); `v4` sessions were
 ///   certified without the level and must be evicted exactly once.
-const SIGNATURE_VERSION: &str = "v5";
+/// - `v6` (durable-audit parity): the level's **token encoding** changed.
+///   The `Open` auto-allow now writes a durable `computer_action_audit` row
+///   instead of only a log line, so a live session spawned under the old
+///   (row-less) meaning of `open` must be evicted rather than reused: its
+///   next auto-allow would still be silent. The field count and ordering are
+///   unchanged — only the token the level encodes to moved — which is
+///   exactly the case a version-only marker exists for.
+const SIGNATURE_VERSION: &str = "v6";
 
 /// Domain separator for every digest in a signature. Hashing is
 /// domain-separated so the digest of one field can never be replayed as the
@@ -326,8 +333,8 @@ const HASH_LANES: u8 = 4;
 ///   bullet), the level is *not* visible in the `mcpServers` list — it is
 ///   captured in the spawn-time ACP permission context, so a level change
 ///   that leaves the active list byte-identical must still move this
-///   signature, or a live session spawned under `Rahat` would keep
-///   auto-allowing after the user tightened the bot to `Sor`/`Siki`, then
+///   signature, or a live session spawned under `Open` would keep
+///   auto-allowing after the user tightened the bot to `AskAll`, then
 /// - the **active** list only — never the raw config (mode is deliberately
 ///   *not* part of it, m1: a mode change that leaves the same set of servers
 ///   selected hands the agent the exact same `mcpServers` list, so reusing
@@ -360,15 +367,17 @@ pub(crate) fn computer_signature(
     )
 }
 
-/// Stable token for the permission level in the signature encoding.
+/// Stable token for the permission mode in the signature encoding.
 /// Hand-matched rather than derived from `{:?}`/serde, so the encoding
 /// stays stable across incidental format changes in `kumo-proto` (the
-/// tokens are the serde snake_case names the level already persists as).
+/// tokens are the serde snake_case names the mode persists as). The legacy
+/// `sor`/`siki` values fold onto one `ask_all` token, so a session spawned
+/// under an old row is still asked under the same mode after upgrade.
 fn permission_level_token(level: ComputerPermissionLevel) -> &'static str {
     match level {
-        ComputerPermissionLevel::Rahat => "rahat",
-        ComputerPermissionLevel::Sor => "sor",
-        ComputerPermissionLevel::Siki => "siki",
+        ComputerPermissionLevel::AskAll => "ask_all",
+        ComputerPermissionLevel::Automatic => "automatic",
+        ComputerPermissionLevel::Open => "open",
     }
 }
 
@@ -465,7 +474,7 @@ mod tests {
 
     /// Permission level for the signature tests that do not exercise a
     /// level change (the level-change test passes each variant explicitly).
-    const LEVEL: ComputerPermissionLevel = ComputerPermissionLevel::Rahat;
+    const LEVEL: ComputerPermissionLevel = ComputerPermissionLevel::Open;
 
     fn config(id: &str, enabled: bool) -> McpServerConfig {
         McpServerConfig {
@@ -980,14 +989,19 @@ mod tests {
 
     #[test]
     fn signature_version_is_the_layout_tag_and_tracks_the_narrowed_list() {
-        // A new field is a layout change, so the tag is v5 (permission
-        // level, SEC-FIX-A) and no v4 session can be certified under it:
-        // a cached v4 signature can never equal a freshly computed one,
-        // which is what locks the old sessions into exactly one evict.
+        // The tag moved to v6 with the durable-audit parity change: the
+        // `Open` level token now means "every auto-allow is stored", so no
+        // v5 session (spawned under the silent meaning) can be certified
+        // under it. A cached v5 signature can never equal a freshly computed
+        // one, which is what locks the old sessions into exactly one evict.
         let empty = computer_signature(LEVEL, &[]);
         assert!(
-            empty.starts_with("2:v5"),
-            "signature layout tag must be v5: {empty}"
+            empty.starts_with("2:v6"),
+            "signature layout tag must be v6: {empty}"
+        );
+        assert!(
+            !empty.starts_with("2:v5"),
+            "no v5 signature may be produced any more: {empty}"
         );
         assert!(
             !empty.starts_with("2:v4"),
@@ -1035,9 +1049,9 @@ mod tests {
 
         // The policy field sits at the head, after the layout tag, and is
         // length-prefixed like every other field (no boundary confusion).
-        assert!(moved.starts_with("2:v5"));
+        assert!(moved.starts_with("2:v6"));
         assert!(
-            moved["2:v5".len()..].starts_with(&format!("{}:", "policy-of-a-later-rule".len())),
+            moved["2:v6".len()..].starts_with(&format!("{}:", "policy-of-a-later-rule".len())),
             "policy field is length-prefixed: {}",
             &moved[..32.min(moved.len())]
         );
@@ -1051,41 +1065,40 @@ mod tests {
     }
 
     #[test]
-    fn signature_moves_with_the_permission_level_even_when_the_list_is_the_same() {
-        // SEC-FIX-A (AUDIT-SEC #4): the permission level is captured in
+    fn signature_moves_with_the_permission_mode_even_when_the_list_is_the_same() {
+        // SEC-FIX-A (AUDIT-SEC #4): the permission mode is captured in
         // the spawn-time ACP permission context, so tightening it
-        // (`Rahat` -> `Sor`/`Siki`) must move the signature even when the
-        // active MCP list is byte-identical — otherwise a live session
-        // spawned under `Rahat` would keep auto-allowing computer-surface
-        // requests after the change, until the process happened to die.
+        // (`Open` -> `AskAll` -> `Automatic`) must move the signature even
+        // when the active MCP list is byte-identical — otherwise a live
+        // session spawned under `Open` would keep auto-allowing
+        // computer-surface requests after the change, until the process
+        // happened to die.
         let active = vec![config("alpha", true), config("browser-x", true)];
-        let relaxed = computer_signature(ComputerPermissionLevel::Rahat, &active);
-        let asked = computer_signature(ComputerPermissionLevel::Sor, &active);
-        let strict = computer_signature(ComputerPermissionLevel::Siki, &active);
-        assert_ne!(
-            relaxed, asked,
-            "a level change alone must change the signature"
-        );
-        assert_ne!(relaxed, strict);
-        assert_ne!(asked, strict);
+        let relaxed = computer_signature(ComputerPermissionLevel::Open, &active);
+        let asked = computer_signature(ComputerPermissionLevel::AskAll, &active);
+        let automatic = computer_signature(ComputerPermissionLevel::Automatic, &active);
+        assert_ne!(relaxed, asked, "a mode change alone must change the signature");
+        assert_ne!(relaxed, automatic);
+        assert_ne!(asked, automatic);
 
-        // Same level + same list -> identical signature, so the reuse
+        // Same mode + same list -> identical signature, so the reuse
         // fast path is preserved exactly (no spurious evict).
         assert_eq!(
             relaxed,
-            computer_signature(ComputerPermissionLevel::Rahat, &active.clone())
+            computer_signature(ComputerPermissionLevel::Open, &active.clone())
         );
 
-        // An empty list still carries the level: the signature of nothing
-        // is not a level-agnostic certificate either.
+        // An empty list still carries the mode: the signature of nothing
+        // is not a mode-agnostic certificate either.
         assert_ne!(
-            computer_signature(ComputerPermissionLevel::Rahat, &[]),
-            computer_signature(ComputerPermissionLevel::Siki, &[])
+            computer_signature(ComputerPermissionLevel::Open, &[]),
+            computer_signature(ComputerPermissionLevel::AskAll, &[])
         );
 
-        // The level field is length-prefixed like every other field.
-        assert!(relaxed.contains("5:rahat"), "{relaxed}");
-        assert!(strict.contains("4:siki"), "{strict}");
+        // The mode field is length-prefixed like every other field.
+        assert!(relaxed.contains("4:open"), "{relaxed}");
+        assert!(asked.contains("7:ask_all"), "{asked}");
+        assert!(automatic.contains("9:automatic"), "{automatic}");
     }
 
     #[test]

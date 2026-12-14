@@ -10,10 +10,12 @@ import type { VmPlacement } from "./VmPlacement";
  *
  * Every field defaults individually, so `{}` (rows written before this
  * config existed) deserializes to the all-default configuration.
- * The default mode is `Computer` with permission `Rahat` by user
- * decision: new bots and bots with no stored computer config start
- * with computer use on. A stored `"off"` always wins — the default
- * never silently rewrites an explicit user choice.
+ * The default mode is `Computer` with permission [`ComputerPermissionLevel::Open`]
+ * (the legacy `rahat` level, folded) by user decision: new bots and bots
+ * with no stored computer config start with computer use on and no
+ * approval prompts — every such action is still written to the durable
+ * audit log. A stored `"off"` always wins — the default never silently
+ * rewrites an explicit user choice.
  */
 export type ComputerConfig = { mode: ComputerMode, permission_level: ComputerPermissionLevel, browser_profile: BrowserProfileKind, captcha_policy: CaptchaPolicy, vm_placement: VmPlacement, mcp_servers: Array<string>, 
 /**
@@ -27,8 +29,8 @@ export type ComputerConfig = { mode: ComputerMode, permission_level: ComputerPer
  */
 visual_input: boolean, 
 /**
- * How long a `ComputerAction` approval (`Sor`/`Siki`) may wait for
- * the user's decision before it is denied automatically (O4).
+ * How long a `ComputerAction` approval (`AskAll`/`Automatic`) may
+ * wait for the user's decision before it is denied automatically (O4).
  * `None` (the default) waits indefinitely — until the user decides
  * or the turn is cancelled. A finite value is in seconds; the
  * store accepts `5..=3600`. Applies only to computer-action

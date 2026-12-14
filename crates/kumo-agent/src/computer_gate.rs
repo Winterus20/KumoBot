@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kumo_proto::{
-    format_mcp_tool_name, frame_fingerprint, is_model_surface_tool_allowed,
+    format_mcp_tool_name, frame_fingerprint, is_model_visible_computer_tool,
     mcp_server_id_from_tool_name, mcp_tool_segment_from_tool_name, ComputerMode,
 };
 use kumo_provider::{ExternalToolProvider, ToolCallOutcome, ToolCallPayload, ToolImageBlock};
@@ -72,6 +72,12 @@ const STOPPED_REFUSAL: &str = "Oturum durduruldu; eylem çalıştırılmadı";
 
 /// Post-okuma bütçesi (§6.2 step 3): tek okuma, 3 sn.
 const POST_READ_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Post-read frame pre-downscale box (1280x720 class). The frame only feeds
+/// the Unverified fallback, so a full-size capture would be pure cost; the
+/// middleware collapses the box to the driver's single long-edge bound.
+const SCREENSHOT_WIDTH: u64 = 1280;
+const SCREENSHOT_HEIGHT: u64 = 720;
 
 /// Who currently drives the computer surface (mirrors proto
 /// `ComputerControlHolder`, C2 slice).
@@ -147,8 +153,137 @@ pub struct ElementMeta {
     pub element_token: String,
     pub role: String,
     pub name: Option<String>,
+    /// The §8 password verdict, projected **fail-closed** from the
+    /// driver's raw tri-state flag ([`PasswordFlag`]): only an explicit
+    /// `is_password: false` clears it, so a read that simply did not say
+    /// reads as a password field and every write into it is refused.
     pub is_password: bool,
     pub value: Option<String>,
+}
+
+/// The driver's answer to "is this a password field?" — three states, not
+/// two (§8). `is_password` used to default to `false` when the read was
+/// silent, which is the one default that turns a sensitive write into a
+/// free one; `Unknown` now counts as sensitive.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PasswordFlag {
+    Known(bool),
+    #[default]
+    Unknown,
+}
+
+impl PasswordFlag {
+    /// Reads the driver's raw `is_password` field. A missing key, a
+    /// non-boolean value or `null` all mean "the read did not say".
+    pub(crate) fn from_payload(value: Option<&Value>) -> Self {
+        match value.and_then(Value::as_bool) {
+            Some(known) => PasswordFlag::Known(known),
+            None => PasswordFlag::Unknown,
+        }
+    }
+
+    /// Fail-closed projection: only a known `false` clears the flag.
+    pub(crate) fn is_sensitive(self) -> bool {
+        !matches!(self, PasswordFlag::Known(false))
+    }
+}
+
+/// Hit-test frame of one element in the driver's window coordinate
+/// space. The driver reports one `frame` object per element
+/// (`{x, y, w, h}`); a click that carries only `x`/`y` is classified by
+/// finding the element that contains that point.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ElementFrame {
+    pub x: i64,
+    pub y: i64,
+    pub w: i64,
+    pub h: i64,
+}
+
+impl ElementFrame {
+    /// Reads the driver's `frame` object (`w`/`h`, or `width`/`height`).
+    pub(crate) fn from_value(value: &Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        let number = |key: &str| obj.get(key).and_then(Value::as_f64);
+        Some(ElementFrame {
+            x: number("x")?.round() as i64,
+            y: number("y")?.round() as i64,
+            w: number("w").or_else(|| number("width"))?.round() as i64,
+            h: number("h").or_else(|| number("height"))?.round() as i64,
+        })
+    }
+
+    /// Whether the element's box contains `(x, y)`. Boxes are half-open,
+    /// so a point on the right/bottom edge belongs to the next element.
+    pub(crate) fn contains(self, x: f64, y: f64) -> bool {
+        if self.w <= 0 || self.h <= 0 {
+            return false;
+        }
+        x >= self.x as f64
+            && x < (self.x + self.w) as f64
+            && y >= self.y as f64
+            && y < (self.y + self.h) as f64
+    }
+
+    /// Box area, the hit-test tie-breaker: the smallest box that contains
+    /// a point is the element the driver would have hit.
+    pub(crate) fn area(self) -> i64 {
+        self.w.max(0).saturating_mul(self.h.max(0))
+    }
+}
+
+/// Per-element facts [`ElementMeta`] cannot carry (that struct is built by
+/// other modules with an exhaustive literal, so no field may be added
+/// there): the raw tri-state password flag, the hit-test frame and the
+/// focus bit. Index-aligned with [`ObservationRecord::elements`] when the
+/// table came through [`observation_from_payload`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ElementFacts {
+    pub element_token: String,
+    pub password: PasswordFlag,
+    pub frame: Option<ElementFrame>,
+    /// `true` when the read marks this element as the focused control.
+    /// Drivers need not report it; when they do not, the gate falls back
+    /// to the last element the bot acted on (see
+    /// [`LastInteraction`]).
+    pub focused: bool,
+}
+
+/// The element the bot last acted on. A `press_key`/`hotkey` Enter
+/// submits whatever has focus, and drivers do not always report focus, so
+/// the gate remembers the target of its own last mutation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LastInteraction {
+    pub element_token: String,
+    pub name: Option<String>,
+}
+
+/// The `browser_snapshot` element table of one bot (Playwright `ref`s).
+///
+/// A separate slot from the window table on purpose: a browser read
+/// carries no pid/window, so folding it into the window observation would
+/// move the desktop/window fresh-read baseline. The gate resolves
+/// `browser_click`/`browser_type` targets from here and never from the
+/// model's own `element` prose.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BrowserElements {
+    pub server_id: String,
+    pub elements: Vec<ElementMeta>,
+}
+
+impl BrowserElements {
+    /// The element a Playwright `ref` names, when the recorded snapshot
+    /// carries it. A ref from an older snapshot simply is not in the last
+    /// table, which is the fail-closed direction (no metadata, no name).
+    pub(crate) fn element_for_ref(&self, reference: &str) -> Option<&ElementMeta> {
+        let reference = reference.trim();
+        if reference.is_empty() {
+            return None;
+        }
+        self.elements
+            .iter()
+            .find(|element| element.element_token == reference)
+    }
 }
 
 /// The last successful observation of one bot (mirrors contract
@@ -160,6 +295,13 @@ pub struct ObservationRecord {
     pub ui_tree_revision: Option<u64>,
     pub snapshot_id: Option<String>,
     pub elements: Vec<ElementMeta>,
+    /// Per-element facts the frozen [`ElementMeta`] cannot carry — the raw
+    /// tri-state password flag, the hit-test frame and the focus bit
+    /// ([`ElementFacts`]). Index-aligned with `elements`.
+    pub facts: Vec<ElementFacts>,
+    /// The element the bot last acted on ([`LastInteraction`]): the focus
+    /// fallback a `press_key`/`hotkey` Enter is classified with.
+    pub last_interaction: Option<LastInteraction>,
     pub invalidated_snapshot_ids: Vec<String>,
     /// Desktop-path change detector (§6.2): fingerprint of the last
     /// desktop payload, computed by this gate at read time.
@@ -173,6 +315,11 @@ pub struct ObservationRecord {
     /// or `content_only_applied: true`), so subsequent mutation post-reads
     /// preserve `content_only: true` instead of wiping web element tokens.
     pub content_only: bool,
+    /// `true` when the read requested the compact projection
+    /// (`compact: true` in the read args, or `compact_applied: true` in
+    /// the payload), so subsequent mutation post-reads preserve
+    /// `compact: true` instead of returning the full tree projection.
+    pub compact: bool,
 }
 
 /// Form-target sensitivity (§8).
@@ -184,7 +331,12 @@ pub enum Sensitivity {
 
 /// Name-pattern second signal (§8): only consulted as a supplement to
 /// the driver's own `is_password` flag, never instead of the pre-tree.
-/// Matched case-insensitively on the element name/label.
+///
+/// Matched against [`normalized_label`], so separators the model cannot
+/// hide behind read alike (`API_KEY`, `API-Key` and `api key` all hit
+/// `api key`). The list spans the credential families that carry a real
+/// secret: account passwords, card secrets, and the API-token / one-time
+/// code / second-factor fields a bot must never type into.
 const SENSITIVE_NAME_PATTERNS: &[&str] = &[
     "password",
     "şifre",
@@ -194,22 +346,65 @@ const SENSITIVE_NAME_PATTERNS: &[&str] = &[
     "kart numarası",
     "card number",
     "security code",
+    "güvenlik kodu",
+    "doğrulama kodu",
+    "api key",
+    "access key",
+    "access token",
+    "secret",
+    "otp",
+    "2fa",
+    "one time code",
+    "contraseña",
 ];
 
-/// Classifies one pre-tree element (§8): the driver's `is_password`
-/// flag is authoritative; name patterns are the second signal.
+/// Comparison form of a free-text element name (§8): Unicode lowercasing
+/// with every non-alphanumeric run folded to a single space, trimmed.
+///
+/// `Gönder ve Kapat` → `gönder ve kapat`; `API-KEY:` → `api key`. The
+/// same folding is what makes the pattern list above separator-agnostic.
+fn normalized_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut pending_separator = false;
+    for c in raw.chars() {
+        if c.is_alphanumeric() {
+            if pending_separator && !out.is_empty() {
+                out.push(' ');
+            }
+            pending_separator = false;
+            out.extend(c.to_lowercase());
+        } else {
+            pending_separator = true;
+        }
+    }
+    out
+}
+
+/// Classifies one pre-tree element (§8). Two signals, both one-way:
+///
+/// - [`ElementMeta::is_password`] is the driver's answer projected
+///   **fail-closed**: a read that did not say counts as a password field
+///   (see [`PasswordFlag`]), so an unknown flag can never read as "plain".
+/// - the name/label patterns above, matched on [`normalized_label`].
+///
+/// A blank or unreadable name adds no evidence of its own; the flag has
+/// already decided that case.
 pub(crate) fn classify_form_target(meta: &ElementMeta) -> Sensitivity {
     if meta.is_password {
         return Sensitivity::Sensitive;
     }
-    if let Some(name) = meta.name.as_deref() {
-        let lowered = name.to_lowercase();
-        if SENSITIVE_NAME_PATTERNS
-            .iter()
-            .any(|pattern| lowered.contains(pattern))
-        {
-            return Sensitivity::Sensitive;
-        }
+    let Some(name) = meta.name.as_deref() else {
+        return Sensitivity::Normal;
+    };
+    let normalized = normalized_label(name);
+    if normalized.is_empty() {
+        return Sensitivity::Normal;
+    }
+    if SENSITIVE_NAME_PATTERNS
+        .iter()
+        .any(|pattern| normalized.contains(pattern))
+    {
+        return Sensitivity::Sensitive;
     }
     Sensitivity::Normal
 }
@@ -230,6 +425,18 @@ pub trait ComputerControlPort: Send + Sync {
     fn park_started(&self, bot_id: &str);
     fn park_ended(&self, bot_id: &str);
     fn note_bound_target(&self, _bot_id: &str, _pid: u32, _window_id: i64) {}
+    /// The last `browser_snapshot` element table of this bot, when a read
+    /// recorded one. Default `None`: no table, no provable `ref`.
+    fn browser_elements(&self, _bot_id: &str) -> Option<BrowserElements> {
+        None
+    }
+    /// Records a passed-through `browser_snapshot` table. The browser read
+    /// arm that calls this lives outside the driver gate (a `browser-`
+    /// call is not a `computer-` dispatch); until it is wired, every
+    /// browser `ref` resolves to `None` and the callers stay fail-closed.
+    fn note_browser_elements(&self, _bot_id: &str, _elements: BrowserElements) {}
+    /// Records the element the bot just acted on (focus fallback).
+    fn note_last_interaction(&self, _bot_id: &str, _interaction: LastInteraction) {}
     fn wait_for_takeover<'a>(
         &'a self,
         _bot_id: &'a str,
@@ -267,10 +474,14 @@ pub trait ComputerSessionLifecycle: Send + Sync {
 struct GateLedger {
     snapshot_id: Option<String>,
     elements: Vec<ElementMeta>,
+    facts: Vec<ElementFacts>,
+    browser: Option<BrowserElements>,
+    last_interaction: Option<LastInteraction>,
     invalidated_snapshot_ids: Vec<String>,
     app_kind: ComputerAppKind,
     last_read_desktop: bool,
     content_only: bool,
+    compact: bool,
     holder_notify: Arc<tokio::sync::Notify>,
 }
 
@@ -365,10 +576,13 @@ impl ComputerControlPort for SharedComputerControl {
                 ui_tree_revision: None,
                 snapshot_id: entry.snapshot_id.clone(),
                 elements: entry.elements.clone(),
+                facts: entry.facts.clone(),
+                last_interaction: entry.last_interaction.clone(),
                 invalidated_snapshot_ids: entry.invalidated_snapshot_ids.clone(),
                 fingerprint: self.lock.desktop_fingerprint(bot_id),
                 desktop: true,
                 content_only: false,
+                compact: false,
             });
         }
         let lock_observation = self.lock.observation(bot_id);
@@ -382,12 +596,15 @@ impl ComputerControlPort for SharedComputerControl {
                 elements: ledger
                     .map(|entry| entry.elements.clone())
                     .unwrap_or_default(),
+                facts: ledger.map(|entry| entry.facts.clone()).unwrap_or_default(),
+                last_interaction: ledger.and_then(|entry| entry.last_interaction.clone()),
                 invalidated_snapshot_ids: ledger
                     .map(|entry| entry.invalidated_snapshot_ids.clone())
                     .unwrap_or_default(),
                 fingerprint: self.lock.desktop_fingerprint(bot_id),
                 desktop: false,
                 content_only: ledger.is_some_and(|entry| entry.content_only),
+                compact: ledger.is_some_and(|entry| entry.compact),
             }),
             (None, Some(ledger)) => Some(ObservationRecord {
                 pid: None,
@@ -395,12 +612,15 @@ impl ComputerControlPort for SharedComputerControl {
                 ui_tree_revision: None,
                 snapshot_id: ledger.snapshot_id.clone(),
                 elements: ledger.elements.clone(),
+                facts: ledger.facts.clone(),
+                last_interaction: ledger.last_interaction.clone(),
                 invalidated_snapshot_ids: ledger.invalidated_snapshot_ids.clone(),
                 fingerprint: self.lock.desktop_fingerprint(bot_id),
                 // Ledger-only entries arise from desktop reads (a window
                 // read writes both ledgers), so they are desktop-scoped.
                 desktop: true,
                 content_only: false,
+                compact: false,
             }),
         }
     }
@@ -411,9 +631,16 @@ impl ComputerControlPort for SharedComputerControl {
             let entry = ledger.entry(bot_id.to_string()).or_default();
             entry.snapshot_id = observation.snapshot_id.clone();
             entry.elements = observation.elements.clone();
+            entry.facts = observation.facts.clone();
+            // A fresh surface read retires any recorded browser table: the
+            // page moved, so a Playwright `ref` from an older snapshot must
+            // no longer resolve (fail-closed on the name, never on a stale
+            // one).
+            entry.browser = None;
             entry.invalidated_snapshot_ids = observation.invalidated_snapshot_ids.clone();
             entry.last_read_desktop = observation.desktop;
             entry.content_only = !observation.desktop && observation.content_only;
+            entry.compact = !observation.desktop && observation.compact;
         }
         if observation.desktop {
             // Desktop-scoped read (§4.4 lists `get_desktop_state` right
@@ -513,9 +740,12 @@ impl ComputerControlPort for SharedComputerControl {
             let entry = ledger.entry(bot_id.to_string()).or_default();
             entry.snapshot_id = None;
             entry.elements.clear();
+            entry.facts.clear();
+            entry.last_interaction = None;
             entry.invalidated_snapshot_ids.clear();
             entry.last_read_desktop = false;
             entry.content_only = false;
+            entry.compact = false;
         }
         self.lock.note_observation(
             bot_id,
@@ -526,6 +756,23 @@ impl ComputerControlPort for SharedComputerControl {
                 at: chrono::Utc::now(),
             },
         );
+    }
+
+    fn browser_elements(&self, bot_id: &str) -> Option<BrowserElements> {
+        self.ledger_lock()
+            .get(bot_id)
+            .and_then(|entry| entry.browser.clone())
+    }
+
+    fn note_browser_elements(&self, bot_id: &str, elements: BrowserElements) {
+        self.ledger_lock().entry(bot_id.to_string()).or_default().browser = Some(elements);
+    }
+
+    fn note_last_interaction(&self, bot_id: &str, interaction: LastInteraction) {
+        self.ledger_lock()
+            .entry(bot_id.to_string())
+            .or_default()
+            .last_interaction = Some(interaction);
     }
 
     fn wait_for_takeover<'a>(
@@ -605,6 +852,7 @@ pub(crate) fn is_mutation_tool(raw_tool: &str) -> bool {
             | "set_window_frame"
             | "batch_actions"
             | "scroll_into_view"
+            | "clipboard_write"
     )
 }
 
@@ -620,6 +868,556 @@ fn is_fresh_read_tool(raw_tool: &str) -> bool {
 /// `element_token` target whose pre-tree metadata classifies Normal.
 fn is_form_write_tool(raw_tool: &str) -> bool {
     matches!(raw_tool, "type_text" | "set_value")
+}
+
+/// The click family of mutation tools: the class whose *element target* can
+/// itself name a sert-sınıf action (`Gönder`, `Sil`, `Delete`, `Pay`).
+///
+/// Typing into a field that happens to be labelled "Send" is not a send, so
+/// the form-write tools stay out of this family by construction; a click is
+/// the one mutation whose whole effect is "press this element".
+fn is_click_tool(raw_tool: &str) -> bool {
+    matches!(
+        raw_tool,
+        "click" | "double_click" | "right_click" | "browser_click"
+    )
+}
+
+/// Playwright argument carrying the model's own description of the target
+/// (`browser_click` → `{ "element": "Send button", "ref": "s1e5" }`).
+const BROWSER_ELEMENT_LABEL_ARG: &str = "element";
+
+/// Playwright argument carrying the snapshot-scoped target reference
+/// (the authoritative one: it is minted by `browser_snapshot`, not by the
+/// model).
+const BROWSER_REF_ARG: &str = "ref";
+
+/// Target name the gate hands the approval side when an Enter-like key
+/// press has no other provable target. `confirm`/`onayla` is the policy
+/// table's form-commit class: an Enter submits whatever the screen was
+/// collecting, so an unprovable one is escalated, never waved through.
+const CONFIRM_TARGET_NAME: &str = "confirm";
+
+/// A point in the last read: a driver `element_token`, or the `(x, y)`
+/// pair of a coordinate-targeted call (window coordinate space, the same
+/// space the driver reports element `frame`s in).
+#[derive(Debug, Clone, Copy)]
+enum TargetPoint<'a> {
+    Token(&'a str),
+    Point(f64, f64),
+}
+
+/// Reads a target point out of one JSON object: an `element_token` when
+/// present, otherwise an `x`/`y` coordinate pair.
+fn target_point(value: &Value) -> Option<TargetPoint<'_>> {
+    if let Some(token) = value
+        .get("element_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        return Some(TargetPoint::Token(token));
+    }
+    let x = value.get("x").and_then(Value::as_f64)?;
+    let y = value.get("y").and_then(Value::as_f64)?;
+    Some(TargetPoint::Point(x, y))
+}
+
+/// Non-blank trimmed element name, the only shape the escalation table
+/// consumes.
+fn element_name(meta: &ElementMeta) -> Option<String> {
+    meta.name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
+/// The element under a coordinate point, from the last read's element
+/// table: the **smallest** named box that contains the point, which is
+/// the element the driver would have hit. `None` when nothing nameable
+/// contains the point (no hit-test data, unknown coordinate) — the
+/// approval side then has no name and its fail-closed path stands.
+///
+/// `facts` is index-aligned with `elements` (both come out of
+/// [`observation_from_payload`]); a record without facts proves no
+/// geometry at all.
+fn element_at_point<'a>(
+    observation: &'a ObservationRecord,
+    x: f64,
+    y: f64,
+) -> Option<&'a ElementMeta> {
+    let mut best: Option<(i64, &'a ElementMeta)> = None;
+    for (idx, meta) in observation.elements.iter().enumerate() {
+        let Some(facts) = observation.facts.get(idx) else {
+            continue;
+        };
+        let Some(frame) = facts.frame else {
+            continue;
+        };
+        if !frame.contains(x, y) || element_name(meta).is_none() {
+            continue;
+        }
+        let area = frame.area();
+        if best.is_none_or(|(best_area, _)| area < best_area) {
+            best = Some((area, meta));
+        }
+    }
+    best.map(|(_, meta)| meta)
+}
+
+/// The name of the control the read marks as focused, when the driver
+/// reports a focus bit at all.
+fn focused_element_name(observation: &ObservationRecord) -> Option<String> {
+    observation
+        .elements
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| observation.facts.get(*idx).is_some_and(|facts| facts.focused))
+        .find_map(|(_, meta)| element_name(meta))
+}
+
+/// The name of the element the bot last acted on ([`LastInteraction`]):
+/// the focus fallback for keys. The recorded token is re-resolved against
+/// the current table first (a post-read mints new tokens for the same
+/// element); the remembered name survives that re-tokenization.
+fn last_interaction_element_name(observation: &ObservationRecord) -> Option<String> {
+    let interaction = observation.last_interaction.as_ref()?;
+    observation
+        .elements
+        .iter()
+        .find(|meta| meta.element_token == interaction.element_token)
+        .and_then(element_name)
+        .or_else(|| {
+            interaction
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        })
+}
+
+/// One target point resolved to its element name (token → table, point →
+/// hit test), pushed onto `names` when provable.
+fn push_point_name(
+    observation: Option<&ObservationRecord>,
+    point: Option<TargetPoint<'_>>,
+    names: &mut Vec<String>,
+) {
+    let (Some(observation), Some(point)) = (observation, point) else {
+        return;
+    };
+    let name = match point {
+        TargetPoint::Token(token) => resolve_element_meta(observation, token).and_then(element_name),
+        TargetPoint::Point(x, y) => element_at_point(observation, x, y).and_then(element_name),
+    };
+    if let Some(name) = name {
+        push_unique(names, name);
+    }
+}
+
+fn push_unique(names: &mut Vec<String>, name: String) {
+    if !names.contains(&name) {
+        names.push(name);
+    }
+}
+
+/// The element one mutation call acts on, for the focus fallback
+/// ([`LastInteraction`]): the click family and form writes name a target
+/// directly, and `drag` names its grab point. Anything else (scroll,
+/// launch, the keys themselves) has no single element worth remembering.
+fn interaction_target(
+    observation: Option<&ObservationRecord>,
+    raw_tool: &str,
+    args: &Value,
+) -> Option<LastInteraction> {
+    let observation = observation?;
+    if !is_click_tool(raw_tool) && !is_form_write_tool(raw_tool) && raw_tool != "drag" {
+        return None;
+    }
+    let meta = match target_point(args)? {
+        TargetPoint::Token(token) => resolve_element_meta(observation, token)?,
+        TargetPoint::Point(x, y) => element_at_point(observation, x, y)?,
+    };
+    Some(LastInteraction {
+        element_token: meta.element_token.clone(),
+        name: element_name(meta),
+    })
+}
+
+/// Whether a `press_key`/`hotkey`/`browser_press_key` call presses an
+/// Enter-like key — the one key that commits a form (`Enter`, `Return`,
+/// `KP_Enter`, and any combination such as `ctrl+Enter`).
+fn is_enter_like_key(raw_tool: &str, args: &Value) -> bool {
+    let keys: Vec<&str> = match raw_tool {
+        "hotkey" => match args.get("keys") {
+            Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect(),
+            Some(Value::String(keys)) => vec![keys.as_str()],
+            _ => args
+                .get("key")
+                .and_then(Value::as_str)
+                .into_iter()
+                .collect(),
+        },
+        _ => args
+            .get("key")
+            .and_then(Value::as_str)
+            .into_iter()
+            .collect(),
+    };
+    keys.iter().any(|key| {
+        let lowered = key.to_ascii_lowercase();
+        lowered.contains("enter") || lowered.contains("return")
+    })
+}
+
+/// The recorded `browser_snapshot` table of exactly this server: a table
+/// recorded for another `browser-` server proves nothing about this one's
+/// `ref`s, so it is filtered out here rather than resolved against.
+fn browser_table_for(
+    control: Option<&dyn ComputerControlPort>,
+    bot_id: &str,
+    server_id: &str,
+) -> Option<BrowserElements> {
+    control
+        .and_then(|control| control.browser_elements(bot_id))
+        .filter(|table| table.server_id == server_id)
+}
+
+/// Playwright's authoritative target for one `browser_` call, resolved
+/// from the recorded `browser_snapshot` table.
+///
+/// `ref` is the real target: the model cannot rename it, so a click that
+/// claims `{ "element": "Button" }` while its `ref` points at "Gönder"
+/// classifies as the send it is. The model's `element` prose is only
+/// consulted when the call carries **no** `ref` at all (Playwright then
+/// resolves the label itself, so the label *is* the locator) — and even
+/// then it can only escalate. A `ref` the table cannot prove (no browser
+/// read recorded, stale snapshot, unknown id) yields `None`: no name,
+/// never the model's own word for it.
+fn browser_target_name(args: &Value, table: Option<&BrowserElements>) -> Option<String> {
+    let reference = args
+        .get(BROWSER_REF_ARG)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|reference| !reference.is_empty());
+    if let Some(reference) = reference {
+        let meta = table.and_then(|table| table.element_for_ref(reference))?;
+        return element_name(meta);
+    }
+    args.get(BROWSER_ELEMENT_LABEL_ARG)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .map(str::to_string)
+}
+
+/// Collects the names of every element one mutation call targets, at the
+/// highest amplification it can prove.
+///
+/// Shapes covered (each was a way to hide a sert-sınıf action behind a
+/// harmless-looking call):
+///
+/// - **click family** — `element_token` from the element table, or the
+///   `(x, y)` of a coordinate click resolved by hit test;
+/// - **`browser_click`** — the `ref` from the recorded snapshot table, or
+///   (only when no `ref` exists) the model's `element` label;
+/// - **`drag`** (driver and `browser_drag`) — both endpoints
+///   (`from`/`to`, `start`/`end`, `source`/`target`, or `startRef`/
+///   `endRef` on the browser clone), since either side can be the
+///   class-bearing element;
+/// - **`press_key`/`hotkey`/`browser_press_key`** — an Enter-like key
+///   commits a form: the focused (or last-interacted) element's name plus
+///   the `confirm` target, so the policy table sees both signals and picks
+///   its own precedence;
+/// - **`batch_actions`** — every `steps[]`/`actions[]` click-family step,
+///   recursively resolved, because the batch name alone proved nothing
+///   about the eight clicks inside it.
+///
+/// Names are returned raw (as the UI spells them) so the policy table's
+/// own word matching — including inflected forms — sees exactly what the
+/// user sees.
+fn collect_target_names(
+    server_id: &str,
+    raw_tool: &str,
+    args: &Value,
+    control: Option<&dyn ComputerControlPort>,
+    bot_id: &str,
+    names: &mut Vec<String>,
+    depth: u8,
+) {
+    // One nesting level is what a batch is; anything deeper is not a
+    // shape this gate dispatches.
+    if depth > 1 {
+        return;
+    }
+    let browser = server_id.starts_with("browser-");
+    match raw_tool {
+        "click" | "double_click" | "right_click" | "browser_click" => {
+            if browser {
+                let table = browser_table_for(control, bot_id, server_id);
+                if let Some(name) = browser_target_name(args, table.as_ref()) {
+                    push_unique(names, name);
+                }
+                return;
+            }
+            let observation = control.and_then(|control| control.observation(bot_id));
+            push_point_name(observation.as_ref(), target_point(args), names);
+        }
+        "drag" | "browser_drag" => {
+            if browser {
+                // The browser clone's drag names its endpoints by `ref`
+                // (`startRef`/`endRef`); an unprovable one contributes
+                // nothing.
+                let table = browser_table_for(control, bot_id, server_id);
+                for key in ["startRef", "endRef", "fromRef", "toRef"] {
+                    let reference = args
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|reference| !reference.is_empty());
+                    let name = reference
+                        .and_then(|reference| {
+                            table
+                                .as_ref()
+                                .and_then(|table| table.element_for_ref(reference))
+                        })
+                        .and_then(element_name);
+                    if let Some(name) = name {
+                        push_unique(names, name);
+                    }
+                }
+                return;
+            }
+            let observation = control.and_then(|control| control.observation(bot_id));
+            for key in ["from", "to", "start", "end", "source", "target"] {
+                if let Some(value) = args.get(key) {
+                    push_point_name(observation.as_ref(), target_point(value), names);
+                }
+            }
+            // A flattened drag (`{element_token: grab}`) carries its grab
+            // point at the top level.
+            push_point_name(observation.as_ref(), target_point(args), names);
+        }
+        "press_key" | "hotkey" | "browser_press_key" => {
+            if !is_enter_like_key(raw_tool, args) {
+                return;
+            }
+            // The browser table carries no focus bit, and a bot's stale
+            // window table must never name a page control: a browser key
+            // contributes the `confirm` marker alone.
+            let target = if browser {
+                None
+            } else {
+                control
+                    .and_then(|control| control.observation(bot_id))
+                    .and_then(|observation| {
+                        focused_element_name(&observation)
+                            .or_else(|| last_interaction_element_name(&observation))
+                    })
+            };
+            if let Some(name) = target {
+                push_unique(names, name);
+            }
+            push_unique(names, CONFIRM_TARGET_NAME.to_string());
+        }
+        "batch_actions" => {
+            for key in ["steps", "actions"] {
+                let Some(steps) = args.get(key).and_then(Value::as_array) else {
+                    continue;
+                };
+                for step in steps {
+                    let step_tool = step
+                        .get("tool")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|tool| !tool.is_empty());
+                    let step_args = step.get("args").unwrap_or(step);
+                    if let Some(step_tool) = step_tool {
+                        collect_target_names(
+                            server_id,
+                            step_tool,
+                            step_args,
+                            control,
+                            bot_id,
+                            names,
+                            depth + 1,
+                        );
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The name(s) of the element a mutation call targets, or `None` when none
+/// can be resolved.
+///
+/// A `computer-` click resolves its target from the last observation
+/// (token, or hit test for a coordinate click). A `browser_` click
+/// resolves the snapshot `ref`, falling back to the model's `element`
+/// only when no `ref` exists. A `text`/`set_value` write is *not* a send —
+/// typing into a field labelled "Send" is not pressing it — so those stay
+/// out. A `drag` resolves both endpoints, an Enter-like `press_key`/
+/// `hotkey` yields focus + `confirm`, and a `batch_actions` call yields
+/// every click-family step inside it.
+///
+/// Multiple resolved names are returned space-joined, in the order the
+/// steps run; the policy side matches them against its own class table,
+/// whose detection order picks the single highest class. That is how a
+/// batch reports the most severe target it contains.
+///
+/// The caller (the approval gate) uses this only to *escalate* a call into
+/// the sert-sınıf baseline; nothing here can widen an exemption, and a
+/// missing name (unwired control, no read, stale snapshot, unprovable ref)
+/// is a missing signal, never a fabricated one.
+pub(crate) fn mutation_target_element_name(
+    server_id: &str,
+    raw_tool: &str,
+    args: &Value,
+    control: Option<&dyn ComputerControlPort>,
+    bot_id: &str,
+) -> Option<String> {
+    let mut names = Vec::new();
+    collect_target_names(server_id, raw_tool, args, control, bot_id, &mut names, 0);
+    if names.is_empty() {
+        None
+    } else {
+        Some(names.join(" "))
+    }
+}
+
+/// Playwright's form writes: a `browser-` clone types into a page field
+/// exactly like the driver's `type_text`/`set_value`, so the same §8
+/// classification governs them.
+fn is_browser_form_write_tool(raw_tool: &str) -> bool {
+    matches!(raw_tool, "browser_type" | "browser_fill_form")
+}
+
+/// The `ref`s one browser form write targets: `browser_type`'s own `ref`,
+/// or every `fields[].ref` of `browser_fill_form`.
+///
+/// `None` when the call does not name its targets completely — a fill with
+/// one ref-less field is unprovable as a whole, because the un-named field
+/// could be the password box.
+fn browser_form_write_refs<'a>(raw_tool: &str, args: &'a Value) -> Option<Vec<&'a str>> {
+    match raw_tool {
+        "browser_type" => args
+            .get(BROWSER_REF_ARG)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|reference| !reference.is_empty())
+            .map(|reference| vec![reference]),
+        "browser_fill_form" => {
+            let fields = args.get("fields").and_then(Value::as_array)?;
+            if fields.is_empty() {
+                return None;
+            }
+            let mut refs = Vec::with_capacity(fields.len());
+            for field in fields {
+                let reference = field
+                    .get(BROWSER_REF_ARG)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|reference| !reference.is_empty())?;
+                refs.push(reference);
+            }
+            Some(refs)
+        }
+        _ => None,
+    }
+}
+
+/// The §8 verdict for a form write, or `None` when the target cannot be
+/// proven (`None` is the fail-closed side: the caller refuses).
+///
+/// - `computer-` drivers: the `element_token`'s pre-tree metadata
+///   ([`resolve_element_meta`] — stale/invalidated snapshots never
+///   resolve) and [`classify_form_target`] over it. The password flag is
+///   tri-state at parse time ([`PasswordFlag`]), so a read that did not
+///   report `is_password` classifies Sensitive.
+/// - `browser-` clones: the `ref`s of `browser_type`/`browser_fill_form`
+///   against the recorded `browser_snapshot` table. No table, or a ref the
+///   table cannot prove, is `None` — the same refusal a driver token with
+///   no metadata gets.
+pub(crate) fn form_write_target_sensitivity(
+    server_id: &str,
+    raw_tool: &str,
+    args: &Value,
+    control: Option<&dyn ComputerControlPort>,
+    bot_id: &str,
+) -> Option<Sensitivity> {
+    if !is_form_write_tool(raw_tool) && !is_browser_form_write_tool(raw_tool) {
+        return None;
+    }
+    let control = control?;
+    if server_id.starts_with("browser-") {
+        let table = browser_table_for(Some(control), bot_id, server_id)?;
+        let refs = browser_form_write_refs(raw_tool, args)?;
+        let mut verdict = Sensitivity::Normal;
+        for reference in refs {
+            let meta = table.element_for_ref(reference)?;
+            if classify_form_target(meta) == Sensitivity::Sensitive {
+                verdict = Sensitivity::Sensitive;
+            }
+        }
+        return Some(verdict);
+    }
+    let observation = control.observation(bot_id)?;
+    let token = args.get("element_token").and_then(Value::as_str)?;
+    let meta = resolve_element_meta(&observation, token)?;
+    Some(classify_form_target(meta))
+}
+
+/// Arguments for one `computer-` driver call: the model's own `risk` claim is
+/// removed before dispatch.
+///
+/// `risk` is a KumoBot gate argument
+/// ([`crate::policy::DECLARED_RISK_ARG`]), read by the approval gate from the
+/// call's original arguments. A cua-driver tool with a strict input schema may
+/// reject an unknown field (and then the model has to retry against a refusal
+/// it cannot understand), so the dispatch copy never carries it. Everything
+/// else is preserved byte-for-byte, and the original value stays untouched for
+/// the audit row and the approval card — both were already built from it.
+///
+/// A `batch_actions` call carries the same gate argument one level down,
+/// inside its `steps[]`/`actions[]` (the model annotates each step with the
+/// risk it claims): those copies are stripped too, otherwise the claim
+/// reaches the driver as an unknown step field. Only `steps`/`actions`
+/// entries are touched — a nested object the driver owns keeps its own
+/// `risk` key untouched.
+pub(crate) fn driver_dispatch_args(args: &Value) -> Value {
+    let Some(object) = args.as_object() else {
+        return args.clone();
+    };
+    let mut stripped = object.clone();
+    let mut changed = stripped.remove(crate::policy::DECLARED_RISK_ARG).is_some();
+    for key in ["steps", "actions"] {
+        if let Some(Value::Array(steps)) = stripped.get_mut(key) {
+            for step in steps.iter_mut() {
+                changed |= strip_step_risk(step);
+            }
+        }
+    }
+    if !changed {
+        return args.clone();
+    }
+    Value::Object(stripped)
+}
+
+/// Removes one gate `risk` claim from a batch step (at the step itself and
+/// inside its `args` object). Returns whether anything was removed.
+fn strip_step_risk(step: &mut Value) -> bool {
+    let Some(step) = step.as_object_mut() else {
+        return false;
+    };
+    let mut changed = step.remove(crate::policy::DECLARED_RISK_ARG).is_some();
+    if let Some(Value::Object(step_args)) = step.get_mut("args") {
+        changed |= step_args.remove(crate::policy::DECLARED_RISK_ARG).is_some();
+    }
+    changed
 }
 
 /// The `(server_id, raw_tool)` pair of a `computer-` driver call, or
@@ -649,6 +1447,40 @@ async fn call_payload(
             .map_err(|e| format!("external tool '{name}' error: {e}"))
     })
     .await
+}
+
+/// The post observation a `batch_actions` call already made for itself.
+///
+/// A batch that ended with `observe_after` ran one `get_window_state` and
+/// reports that read's structured payload under
+/// `structuredContent.observation` (with `observed: true`). That IS the
+/// gate's §6.2 step 3 post-read: consuming it keeps the mutation at exactly
+/// one full tree walk instead of re-walking right after the batch.
+///
+/// Only a usable record counts: no pid/window/revision means the read did
+/// not really observe a window, and the gate then takes its own post-read.
+fn batch_embedded_observation(payload: &ToolCallPayload) -> Option<ObservationRecord> {
+    let structured = payload.structured.as_ref()?;
+    if structured.get("observed").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let observation = structured.get("observation")?.clone();
+    if !observation.is_object() {
+        return None;
+    }
+    let record = observation_from_payload(
+        &ToolCallPayload {
+            text: String::new(),
+            is_error: false,
+            images: Vec::new(),
+            structured: Some(observation),
+        },
+        false,
+    );
+    let usable = record.pid.is_some()
+        && record.window_id.is_some()
+        && record.ui_tree_revision.is_some();
+    usable.then_some(record)
 }
 
 /// Builds the observation record from one read payload. Revision,
@@ -687,6 +1519,10 @@ fn observation_from_payload(payload: &ToolCallPayload, desktop: bool) -> Observa
         && field("content_only_applied")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+    record.compact = !desktop
+        && field("compact_applied")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     record.snapshot_id = field("snapshot_id")
         .and_then(Value::as_str)
         .map(str::to_string);
@@ -698,33 +1534,41 @@ fn observation_from_payload(payload: &ToolCallPayload, desktop: bool) -> Observa
             .collect();
     }
     if let Some(elements) = field("elements").and_then(Value::as_array) {
-        record.elements = elements
-            .iter()
-            .filter_map(|element| {
-                let element_token = element.get("element_token").and_then(Value::as_str)?;
-                Some(ElementMeta {
-                    element_token: element_token.to_string(),
-                    role: element
-                        .get("role")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    name: element
-                        .get("name")
-                        .or_else(|| element.get("label"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    is_password: element
-                        .get("is_password")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    value: element
-                        .get("value")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                })
-            })
-            .collect();
+        for element in elements {
+            let Some(element_token) = element.get("element_token").and_then(Value::as_str) else {
+                continue;
+            };
+            // §8 tri-state: a read that did not say reads as sensitive
+            // (`is_password: true`), never as "plain".
+            let password = PasswordFlag::from_payload(element.get("is_password"));
+            record.facts.push(ElementFacts {
+                element_token: element_token.to_string(),
+                password,
+                frame: element.get("frame").and_then(ElementFrame::from_value),
+                focused: element
+                    .get("focused")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            });
+            record.elements.push(ElementMeta {
+                element_token: element_token.to_string(),
+                role: element
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                name: element
+                    .get("name")
+                    .or_else(|| element.get("label"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                is_password: password.is_sensitive(),
+                value: element
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            });
+        }
     }
     record
 }
@@ -883,11 +1727,12 @@ fn resolve_element_meta<'a>(
 /// Pre-approval refusals for a computer-driver call: the §7 mode rule
 /// (the driver surface exists only in Bilgisayarım/Sanal Makine mode)
 /// and the §4.2 unwired-control refusal. `tool_exec` checks this at
-/// the dispatch surface BEFORE the Sor/Siki approval prompt, so the
-/// user is never prompted for a call that cannot run; this gate
-/// re-checks it (with `control_wired = true`, since it holds a live
-/// control) as defense in depth. Advertise parity is untouched: the
-/// surface/advertise verdicts in `mcp_surface` do not consult this.
+/// the dispatch surface BEFORE the three-mode approval gate (HerŞeyiSor /
+/// Otomatik / Açık) asks, so the user is never prompted for a call that
+/// cannot run; this gate re-checks it (with `control_wired = true`, since
+/// it holds a live control) as defense in depth. Advertise parity is
+/// untouched: the surface/advertise verdicts in `mcp_surface` do not
+/// consult this.
 pub(crate) fn computer_driver_preflight_denial(
     mode: ComputerMode,
     raw_tool: &str,
@@ -1087,9 +1932,11 @@ pub(crate) async fn execute_computer_tool_call(
 
     // §1.7 defense in depth: the advertise filter and the surface gate
     // already refused this name, but the driver branch re-checks the
-    // proto allowlist so no dispatch path can reach the driver with a
-    // non-allowlisted tool (`run_script` must never pass).
-    if !is_model_surface_tool_allowed(server_id, raw_tool) {
+    // proto allowlist *and* the model-visibility mask so no dispatch
+    // path can reach the driver with a non-allowlisted (`run_script`
+    // must never pass) or model-withheld tool — the mask lives in one
+    // function so advertise, dispatch and this last check cannot drift.
+    if !is_model_visible_computer_tool(server_id, raw_tool) {
         return ToolCallOutcome::plain(
             format!("tool '{raw_tool}' is not exposed for computer use on server '{server_id}'"),
             true,
@@ -1165,19 +2012,24 @@ pub(crate) async fn execute_computer_tool_call(
 
     // §8 güvenli form: text writes only against an element_token whose
     // pre-tree metadata classifies Normal. Coordinate writes carry no
-    // metadata, so they are refused outright in this slice.
+    // metadata, so they are refused outright in this slice. The verdict
+    // comes from one resolver for both surfaces
+    // ([`form_write_target_sensitivity`]), so the driver path and the
+    // browser clone cannot drift; the password signal is tri-state at
+    // parse time ([`PasswordFlag`]), so a read that did not report
+    // `is_password` classifies Sensitive and the write is refused.
     if is_form_write_tool(raw_tool) {
-        let Some(token) = args.get("element_token").and_then(Value::as_str) else {
+        if args.get("element_token").and_then(Value::as_str).is_none() {
             return ToolCallOutcome::plain(COORDINATE_REFUSAL, true);
-        };
-        let meta = pre
-            .as_ref()
-            .and_then(|observation| resolve_element_meta(observation, token));
-        let Some(meta) = meta else {
-            return ToolCallOutcome::plain(META_MISSING_REFUSAL, true);
-        };
-        if classify_form_target(meta) == Sensitivity::Sensitive {
-            return ToolCallOutcome::plain(SENSITIVE_REFUSAL, true);
+        }
+        match form_write_target_sensitivity(server_id, raw_tool, &args, Some(control), bot_id) {
+            Some(Sensitivity::Sensitive) => {
+                return ToolCallOutcome::plain(SENSITIVE_REFUSAL, true);
+            }
+            Some(Sensitivity::Normal) => {}
+            // The token exists but no metadata proves it (stale or
+            // invalidated snapshot): no classification, no write.
+            None => return ToolCallOutcome::plain(META_MISSING_REFUSAL, true),
         }
     }
 
@@ -1240,6 +2092,18 @@ pub(crate) async fn execute_computer_tool_call(
     }
     control.note_driver_ok(bot_id);
 
+    // §8 focus fallback: remember which element this successful mutation
+    // touched. A following `press_key` Enter submits whatever holds focus,
+    // and drivers do not always report a focus bit — the approval gate then
+    // classifies the key against this element instead of guessing. Recorded
+    // after the dispatch (and after the error return above), so a refused
+    // or failed call never becomes the remembered target.
+    if mutation {
+        if let Some(interaction) = interaction_target(pre.as_ref(), raw_tool, &args) {
+            control.note_last_interaction(bot_id, interaction);
+        }
+    }
+
     let capped_text =
         tools::cap_tool_output(payload.text.clone(), tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES);
 
@@ -1255,6 +2119,11 @@ pub(crate) async fn execute_computer_tool_call(
                 && args.get("content_only").and_then(Value::as_bool) == Some(true)
             {
                 obs.content_only = true;
+            }
+            if raw_tool == "get_window_state"
+                && args.get("compact").and_then(Value::as_bool) == Some(true)
+            {
+                obs.compact = true;
             }
             control.note_observation(bot_id, obs);
         } else if raw_tool == "bring_to_front" {
@@ -1298,6 +2167,24 @@ pub(crate) async fn execute_computer_tool_call(
         return ToolCallOutcome::plain(USER_TOOK_CONTROL_REFUSAL, true);
     }
 
+    // §6.2 step 3: exactly ONE post-read per mutation. A `batch_actions`
+    // call that already ended with its own observation (`observe_after`)
+    // carries that read's revision/snapshot/elements in
+    // `structuredContent.observation`, so the gate consumes it instead of
+    // walking the tree a second time: one batch = one full walk, never two
+    // back to back.
+    let embedded_post = if raw_tool == "batch_actions" {
+        batch_embedded_observation(&payload)
+    } else {
+        None
+    };
+    if embedded_post.is_some() {
+        tracing::debug!(
+            tool = raw_tool,
+            "batch observation consumed as the post-read; no second tree walk"
+        );
+    }
+
     // §6.2 step 3: exactly ONE post-read, never a mutation retry.
     // For `launch_app`, resolve the newly launched window target from the
     // driver's structured output (falling back to `get_desktop_state` when
@@ -1314,43 +2201,57 @@ pub(crate) async fn execute_computer_tool_call(
     };
     let preserve_content_only =
         raw_tool != "launch_app" && pre.as_ref().is_some_and(|obs| obs.content_only);
-    // The window post-read asks for a screenshot exactly when the visual
-    // policy allows forwarding (§4.4): same single post-read, no second
-    // read. With `false` the driver returns no frame at all and the
-    // Unverified forwarding below could never fire on this (primary)
-    // path. The fetched frame is forwarded only on Unverified;
-    // Confirmed/ObservedChanged fetch-and-drop it (classified from the
-    // same payload, pixels never reach the model).
-    let (post_tool, post_args) = match window_target {
-        Some((pid, window_id)) => {
-            let mut post_args = serde_json::json!({
-                "pid": pid,
-                "window_id": window_id,
-                "include_screenshot": visual_policy.allows(),
-                "timeout_ms": 1000,
-            });
-            if preserve_content_only {
-                post_args["content_only"] = serde_json::json!(true);
+    let preserve_compact = raw_tool != "launch_app" && pre.as_ref().is_some_and(|obs| obs.compact);
+    let post_payload = if embedded_post.is_some() {
+        None
+    } else {
+        // The window post-read asks for a screenshot exactly when the visual
+        // policy allows forwarding (§4.4): same single post-read, no second
+        // read. With `false` the driver returns no frame at all and the
+        // Unverified forwarding below could never fire on this (primary)
+        // path. The fetched frame is forwarded only on Unverified;
+        // Confirmed/ObservedChanged fetch-and-drop it (classified from the
+        // same payload, pixels never reach the model).
+        let (post_tool, post_args) = match window_target {
+            Some((pid, window_id)) => {
+                let mut post_args = serde_json::json!({
+                    "pid": pid,
+                    "window_id": window_id,
+                    "include_screenshot": visual_policy.allows(),
+                    // The post-read frame is a classification fallback, never
+                    // the model's primary view: ask for the 1280x720 class
+                    // instead of a full-size capture (KumoBot-only keys the
+                    // middleware collapses to the driver's long-edge bound).
+                    "max_width": SCREENSHOT_WIDTH,
+                    "max_height": SCREENSHOT_HEIGHT,
+                    "timeout_ms": 1000,
+                });
+                if preserve_content_only {
+                    post_args["content_only"] = serde_json::json!(true);
+                }
+                if preserve_compact {
+                    post_args["compact"] = serde_json::json!(true);
+                }
+                ("get_window_state", post_args)
             }
-            ("get_window_state", post_args)
+            None => (
+                "get_desktop_state",
+                serde_json::json!({ "max_image_dimension": 480 }),
+            ),
+        };
+        let post_exposed = format_mcp_tool_name(server_id, post_tool);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
+            }
+            _ = control.wait_for_takeover(bot_id) => {
+                return ToolCallOutcome::plain(USER_TOOK_CONTROL_REFUSAL, true);
+            }
+            res = call_payload(provider, &post_exposed, post_args, POST_READ_TIMEOUT) => res
+                .ok()
+                .filter(|post| !post.is_error),
         }
-        None => (
-            "get_desktop_state",
-            serde_json::json!({ "max_image_dimension": 480 }),
-        ),
-    };
-    let post_exposed = format_mcp_tool_name(server_id, post_tool);
-    let post_payload = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => {
-            return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
-        }
-        _ = control.wait_for_takeover(bot_id) => {
-            return ToolCallOutcome::plain(USER_TOOK_CONTROL_REFUSAL, true);
-        }
-        res = call_payload(provider, &post_exposed, post_args, POST_READ_TIMEOUT) => res
-            .ok()
-            .filter(|post| !post.is_error),
     };
     if cancel.is_cancelled() {
         return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
@@ -1358,12 +2259,20 @@ pub(crate) async fn execute_computer_tool_call(
     if control.holder(bot_id) != ComputerHolder::Bot {
         return ToolCallOutcome::plain(USER_TOOK_CONTROL_REFUSAL, true);
     }
-    let post = post_payload
-        .as_ref()
-        .map(|payload| observation_from_payload(payload, post_tool == "get_desktop_state"));
+    // The post observation is either the batch's own end read or the single
+    // post-read taken above; the desktop flag follows which tool produced it
+    // (`get_desktop_state` is only used when no window is bound).
+    let post = embedded_post.clone().or_else(|| {
+        post_payload
+            .as_ref()
+            .map(|payload| observation_from_payload(payload, window_target.is_none()))
+    });
     if let Some(mut post_observation) = post.clone() {
-        if preserve_content_only && post_tool == "get_window_state" {
+        if preserve_content_only && window_target.is_some() {
             post_observation.content_only = true;
+        }
+        if preserve_compact && window_target.is_some() {
+            post_observation.compact = true;
         }
         // §6.2 step 5: the post tree becomes the observation baseline.
         // A desktop post carries no window identity; keep the pre
@@ -1474,10 +2383,16 @@ pub(crate) async fn execute_computer_tool_call(
     // Faz D §4.4: only an Unverified post-state forwards the post-read
     // frame (one frame — the model's only "what happened?" answer);
     // Confirmed/ObservedChanged keep the text line alone. The
-    // classification above already consumed the same post payload.
+    // classification above already consumed the same post payload. When the
+    // batch carried its own observation, its frame (only requested via
+    // `observe_screenshot`) is the same one-frame answer.
     let images = if outcome == ControlOutcome::Unverified {
-        post_payload
-            .as_ref()
+        let frame_source = post_payload.as_ref().or(if embedded_post.is_some() {
+            Some(&payload)
+        } else {
+            None
+        });
+        frame_source
             .map(|post| forwardable_images(post, visual_policy, &mut text))
             .unwrap_or_default()
     } else {
@@ -1555,6 +2470,8 @@ mod tests {
         needs_fresh_read: bool,
         parked: u32,
         observation: Option<ObservationRecord>,
+        browser: Option<BrowserElements>,
+        last_interaction: Option<LastInteraction>,
         app_kind: ComputerAppKind,
         actions: Vec<ActionRecord>,
         driver_ok: usize,
@@ -1599,6 +2516,10 @@ mod tests {
             self.inner.lock().unwrap().observation = Some(observation);
         }
 
+        fn seed_browser(&self, elements: BrowserElements) {
+            self.inner.lock().unwrap().browser = Some(elements);
+        }
+
         fn actions(&self) -> Vec<ActionRecord> {
             self.inner.lock().unwrap().actions.clone()
         }
@@ -1631,19 +2552,26 @@ mod tests {
                 inner.holder = ComputerHolder::User;
                 inner.epoch += 1;
             }
-            inner.observation.clone()
+            let last_interaction = inner.last_interaction.clone();
+            let mut record = inner.observation.clone();
+            if let Some(record) = record.as_mut() {
+                record.last_interaction = last_interaction;
+            }
+            record
         }
 
         fn note_observation(&self, _bot_id: &str, observation: ObservationRecord) {
             // Mirrors the production guard: the flag clears only on a
             // desktop-scoped read (fingerprint or not) or a full window
             // triple (pid + window_id + revision); anything else is
-            // stored but leaves the fresh-read lock armed.
+            // stored but leaves the fresh-read lock armed. A fresh surface
+            // read also retires the browser table (production parity).
             let clears = observation.desktop
                 || (observation.pid.is_some()
                     && observation.window_id.is_some()
                     && observation.ui_tree_revision.is_some());
             let mut inner = self.inner.lock().unwrap();
+            inner.browser = None;
             inner.observation = Some(observation);
             if clears {
                 inner.needs_fresh_read = false;
@@ -1689,6 +2617,18 @@ mod tests {
                 ui_tree_revision: Some(0),
                 ..ObservationRecord::default()
             });
+        }
+
+        fn browser_elements(&self, _bot_id: &str) -> Option<BrowserElements> {
+            self.inner.lock().unwrap().browser.clone()
+        }
+
+        fn note_browser_elements(&self, _bot_id: &str, elements: BrowserElements) {
+            self.inner.lock().unwrap().browser = Some(elements);
+        }
+
+        fn note_last_interaction(&self, _bot_id: &str, interaction: LastInteraction) {
+            self.inner.lock().unwrap().last_interaction = Some(interaction);
         }
 
         fn wait_for_takeover<'a>(
@@ -1883,10 +2823,23 @@ mod tests {
                 is_password: false,
                 value: Some(value.to_string()),
             }],
+            facts: vec![ElementFacts {
+                element_token: format!("{snapshot}:0"),
+                password: PasswordFlag::Known(false),
+                frame: Some(ElementFrame {
+                    x: 100,
+                    y: 100,
+                    w: 200,
+                    h: 40,
+                }),
+                focused: false,
+            }],
+            last_interaction: None,
             invalidated_snapshot_ids: Vec::new(),
             fingerprint: None,
             desktop: false,
             content_only: false,
+            compact: false,
         }
     }
 
@@ -1901,9 +2854,67 @@ mod tests {
                 "element_token": format!("{snapshot}:0"),
                 "role": "Edit",
                 "label": "Notes",
+                // The §8 tri-state needs an explicit answer: a read that
+                // did not report `is_password` now classifies Sensitive.
+                "is_password": false,
                 "value": value,
+                "frame": { "x": 100, "y": 100, "w": 200, "h": 40 },
             }],
         })
+    }
+
+    /// One element with geometry, for the hit-test / target-name fixtures.
+    fn element(
+        token: &str,
+        role: &str,
+        name: Option<&str>,
+        is_password: bool,
+        frame: Option<(i64, i64, i64, i64)>,
+    ) -> (ElementMeta, ElementFacts) {
+        (
+            ElementMeta {
+                element_token: token.to_string(),
+                role: role.to_string(),
+                name: name.map(str::to_string),
+                is_password,
+                value: None,
+            },
+            ElementFacts {
+                element_token: token.to_string(),
+                password: PasswordFlag::Known(is_password),
+                frame: frame.map(|(x, y, w, h)| ElementFrame { x, y, w, h }),
+                focused: false,
+            },
+        )
+    }
+
+    /// A window observation built from `(ElementMeta, ElementFacts)` pairs
+    /// (the two tables stay index-aligned, exactly like the parser's).
+    fn window_observation_from(
+        revision: u64,
+        snapshot: &str,
+        pairs: Vec<(ElementMeta, ElementFacts)>,
+    ) -> ObservationRecord {
+        let mut record = ObservationRecord {
+            pid: Some(42),
+            window_id: Some(1001),
+            ui_tree_revision: Some(revision),
+            snapshot_id: Some(snapshot.to_string()),
+            ..ObservationRecord::default()
+        };
+        for (meta, facts) in pairs {
+            record.elements.push(meta);
+            record.facts.push(facts);
+        }
+        record
+    }
+
+    /// Marks the element at `idx` as the focused control.
+    fn with_focus(mut record: ObservationRecord, idx: usize) -> ObservationRecord {
+        if let Some(facts) = record.facts.get_mut(idx) {
+            facts.focused = true;
+        }
+        record
     }
 
     async fn run(
@@ -2657,6 +3668,224 @@ mod tests {
         assert!(provider.calls().is_empty());
     }
 
+    /// A `batch_actions` payload carrying the batch's own end observation
+    /// (`observe_after`): revision 11 on snapshot `s2`.
+    fn batch_payload_with_observation(image: Option<&str>, revision: u64) -> ToolCallPayload {
+        ToolCallPayload {
+            text: "batch_actions: 1/1 action(s) executed.\n\n[observe_after]\ntree".to_string(),
+            is_error: false,
+            images: image
+                .map(|data| {
+                    vec![ToolImageBlock {
+                        mime: "image/png".to_string(),
+                        data_base64: data.to_string(),
+                    }]
+                })
+                .unwrap_or_default(),
+            structured: Some(serde_json::json!({
+                "executed": 1,
+                "planned": 1,
+                "failed": false,
+                "observed": true,
+                "ui_tree_revision": revision,
+                "observation": window_state_structured(revision, "s2", ""),
+            })),
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_observe_after_suppresses_the_gate_post_read() {
+        // The batch's `observe_after` read IS the §6.2 step 3 post-read, so
+        // the gate consumes it instead of walking the tree a second time:
+        // one batch = one walk.
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![("batch_actions", batch_payload_with_observation(None, 11))]);
+        let (out, is_error) = run(
+            &provider,
+            &control,
+            "batch_actions",
+            serde_json::json!({
+                "observe_after": true,
+                "steps": [{ "tool": "click", "args": {} }],
+            }),
+        )
+        .await;
+        assert!(!is_error, "{out}");
+        assert!(
+            out.contains("post-state: observed-changed"),
+            "the batch's own observation classifies the post-state: {out}"
+        );
+        assert!(out.contains("revision 10→11"), "{out}");
+        let calls = provider.calls();
+        assert_eq!(
+            calls.len(),
+            1,
+            "only the batch call: no second post-read walk: {calls:?}"
+        );
+        assert!(calls[0].ends_with("__batch_actions"), "{calls:?}");
+        // The consumed observation became the baseline (fresh tokens).
+        let observation = control.observation(BOT).expect("baseline observation");
+        assert_eq!(observation.snapshot_id.as_deref(), Some("s2"));
+        assert_eq!(observation.ui_tree_revision, Some(11));
+        assert_eq!(observation.pid, Some(42));
+    }
+
+    #[tokio::test]
+    async fn batch_without_observe_after_takes_exactly_one_post_read() {
+        // No embedded observation: the historical single post-read still
+        // runs (exactly one), never two.
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![
+            (
+                "batch_actions",
+                payload(
+                    "batch_actions: 1/1 action(s) executed.",
+                    Some(serde_json::json!({ "executed": 1, "planned": 1 })),
+                ),
+            ),
+            (
+                "get_window_state",
+                payload("tree", Some(window_state_structured(11, "s2", ""))),
+            ),
+        ]);
+        let (out, is_error) = run(
+            &provider,
+            &control,
+            "batch_actions",
+            serde_json::json!({ "steps": [{ "tool": "click", "args": {} }] }),
+        )
+        .await;
+        assert!(!is_error, "{out}");
+        let calls = provider.calls();
+        assert_eq!(
+            calls.len(),
+            2,
+            "batch + exactly one post-read: {calls:?}"
+        );
+        assert!(calls[1].ends_with("__get_window_state"), "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn batch_unusable_observation_falls_back_to_own_post_read() {
+        // `observed: true` but no window identity in the nested record
+        // (degraded read): consuming it would drop the baseline, so the
+        // gate takes its own post-read instead.
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![
+            (
+                "batch_actions",
+                payload(
+                    "batch_actions: 1/1 action(s) executed.",
+                    Some(serde_json::json!({
+                        "executed": 1,
+                        "observed": true,
+                        "observation": { "snapshot_id": "s9" },
+                    })),
+                ),
+            ),
+            (
+                "get_window_state",
+                payload("tree", Some(window_state_structured(11, "s2", ""))),
+            ),
+        ]);
+        let (out, is_error) = run(
+            &provider,
+            &control,
+            "batch_actions",
+            serde_json::json!({ "observe_after": true, "steps": [{ "tool": "click", "args": {} }] }),
+        )
+        .await;
+        assert!(!is_error, "{out}");
+        let calls = provider.calls();
+        assert_eq!(
+            calls.len(),
+            2,
+            "an unusable observation falls back to one post-read: {calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_observation_frame_reaches_unverified_outcome() {
+        // A batch that asked for `observe_screenshot` carries the frame; on
+        // an Unverified post-state that frame is the one "what happened?"
+        // answer — still without any extra read.
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![(
+            "batch_actions",
+            batch_payload_with_observation(Some("aW1nLWJhdGNo"), 10),
+        )]);
+        let outcome = run_outcome(
+            &provider,
+            &control,
+            "batch_actions",
+            serde_json::json!({ "observe_after": true, "observe_screenshot": true, "steps": [{ "tool": "click", "args": {} }] }),
+            enabled_policy(),
+        )
+        .await;
+        assert!(!outcome.is_error, "{outcome:?}");
+        assert!(
+            outcome.text.contains("post-state: unverified"),
+            "same revision means no observed change: {outcome:?}"
+        );
+        assert_eq!(
+            provider.calls().len(),
+            1,
+            "the frame rides the batch payload, no second read"
+        );
+        assert_eq!(outcome.images.len(), 1);
+        assert_eq!(outcome.images[0].data_base64, "aW1nLWJhdGNo");
+    }
+
+    #[tokio::test]
+    async fn window_post_read_frame_is_pre_downscaled() {
+        // The post-read frame only feeds the Unverified fallback, so the
+        // gate asks for the 1280x720 class instead of a full-size capture;
+        // the screenshot flag itself is untouched.
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![
+            (
+                "click",
+                payload(
+                    "clicked",
+                    Some(serde_json::json!({ "effect": "unverifiable" })),
+                ),
+            ),
+            (
+                "get_window_state",
+                window_post_payload("aW1nLWZyYW1l", 10, "s2", ""),
+            ),
+        ]);
+        let _ = run_outcome(
+            &provider,
+            &control,
+            "click",
+            serde_json::json!({}),
+            enabled_policy(),
+        )
+        .await;
+        assert_eq!(
+            provider.screenshot_flag_for("get_window_state"),
+            Some(true),
+            "the screenshot request itself is unchanged"
+        );
+        let post_args = provider
+            .call_args
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(name, _)| name.ends_with("__get_window_state"))
+            .map(|(_, args)| args.clone())
+            .expect("post-read args recorded");
+        assert_eq!(post_args["max_width"], SCREENSHOT_WIDTH);
+        assert_eq!(post_args["max_height"], SCREENSHOT_HEIGHT);
+    }
+
     #[tokio::test]
     async fn background_unavailable_is_passed_through() {
         let control = FakeControl::new();
@@ -2737,17 +3966,51 @@ mod tests {
     #[tokio::test]
     async fn allowlisted_tool_with_control_passes() {
         let control = FakeControl::new();
-        let provider = FakeProvider::new(vec![("get_screen_size", payload("1920x1080", None))]);
-        let (out, is_error) = run(
-            &provider,
-            &control,
-            "get_screen_size",
-            serde_json::json!({}),
-        )
-        .await;
+        // A model-visible read (`get_screen_size` is withheld from the model
+        // surface, so it must never stand in for the happy path here).
+        let provider = FakeProvider::new(vec![("list_windows", payload("window list", None))]);
+        let (out, is_error) = run(&provider, &control, "list_windows", serde_json::json!({})).await;
         assert!(!is_error, "happy path: {out}");
-        assert_eq!(out, "1920x1080");
+        assert_eq!(out, "window list");
         assert_eq!(provider.calls().len(), 1, "reads dispatch exactly once");
+    }
+
+    #[tokio::test]
+    async fn model_hidden_tool_is_refused_at_the_dispatch_gate() {
+        // The last gate keeps the model surface closed even when a path
+        // reaches the driver branch with a name the model never saw. The
+        // refusal is one line and says why.
+        let control = FakeControl::new();
+        let provider = FakeProvider::new(vec![(
+            "get_screen_size",
+            payload("1920x1080", None),
+        )]);
+        for raw in [
+            "get_screen_size",
+            "health_report",
+            "check_permissions",
+            "get_guide",
+            "start_session",
+            "set_window_frame",
+            "get_cursor_position",
+            "set_agent_cursor_enabled",
+        ] {
+            let (out, is_error) = run(&provider, &control, raw, serde_json::json!({})).await;
+            assert!(is_error, "{raw} must be refused: {out}");
+            assert!(
+                out.contains("is not exposed for computer use"),
+                "{raw}: the refusal names the reason: {out}"
+            );
+            assert!(
+                !out.contains('\n'),
+                "{raw}: the refusal is a single line: {out}"
+            );
+        }
+        assert!(
+            provider.calls().is_empty(),
+            "hidden tools never dispatch: {:?}",
+            provider.calls()
+        );
     }
 
     #[test]
@@ -2819,6 +4082,1067 @@ mod tests {
             ..password_meta
         };
         assert_eq!(classify_form_target(&plain_meta), Sensitivity::Normal);
+    }
+
+    #[test]
+    fn driver_dispatch_args_strips_only_the_risk_claim() {
+        // The model's own `risk` claim is KumoBot's gate argument: the driver
+        // copy must not carry it (a strict input schema may reject an
+        // unknown field), while everything else survives byte-for-byte and
+        // the caller's original value stays intact for the audit row/card.
+        let original = serde_json::json!({
+            "element_token": "s1:0",
+            "risk": "low",
+            "payload": { "risk": "nested" },
+        });
+        let dispatch = driver_dispatch_args(&original);
+        assert!(dispatch.get("risk").is_none(), "{dispatch}");
+        assert_eq!(
+            dispatch.get("element_token"),
+            Some(&serde_json::json!("s1:0"))
+        );
+        assert_eq!(
+            dispatch["payload"]["risk"],
+            serde_json::json!("nested"),
+            "a nested risk belongs to the driver's own payload"
+        );
+        assert_eq!(
+            original.get("risk"),
+            Some(&serde_json::json!("low")),
+            "the caller keeps the original arguments"
+        );
+
+        // No claim, or no object at all: the same value comes back unchanged.
+        for args in [
+            serde_json::json!({}),
+            serde_json::json!({ "element_token": "s1:0" }),
+            serde_json::json!(null),
+            serde_json::json!("not-an-object"),
+            serde_json::json!([1, 2, 3]),
+        ] {
+            assert_eq!(driver_dispatch_args(&args), args);
+        }
+        // The key is the gate's, whatever type the model put in it.
+        assert!(driver_dispatch_args(&serde_json::json!({ "risk": 0.5 }))
+            .get("risk")
+            .is_none());
+    }
+
+    #[test]
+    fn click_target_name_resolves_from_the_element_table_or_the_browser_label() {
+        let control = FakeControl::new();
+        control.seed(ObservationRecord {
+            pid: Some(42),
+            window_id: Some(1001),
+            ui_tree_revision: Some(7),
+            snapshot_id: Some("s1".to_string()),
+            elements: vec![
+                ElementMeta {
+                    element_token: "s1:0".into(),
+                    role: "Button".into(),
+                    name: Some("Gönder".into()),
+                    is_password: false,
+                    value: None,
+                },
+                ElementMeta {
+                    element_token: "s1:1".into(),
+                    role: "Button".into(),
+                    name: Some("   ".into()),
+                    is_password: false,
+                    value: None,
+                },
+            ],
+            ..ObservationRecord::default()
+        });
+
+        // A driver click resolves the label of the token it presses.
+        let click = serde_json::json!({ "element_token": "s1:0" });
+        let port: &dyn ComputerControlPort = &control;
+        assert_eq!(
+            mutation_target_element_name("computer-y", "click", &click, Some(port), BOT)
+                .as_deref(),
+            Some("Gönder")
+        );
+        // Only the click family: typing into or scrolling the same element
+        // is not a click, so its label proves no sert-sınıf class.
+        for tool in [
+            "type_text",
+            "set_value",
+            "scroll",
+            "invoke_menu",
+            "get_window_state",
+            "bring_to_front",
+        ] {
+            assert_eq!(
+                mutation_target_element_name("computer-y", tool, &click, Some(port), BOT),
+                None,
+                "{tool}"
+            );
+        }
+        // A blank label, an unknown token, or a token from another snapshot
+        // proves nothing (fail-closed: no name, no class).
+        for args in [
+            serde_json::json!({ "element_token": "s1:1" }),
+            serde_json::json!({ "element_token": "s2:0" }),
+            serde_json::json!({ "element_token": 7 }),
+            serde_json::json!({}),
+        ] {
+            assert_eq!(
+                mutation_target_element_name("computer-y", "click", &args, Some(port), BOT),
+                None,
+                "{args}"
+            );
+        }
+        // No wired control = no provable driver label.
+        assert_eq!(
+            mutation_target_element_name("computer-y", "click", &click, None, BOT),
+            None
+        );
+
+        // The browser surface: Playwright's `ref` is the real target, so a
+        // call that only carries the model's prose is not evidence when a
+        // ref exists (see `browser_click_target_is_the_ref_not_the_label`).
+        assert_eq!(
+            mutation_target_element_name(
+                "browser-b1",
+                "browser_click",
+                &serde_json::json!({ "element": "Send message", "ref": "s1e5" }),
+                None,
+                BOT,
+            ),
+            None,
+            "an unresolvable ref proves nothing (fail-closed)"
+        );
+        // With no ref at all, Playwright resolves the label itself, so the
+        // label is the locator and stays an escalation signal.
+        assert_eq!(
+            mutation_target_element_name(
+                "browser-b1",
+                "browser_click",
+                &serde_json::json!({ "element": "Send message" }),
+                None,
+                BOT,
+            )
+            .as_deref(),
+            Some("Send message")
+        );
+        assert_eq!(
+            mutation_target_element_name(
+                "browser-b1",
+                "browser_click",
+                &serde_json::json!({ "element": "   " }),
+                None,
+                BOT,
+            ),
+            None
+        );
+        assert_eq!(
+            mutation_target_element_name(
+                "browser-b1",
+                "browser_navigate",
+                &serde_json::json!({ "element": "Send" }),
+                None,
+                BOT,
+            ),
+            None,
+            "navigation is not a click"
+        );
+    }
+
+    #[test]
+    fn browser_click_target_is_the_ref_not_the_label() {
+        // BLOCKER: `element` is the model's own prose, so `{element:"Button"}`
+        // used to hide a click on "Gönder". The snapshot `ref` is the
+        // authoritative target and must win.
+        let control = FakeControl::new();
+        control.seed_browser(BrowserElements {
+            server_id: "browser-b1".to_string(),
+            elements: vec![
+                ElementMeta {
+                    element_token: "s1e5".into(),
+                    role: "Button".into(),
+                    name: Some("Gönder".into()),
+                    is_password: false,
+                    value: None,
+                },
+                ElementMeta {
+                    element_token: "s1e9".into(),
+                    role: "Button".into(),
+                    name: Some("Ara".into()),
+                    is_password: false,
+                    value: None,
+                },
+            ],
+        });
+        let port: &dyn ComputerControlPort = &control;
+
+        // The ref decides, whatever the label claims.
+        assert_eq!(
+            mutation_target_element_name(
+                "browser-b1",
+                "browser_click",
+                &serde_json::json!({ "element": "Button", "ref": "s1e5" }),
+                Some(port),
+                BOT,
+            )
+            .as_deref(),
+            Some("Gönder"),
+            "the ref names the real target"
+        );
+        assert_eq!(
+            mutation_target_element_name(
+                "browser-b1",
+                "browser_click",
+                &serde_json::json!({ "element": "Delete account", "ref": "s1e9" }),
+                Some(port),
+                BOT,
+            )
+            .as_deref(),
+            Some("Ara"),
+            "the model cannot talk the table into a class"
+        );
+        // A ref the table cannot prove proves no name — and the label is
+        // NOT substituted for it.
+        for args in [
+            serde_json::json!({ "element": "Gönder", "ref": "s9e1" }),
+            serde_json::json!({ "element": "Gönder", "ref": "  s1e5  extra " }),
+        ] {
+            assert_eq!(
+                mutation_target_element_name("browser-b1", "browser_click", &args, Some(port), BOT),
+                None,
+                "{args}"
+            );
+        }
+        // No table recorded (no browser read wired yet) = no ref resolution.
+        assert_eq!(
+            mutation_target_element_name(
+                "browser-b1",
+                "browser_click",
+                &serde_json::json!({ "element": "Gönder", "ref": "s1e5" }),
+                None,
+                BOT,
+            ),
+            None
+        );
+        let empty = FakeControl::new();
+        let empty_port: &dyn ComputerControlPort = &empty;
+        assert_eq!(
+            mutation_target_element_name(
+                "browser-b1",
+                "browser_click",
+                &serde_json::json!({ "element": "Gönder", "ref": "s1e5" }),
+                Some(empty_port),
+                BOT,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn coordinate_click_and_drag_resolve_the_element_under_the_point() {
+        // BLOCKER: `click {x,y}` carried no token, so it classified as
+        // nothing at all. The point is resolved against the last read's
+        // element boxes (smallest named box wins).
+        let pairs = vec![
+            element("s1:0", "Document", None, false, Some((0, 0, 800, 600))),
+            element("s1:1", "Button", Some("Ara"), false, Some((10, 10, 80, 30))),
+            element(
+                "s1:2",
+                "Button",
+                Some("Gönder"),
+                false,
+                Some((600, 540, 120, 40)),
+            ),
+            // A decorative box inside the button's own box with no name:
+            // it must not shadow the named element it sits in.
+            element("s1:3", "Image", None, false, Some((650, 545, 10, 10))),
+            element(
+                "s1:4",
+                "Button",
+                Some("Sil"),
+                false,
+                Some((300, 540, 120, 40)),
+            ),
+        ];
+        let control = FakeControl::new();
+        control.seed(window_observation_from(11, "s1", pairs));
+        let port: &dyn ComputerControlPort = &control;
+
+        // A coordinate click lands on the button the driver would hit.
+        for (x, y, expected) in [
+            (650.0, 560.0, "Gönder"),
+            (40.0, 20.0, "Ara"),
+            (350.0, 555.0, "Sil"),
+        ] {
+            assert_eq!(
+                mutation_target_element_name(
+                    "computer-y",
+                    "click",
+                    &serde_json::json!({ "x": x, "y": y }),
+                    Some(port),
+                    BOT,
+                )
+                .as_deref(),
+                Some(expected),
+                "click at ({x},{y})"
+            );
+        }
+        // Outside every named box: no name at all (the approval side's
+        // fail-closed path, never a guess).
+        for args in [
+            serde_json::json!({ "x": 700.0, "y": 100.0 }),
+            serde_json::json!({ "x": 1000.0, "y": 1000.0 }),
+            serde_json::json!({ "x": "not-a-number", "y": 5 }),
+        ] {
+            assert_eq!(
+                mutation_target_element_name("computer-y", "click", &args, Some(port), BOT),
+                None,
+                "{args}"
+            );
+        }
+        // No observation at all: nothing to hit-test.
+        assert_eq!(
+            mutation_target_element_name(
+                "computer-y",
+                "click",
+                &serde_json::json!({ "x": 650.0, "y": 560.0 }),
+                Some(&FakeControl::new() as &dyn ComputerControlPort),
+                BOT,
+            ),
+            None
+        );
+
+        // BLOCKER: `drag` named no target. Both endpoints are resolved, so
+        // a drag from a delete row into a send button cannot hide behind
+        // the tool name.
+        for args in [
+            serde_json::json!({
+                "from": { "element_token": "s1:4" },
+                "to": { "x": 650.0, "y": 560.0 },
+            }),
+            serde_json::json!({
+                "source": { "element_token": "s1:4" },
+                "target": { "element_token": "s1:2" },
+            }),
+        ] {
+            assert_eq!(
+                mutation_target_element_name("computer-y", "drag", &args, Some(port), BOT)
+                    .as_deref(),
+                Some("Sil Gönder"),
+                "{args}"
+            );
+        }
+        // A drag whose endpoints cannot be proven yields nothing.
+        assert_eq!(
+            mutation_target_element_name(
+                "computer-y",
+                "drag",
+                &serde_json::json!({ "from": { "element_token": "s9:0" }, "to": { "x": 5.0, "y": 5.0 } }),
+                Some(port),
+                BOT,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn press_key_enter_targets_focus_or_last_interaction_with_a_confirm_marker() {
+        // BLOCKER: Enter/Return submits a form and classified as nothing.
+        let pairs = vec![
+            element("s1:0", "Edit", Some("Notes"), false, Some((100, 100, 200, 40))),
+            element(
+                "s1:1",
+                "Button",
+                Some("Gönder"),
+                false,
+                Some((600, 540, 120, 40)),
+            ),
+            element(
+                "s1:2",
+                "Button",
+                Some("Sil"),
+                false,
+                Some((300, 540, 120, 40)),
+            ),
+        ];
+        let control = FakeControl::new();
+        control.seed(with_focus(window_observation_from(11, "s1", pairs), 1));
+        let port: &dyn ComputerControlPort = &control;
+
+        // Focus wins, and the confirm marker rides along so the policy
+        // table can pick its own precedence (send before confirm).
+        for args in [
+            serde_json::json!({ "key": "Enter" }),
+            serde_json::json!({ "key": "Return" }),
+            serde_json::json!({ "key": "KP_Enter" }),
+        ] {
+            assert_eq!(
+                mutation_target_element_name("computer-y", "press_key", &args, Some(port), BOT)
+                    .as_deref(),
+                Some("Gönder confirm"),
+                "{args}"
+            );
+        }
+        // Ctrl+Enter is the same commit through the combination path.
+        for args in [
+            serde_json::json!({ "keys": ["ctrl", "enter"] }),
+            serde_json::json!({ "keys": "CTRL+Return" }),
+        ] {
+            assert_eq!(
+                mutation_target_element_name("computer-y", "hotkey", &args, Some(port), BOT)
+                    .as_deref(),
+                Some("Gönder confirm"),
+                "{args}"
+            );
+        }
+        // Keys that do not commit a form prove nothing.
+        for (tool, args) in [
+            ("press_key", serde_json::json!({ "key": "Tab" })),
+            ("press_key", serde_json::json!({ "key": "ArrowDown" })),
+            ("hotkey", serde_json::json!({ "keys": ["ctrl", "s"] })),
+            ("press_key", serde_json::json!({})),
+        ] {
+            assert_eq!(
+                mutation_target_element_name("computer-y", tool, &args, Some(port), BOT),
+                None,
+                "{tool} {args}"
+            );
+        }
+
+        // No focus bit in the read: the last interaction element supplies
+        // the name (the driver reports no focus for most controls).
+        let no_focus = FakeControl::new();
+        no_focus.seed(window_observation_from(
+            11,
+            "s1",
+            vec![
+                element("s1:2", "Button", Some("Sil"), false, Some((300, 540, 120, 40))),
+            ],
+        ));
+        no_focus.inner.lock().unwrap().last_interaction = Some(LastInteraction {
+            element_token: "s1:2".to_string(),
+            name: Some("Sil".to_string()),
+        });
+        let no_focus_port: &dyn ComputerControlPort = &no_focus;
+        assert_eq!(
+            mutation_target_element_name(
+                "computer-y",
+                "press_key",
+                &serde_json::json!({ "key": "Enter" }),
+                Some(no_focus_port),
+                BOT,
+            )
+            .as_deref(),
+            Some("Sil confirm")
+        );
+
+        // Nothing provable — no read, unwired control — still escalates:
+        // an unknown Enter is the form-commit class, not a free key.
+        assert_eq!(
+            mutation_target_element_name(
+                "computer-y",
+                "press_key",
+                &serde_json::json!({ "key": "Enter" }),
+                None,
+                BOT,
+            )
+            .as_deref(),
+            Some("confirm")
+        );
+        assert_eq!(
+            mutation_target_element_name(
+                "computer-y",
+                "press_key",
+                &serde_json::json!({ "key": "Enter" }),
+                Some(&FakeControl::new() as &dyn ComputerControlPort),
+                BOT,
+            )
+            .as_deref(),
+            Some("confirm")
+        );
+    }
+
+    #[test]
+    fn batch_actions_target_is_the_deepest_class_inside_its_steps() {
+        // BLOCKER: the batch name alone proved nothing about the steps.
+        let pairs = vec![
+            element("s1:0", "Button", Some("Ara"), false, Some((10, 10, 80, 30))),
+            element("s1:1", "Button", Some("Sil"), false, Some((300, 540, 120, 40))),
+            element(
+                "s1:2",
+                "Button",
+                Some("Gönder"),
+                false,
+                Some((600, 540, 120, 40)),
+            ),
+        ];
+        let control = FakeControl::new();
+        control.seed(window_observation_from(11, "s1", pairs));
+        let port: &dyn ComputerControlPort = &control;
+
+        let args = serde_json::json!({
+            "steps": [
+                { "tool": "click", "args": { "element_token": "s1:0" } },
+                // Writing into a field is not a press: it proves no class.
+                { "tool": "type_text", "args": { "element_token": "s1:1", "text": "x" } },
+                { "tool": "double_click", "args": { "element_token": "s1:1" } },
+                { "tool": "right_click", "args": { "element_token": "s1:2" } },
+                { "tool": "press_key", "args": { "key": "Enter" } },
+            ]
+        });
+        assert_eq!(
+            mutation_target_element_name("computer-y", "batch_actions", &args, Some(port), BOT)
+                .as_deref(),
+            // Every resolved target, in step order: the policy table's own
+            // detection order picks the highest class out of them.
+            Some("Ara Sil Gönder confirm")
+        );
+
+        // The same steps under `actions[]` (the flattened shape).
+        let actions = serde_json::json!({
+            "actions": [
+                { "tool": "click", "args": { "x": 650.0, "y": 560.0 } },
+                { "tool": "drag", "args": { "from": { "element_token": "s1:1" }, "to": { "x": 650.0, "y": 560.0 } } }
+            ]
+        });
+        assert_eq!(
+            mutation_target_element_name("computer-y", "batch_actions", &actions, Some(port), BOT)
+                .as_deref(),
+            Some("Gönder Sil"),
+            "the drag endpoints join the click target"
+        );
+
+        // Nothing resolvable inside the batch: no name, never a guess.
+        for args in [
+            serde_json::json!({ "steps": [{ "tool": "type_text", "args": { "element_token": "s1:0", "text": "hi" } }] }),
+            serde_json::json!({ "steps": [{ "tool": "click", "args": { "element_token": "s9:0" } }] }),
+            serde_json::json!({ "steps": [] }),
+            serde_json::json!({}),
+        ] {
+            assert_eq!(
+                mutation_target_element_name("computer-y", "batch_actions", &args, Some(port), BOT),
+                None,
+                "{args}"
+            );
+        }
+        // A nested batch is not a shape this gate dispatches: one level only.
+        let nested = serde_json::json!({
+            "steps": [{ "tool": "batch_actions", "args": { "steps": [{ "tool": "click", "args": { "element_token": "s1:2" } }] } }]
+        });
+        assert_eq!(
+            mutation_target_element_name("computer-y", "batch_actions", &nested, Some(port), BOT),
+            None
+        );
+    }
+
+    #[test]
+    fn batch_dispatch_args_strip_every_step_risk_claim() {
+        let original = serde_json::json!({
+            "risk": "low",
+            "steps": [
+                { "tool": "click", "risk": "low", "args": { "element_token": "s1:0", "risk": "high" } },
+                { "tool": "type_text", "args": { "element_token": "s1:1", "text": "hi" } },
+            ],
+            "actions": [{ "tool": "click", "args": { "element_token": "s1:2" } }],
+            "payload": { "risk": "nested" },
+        });
+        let dispatch = driver_dispatch_args(&original);
+        assert!(dispatch.get("risk").is_none(), "{dispatch}");
+        assert!(
+            dispatch["steps"][0].get("risk").is_none(),
+            "the step's own claim is a gate argument: {dispatch}"
+        );
+        assert!(
+            dispatch["steps"][0]["args"].get("risk").is_none(),
+            "the claim nested in step args must not reach the driver: {dispatch}"
+        );
+        assert_eq!(
+            dispatch["steps"][0]["args"]["element_token"],
+            serde_json::json!("s1:0"),
+            "the step arguments themselves survive byte-for-byte: {dispatch}"
+        );
+        assert_eq!(
+            dispatch["payload"]["risk"],
+            serde_json::json!("nested"),
+            "a nested object the driver owns keeps its own key"
+        );
+        assert_eq!(
+            original["steps"][0]["risk"],
+            serde_json::json!("low"),
+            "the caller keeps the original arguments"
+        );
+
+        // Nothing to strip anywhere: the same value comes back unchanged.
+        for args in [
+            serde_json::json!({ "steps": [{ "tool": "click", "args": { "element_token": "s1:0" } }] }),
+            serde_json::json!({ "steps": "not-an-array" }),
+            serde_json::json!({}),
+        ] {
+            assert_eq!(driver_dispatch_args(&args), args);
+        }
+    }
+
+    #[test]
+    fn sensitive_name_patterns_cover_credentials_and_separators() {
+        // MAJOR: the old table missed API keys, tokens, OTP/2FA and the
+        // Turkish/local spellings, and a separator-renamed label slipped
+        // past a plain substring match.
+        let meta = |name: &str| ElementMeta {
+            element_token: "s:0".to_string(),
+            role: "Edit".to_string(),
+            name: Some(name.to_string()),
+            is_password: false,
+            value: None,
+        };
+        for name in [
+            "Password",
+            "Şifre",
+            "Parola",
+            "PIN",
+            "CVV",
+            "Kart Numarası",
+            "Card number",
+            "Security code",
+            "Güvenlik Kodu",
+            "Doğrulama Kodu",
+            "API_KEY",
+            "API-Key field",
+            "api key",
+            "access key",
+            "Access Token",
+            "client secret",
+            "Secret",
+            "OTP",
+            "2FA code",
+            "one-time code",
+            "One Time Code",
+            "Contraseña",
+        ] {
+            assert_eq!(
+                classify_form_target(&meta(name)),
+                Sensitivity::Sensitive,
+                "{name}"
+            );
+        }
+        for name in ["Notes", "Search", "Ara", "Comment", "Gönder"] {
+            assert_eq!(
+                classify_form_target(&meta(name)),
+                Sensitivity::Normal,
+                "{name} is not a credential field"
+            );
+        }
+        // The driver's own flag still wins outright, and a blank name adds
+        // no evidence of its own.
+        assert_eq!(
+            classify_form_target(&ElementMeta {
+                name: Some("Notes".to_string()),
+                is_password: true,
+                ..meta("x")
+            }),
+            Sensitivity::Sensitive
+        );
+        assert_eq!(
+            classify_form_target(&ElementMeta {
+                name: Some("   ".to_string()),
+                ..meta("x")
+            }),
+            Sensitivity::Normal
+        );
+    }
+
+    #[test]
+    fn password_flag_is_three_state_and_unknown_reads_as_sensitive() {
+        // MAJOR: a silent read used to mean "plain field" (fail-open).
+        assert_eq!(
+            PasswordFlag::from_payload(Some(&serde_json::json!(true))),
+            PasswordFlag::Known(true)
+        );
+        assert_eq!(
+            PasswordFlag::from_payload(Some(&serde_json::json!(false))),
+            PasswordFlag::Known(false)
+        );
+        for silent in [
+            None,
+            Some(&serde_json::json!(null)),
+            Some(&serde_json::json!("false")),
+            Some(&serde_json::json!(0)),
+        ] {
+            assert_eq!(PasswordFlag::from_payload(silent), PasswordFlag::Unknown);
+        }
+        assert!(!PasswordFlag::Known(false).is_sensitive());
+        assert!(PasswordFlag::Known(true).is_sensitive());
+        assert!(
+            PasswordFlag::Unknown.is_sensitive(),
+            "an unknown flag is the sensitive side"
+        );
+    }
+
+    #[tokio::test]
+    async fn silent_password_flag_refuses_the_write_and_a_known_false_one_passes() {
+        // MAJOR end to end: the read never said `is_password`.
+        let silent = observation_from_payload(
+            &payload(
+                "tree",
+                Some(serde_json::json!({
+                    "pid": 42,
+                    "window_id": 1001,
+                    "ui_tree_revision": 10,
+                    "snapshot_id": "s1",
+                    "elements": [{ "element_token": "s1:0", "role": "Edit", "label": "Notes" }],
+                })),
+            ),
+            false,
+        );
+        assert!(
+            silent.elements[0].is_password,
+            "the projection is fail-closed"
+        );
+        assert_eq!(silent.facts[0].password, PasswordFlag::Unknown);
+        let control = FakeControl::new();
+        control.seed(silent);
+        let provider = FakeProvider::new(vec![]);
+        let (out, is_error) = run(
+            &provider,
+            &control,
+            "type_text",
+            serde_json::json!({ "element_token": "s1:0", "text": "hello" }),
+        )
+        .await;
+        assert!(is_error, "a silent flag must refuse the write: {out}");
+        assert!(
+            out.contains("sensitive field writes need the bot's secret line"),
+            "{out}"
+        );
+        assert!(provider.calls().is_empty(), "driver must never see it");
+
+        // An explicit `false` is a known plain field: the write still passes.
+        let known = observation_from_payload(
+            &payload(
+                "tree",
+                Some(serde_json::json!({
+                    "pid": 42,
+                    "window_id": 1001,
+                    "ui_tree_revision": 10,
+                    "snapshot_id": "s1",
+                    "elements": [{ "element_token": "s1:0", "role": "Edit", "label": "Notes", "is_password": false }],
+                })),
+            ),
+            false,
+        );
+        assert_eq!(known.facts[0].password, PasswordFlag::Known(false));
+        control.seed(known);
+        let provider = FakeProvider::new(vec![
+            (
+                "set_value",
+                payload(
+                    "wrote",
+                    Some(serde_json::json!({
+                        "effect": "confirmed",
+                        "evidence": [{ "kind": "value_readback" }],
+                    })),
+                ),
+            ),
+            (
+                "get_window_state",
+                payload("tree", Some(window_state_structured(10, "s2", "hello"))),
+            ),
+        ]);
+        let (out, is_error) = run(
+            &provider,
+            &control,
+            "set_value",
+            serde_json::json!({ "element_token": "s1:0", "value": "hello" }),
+        )
+        .await;
+        assert!(!is_error, "a known false flag keeps writing free: {out}");
+        assert!(out.contains("post-state: confirmed"), "{out}");
+    }
+
+    #[test]
+    fn browser_form_writes_classify_from_the_snapshot_table_or_refuse() {
+        // MAJOR: Playwright's own form writes are the browser clone's
+        // `type_text`/`set_value`; an unprovable target is a refusal.
+        let control = FakeControl::new();
+        let port: &dyn ComputerControlPort = &control;
+        // No recorded snapshot table yet (the browser read arm is not
+        // wired): every target is unknown, so the caller stays fail-closed.
+        assert_eq!(
+            form_write_target_sensitivity(
+                "browser-b1",
+                "browser_type",
+                &serde_json::json!({ "element": "Password", "ref": "s1e3", "text": "x" }),
+                Some(port),
+                BOT,
+            ),
+            None
+        );
+        control.seed_browser(BrowserElements {
+            server_id: "browser-b1".to_string(),
+            elements: vec![
+                ElementMeta {
+                    element_token: "s1e3".into(),
+                    role: "textbox".into(),
+                    name: Some("Search".into()),
+                    is_password: false,
+                    value: None,
+                },
+                ElementMeta {
+                    element_token: "s1e4".into(),
+                    role: "textbox".into(),
+                    name: Some("Password".into()),
+                    is_password: false,
+                    value: None,
+                },
+                ElementMeta {
+                    element_token: "s1e5".into(),
+                    role: "textbox".into(),
+                    name: Some("API key".into()),
+                    is_password: false,
+                    value: None,
+                },
+            ],
+        });
+        assert_eq!(
+            form_write_target_sensitivity(
+                "browser-b1",
+                "browser_type",
+                &serde_json::json!({ "element": "Password", "ref": "s1e3", "text": "x" }),
+                Some(port),
+                BOT,
+            ),
+            Some(Sensitivity::Normal),
+            "the ref, not the label, decides"
+        );
+        for (reference, expected) in [
+            ("s1e4", Sensitivity::Sensitive),
+            ("s1e5", Sensitivity::Sensitive),
+        ] {
+            assert_eq!(
+                form_write_target_sensitivity(
+                    "browser-b1",
+                    "browser_type",
+                    &serde_json::json!({ "ref": reference, "text": "x" }),
+                    Some(port),
+                    BOT,
+                ),
+                Some(expected),
+                "{reference}"
+            );
+        }
+        // An unknown ref, or a field with no ref at all, proves nothing.
+        for args in [
+            serde_json::json!({ "ref": "s9e1", "text": "x" }),
+            serde_json::json!({ "element": "Search", "text": "x" }),
+            serde_json::json!({}),
+        ] {
+            assert_eq!(
+                form_write_target_sensitivity("browser-b1", "browser_type", &args, Some(port), BOT),
+                None,
+                "{args}"
+            );
+        }
+        // `browser_fill_form`: the most sensitive field decides, and one
+        // unprovable field is enough to make the whole call unknown.
+        assert_eq!(
+            form_write_target_sensitivity(
+                "browser-b1",
+                "browser_fill_form",
+                &serde_json::json!({
+                    "fields": [
+                        { "ref": "s1e3", "value": "a" },
+                        { "ref": "s1e4", "value": "b" },
+                    ]
+                }),
+                Some(port),
+                BOT,
+            ),
+            Some(Sensitivity::Sensitive)
+        );
+        assert_eq!(
+            form_write_target_sensitivity(
+                "browser-b1",
+                "browser_fill_form",
+                &serde_json::json!({
+                    "fields": [
+                        { "ref": "s1e3", "value": "a" },
+                        { "name": "no-ref", "value": "b" },
+                    ]
+                }),
+                Some(port),
+                BOT,
+            ),
+            None
+        );
+        // Only form writes are classified here; a click is not one.
+        assert_eq!(
+            form_write_target_sensitivity(
+                "browser-b1",
+                "browser_click",
+                &serde_json::json!({ "ref": "s1e4" }),
+                Some(port),
+                BOT,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn browser_key_and_drag_targets_stay_fail_closed() {
+        // The browser clone has the same commits as the driver: Enter in a
+        // page form, and a drag between two page elements (both `ref`
+        // named). An unprovable ref contributes no name; a key press
+        // contributes only the `confirm` marker, because a page snapshot
+        // carries no focus bit and a stale window table must never name a
+        // page control.
+        let control = FakeControl::new();
+        control.seed_browser(BrowserElements {
+            server_id: "browser-b1".to_string(),
+            elements: vec![
+                ElementMeta {
+                    element_token: "s1e7".into(),
+                    role: "button".into(),
+                    name: Some("Gönder".into()),
+                    is_password: false,
+                    value: None,
+                },
+                ElementMeta {
+                    element_token: "s1e8".into(),
+                    role: "listitem".into(),
+                    name: Some("Sil".into()),
+                    is_password: false,
+                    value: None,
+                },
+            ],
+        });
+        // A stale window table is present too: it must not leak a name into
+        // the browser verdict.
+        control.seed(window_observation_from(
+            11,
+            "w1",
+            vec![element(
+                "w1:0",
+                "Button",
+                Some("Delete account"),
+                false,
+                Some((10, 10, 80, 30)),
+            )],
+        ));
+        let port: &dyn ComputerControlPort = &control;
+
+        for args in [
+            serde_json::json!({ "key": "Enter" }),
+            serde_json::json!({ "key": "Return" }),
+        ] {
+            assert_eq!(
+                mutation_target_element_name(
+                    "browser-b1",
+                    "browser_press_key",
+                    &args,
+                    Some(port),
+                    BOT,
+                )
+                .as_deref(),
+                Some("confirm"),
+                "{args}"
+            );
+        }
+        assert_eq!(
+            mutation_target_element_name(
+                "browser-b1",
+                "browser_press_key",
+                &serde_json::json!({ "key": "Escape" }),
+                Some(port),
+                BOT,
+            ),
+            None
+        );
+
+        assert_eq!(
+            mutation_target_element_name(
+                "browser-b1",
+                "browser_drag",
+                &serde_json::json!({
+                    "startElement": ["Sil"],
+                    "startRef": "s1e8",
+                    "endElement": ["Gönder"],
+                    "endRef": "s1e7",
+                }),
+                Some(port),
+                BOT,
+            )
+            .as_deref(),
+            Some("Sil Gönder")
+        );
+        assert_eq!(
+            mutation_target_element_name(
+                "browser-b1",
+                "browser_drag",
+                &serde_json::json!({ "startRef": "s1e8", "endRef": "s9e9" }),
+                Some(port),
+                BOT,
+            )
+            .as_deref(),
+            Some("Sil"),
+            "only the provable endpoint names anything"
+        );
+        assert_eq!(
+            mutation_target_element_name(
+                "browser-b1",
+                "browser_drag",
+                &serde_json::json!({ "startRef": "s9e8", "endRef": "s9e7" }),
+                Some(port),
+                BOT,
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn mutated_click_records_the_last_interaction_for_later_keys() {
+        // The focus fallback has to come from somewhere: a successful
+        // mutation records the element it acted on.
+        let control = FakeControl::new();
+        control.seed(window_observation_from(
+            10,
+            "s1",
+            vec![element(
+                "s1:0",
+                "Button",
+                Some("Gönder"),
+                false,
+                Some((600, 540, 120, 40)),
+            )],
+        ));
+        let provider = FakeProvider::new(vec![
+            (
+                "click",
+                payload(
+                    "clicked",
+                    Some(serde_json::json!({ "effect": "unverifiable" })),
+                ),
+            ),
+            (
+                "get_window_state",
+                payload("tree", Some(window_state_structured(11, "s2", ""))),
+            ),
+        ]);
+        let (_, is_error) = run(
+            &provider,
+            &control,
+            "click",
+            serde_json::json!({ "x": 650.0, "y": 560.0 }),
+        )
+        .await;
+        assert!(!is_error, "the click itself passes");
+        let recorded = control.inner.lock().unwrap().last_interaction.clone();
+        assert_eq!(
+            recorded,
+            Some(LastInteraction {
+                element_token: "s1:0".to_string(),
+                name: Some("Gönder".to_string()),
+            }),
+            "the clicked element is remembered for a following Enter"
+        );
     }
 
     #[tokio::test]
@@ -4049,5 +6373,47 @@ mod tests {
         assert_eq!(launch_post_args["pid"], 99);
         assert_eq!(launch_post_args["window_id"], 2002);
         assert!(launch_post_args.get("content_only").is_none());
+    }
+
+    #[tokio::test]
+    async fn mutation_post_read_preserves_compact_projection() {
+        let control = FakeControl::new();
+        control.seed(ObservationRecord {
+            pid: Some(42),
+            window_id: Some(1001),
+            ui_tree_revision: Some(5),
+            compact: true,
+            ..ObservationRecord::default()
+        });
+        let provider = FakeProvider::new(vec![
+            (
+                "click",
+                payload(
+                    "clicked",
+                    Some(serde_json::json!({ "effect": "unverifiable" })),
+                ),
+            ),
+            (
+                "get_window_state",
+                payload("tree", Some(window_state_structured(8, "s2", ""))),
+            ),
+        ]);
+
+        let (_, is_err) = run(&provider, &control, "click", serde_json::json!({})).await;
+        assert!(!is_err);
+        let (_, post_args) = provider
+            .call_args
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(n, _)| n.ends_with("__get_window_state"))
+            .cloned()
+            .expect("post get_window_state");
+        assert_eq!(post_args["compact"], true);
+        assert!(
+            control.observation(BOT).is_some_and(|obs| obs.compact),
+            "post-observation keeps the compact projection flag"
+        );
     }
 }

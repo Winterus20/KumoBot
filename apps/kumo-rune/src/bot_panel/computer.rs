@@ -18,8 +18,11 @@ use kumo_proto::{
     ComputerSessionState, McpServerSummary,
 };
 
+use crate::computer_audit;
 use crate::computer_labels;
-use crate::state::UiCommand;
+use crate::state::{UiCommand, COMPUTER_AUDIT_LIMIT};
+use crate::theme::with_alpha;
+use kumo_client::ComputerAuditEntry;
 
 /// Section heading for the MCP rows. The bot panel only feeds the bot's
 /// computer; the global MCP surface lives in Settings -> MCP.
@@ -185,18 +188,24 @@ pub(super) fn computer_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         ));
     }
 
-    // Permission level: three short picks in one row (wire-protocol pattern).
-    let levels: [(ComputerPermissionLevel, &str); 3] = [
-        (ComputerPermissionLevel::Rahat, "rahat"),
-        (ComputerPermissionLevel::Sor, "sor"),
-        (ComputerPermissionLevel::Siki, "siki"),
-    ];
+    // Approval gate: the three modes in one row, safest first (the
+    // wire-protocol chunk pattern). The picks and their words come from the
+    // one dictionary; the line under them states what the chosen mode will
+    // actually do — a mode the user cannot predict is a mode they cannot
+    // choose. Only Açık carries a risk the user owns, so only its line is
+    // drawn as a warning.
+    let level = cfg.permission_level;
     let mut level_row = row().key("bot-computer-permission-row").w_full().gap(6.0);
-    for (value, slug) in levels {
+    for value in computer_labels::PERMISSION_LEVELS {
+        let slug = match value {
+            ComputerPermissionLevel::AskAll => "hepsini-sor",
+            ComputerPermissionLevel::Automatic => "otomatik",
+            ComputerPermissionLevel::Open => "acik",
+        };
         level_row = level_row.child(chip(
             format!("bot-computer-permission-{slug}"),
             computer_labels::permission_label(value),
-            cfg.permission_level == value,
+            level == value,
             theme,
             move |st: &mut AppState| st.update_computer_config(|c| c.permission_level = value),
         ));
@@ -207,16 +216,26 @@ pub(super) fn computer_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             .w_full()
             .gap(6.0)
             .child(field_label("İzin seviyesi", theme))
-            .child(level_row),
+            .child(level_row)
+            .child(
+                text(computer_labels::permission_description(level).to_string())
+                    .key("bot-computer-permission-desc")
+                    .font(ts::LABEL)
+                    .color(if computer_labels::permission_carries_risk(level) {
+                        theme.warning
+                    } else {
+                        theme.text_secondary
+                    })
+                    .wrap(),
+            ),
     );
 
-    // Approval timeout (O4): how long an "Önce sor"/"Sıkı" prompt may
-    // wait before it is denied automatically. Five picks in a 3+2
-    // segment (the CAPTCHA chunk pattern): indefinite first, then
-    // growing windows. `None` is the stored default, so an untouched
-    // config reads exactly as before this picker existed. The pick
-    // commits through the same whole-config draft path as every
-    // selector above.
+    // Approval timeout (O4): how long a prompt may wait before it is denied
+    // automatically. Five picks in a 3+2 segment (the CAPTCHA chunk
+    // pattern): indefinite first, then growing windows. `None` is the
+    // stored default, so an untouched config reads exactly as before this
+    // picker existed. The pick commits through the same whole-config draft
+    // path as every selector above.
     let mut timeout_seg = col()
         .key("bot-computer-approval-timeout-field")
         .w_full()
@@ -250,15 +269,16 @@ pub(super) fn computer_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     out = out.child(timeout_seg);
     out = out.child(note_line(
         "bot-computer-approval-timeout-note",
-        "Süresiz: onay, sen karar verene kadar bekler. Süreli seçimde süre dolarsa işlem reddedilir. Bu süre yalnız Önce sor ve Sıkı izin seviyelerinde geçerlidir.",
+        "Süresiz: onay, sen karar verene kadar bekler. Süreli seçimde süre dolarsa işlem reddedilir. Bu süre Her şeyi sor ve Otomatik izin seviyelerinde geçerlidir.",
         theme,
     ));
-    // Honest limit (M3): the level is a stored setting this phase -- no
-    // enforcement path reads it yet -- so the note promises nothing
-    // beyond "saved now" and never claims that sends/payments re-ask.
+    // Scope, stated where the modes are chosen: the gate reads
+    // `computer.permission_level` on every computer-surface MCP call, and
+    // each decision is stored before the call runs. The list below the
+    // section is that storage, not a log of something else.
     out = out.child(note_line(
         "bot-computer-permission-note",
-        "Yapılandırma hemen kaydedilir; izinli eylemler sonraki fazda devreye girer.",
+        "İzin seviyesi bilgisayar MCP sunucularındaki araç çağrılarına uygulanır; her karar kalıcı denetim kaydına yazılır (bölümün sonundaki liste).",
         theme,
     ));
 
@@ -399,6 +419,201 @@ pub(super) fn computer_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         );
     }
 
+    out = out.child(audit_section(s, kit, theme));
+
+    out
+}
+
+/// The decision badge of one audit row: a tinted pill whose word says what
+/// happened (colour alone never carries it — DESIGN §3/§10). A decision
+/// token this build does not know keeps neutral ink and its raw word.
+fn audit_decision_badge(entry: &ComputerAuditEntry, theme: &UiTheme) -> El {
+    use computer_audit::AuditDecisionTone;
+
+    let (ink, fill, border) = match computer_audit::decision_tone(&entry.decision) {
+        Some(AuditDecisionTone::Passed) => (
+            theme.accent,
+            with_alpha(theme.accent, 0.14),
+            with_alpha(theme.accent, 0.30),
+        ),
+        Some(AuditDecisionTone::Approved) => (
+            theme.success,
+            with_alpha(theme.success, 0.14),
+            with_alpha(theme.success, 0.30),
+        ),
+        Some(AuditDecisionTone::Denied) => (
+            theme.danger,
+            with_alpha(theme.danger, 0.14),
+            with_alpha(theme.danger, 0.30),
+        ),
+        Some(AuditDecisionTone::Interrupted) => (
+            theme.warning,
+            with_alpha(theme.warning, 0.14),
+            with_alpha(theme.warning, 0.30),
+        ),
+        None => (theme.text_secondary, theme.card, theme.border),
+    };
+    el().h(20.0)
+        .px(8.0)
+        .radius(radius::SHEET)
+        .fill(fill)
+        .border(1.0, border)
+        .center()
+        .shrink_by(0.0)
+        .child(
+            text(computer_labels::audit_decision_label(&entry.decision))
+                .font(ts::CAPTION)
+                .color(ink),
+        )
+}
+
+/// One stored decision: when and under which mode on the first line, the
+/// tool and why it was allowed/asked on the second. Every field is the
+/// stored one — the list never re-derives a verdict.
+fn audit_row(idx: usize, entry: &ComputerAuditEntry, theme: &UiTheme) -> El {
+    let text_parts = computer_audit::row_text(entry);
+    col()
+        .key(format!("bot-computer-audit-{idx}"))
+        .w_full()
+        .gap(4.0)
+        .px(8.0)
+        .py(6.0)
+        .radius(radius::ROW)
+        .fill(theme.inset)
+        .border(1.0, theme.border)
+        .child(
+            row()
+                .key(format!("bot-computer-audit-head-{idx}"))
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(text_parts.stamp)
+                        .key(format!("bot-computer-audit-stamp-{idx}"))
+                        .font(ts::MONO)
+                        .color(theme.text_faint),
+                )
+                .child(
+                    text(text_parts.mode)
+                        .key(format!("bot-computer-audit-mode-{idx}"))
+                        .font(ts::CAPTION)
+                        .color(theme.text_secondary),
+                )
+                .child(audit_decision_badge(entry, theme)),
+        )
+        .child(
+            row()
+                .key(format!("bot-computer-audit-body-{idx}"))
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(
+                            text(text_parts.tool)
+                                .key(format!("bot-computer-audit-tool-{idx}"))
+                                .font(ts::MONO)
+                                .color(theme.text)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    text(text_parts.why)
+                        .key(format!("bot-computer-audit-why-{idx}"))
+                        .font(ts::CAPTION)
+                        .color(theme.text_secondary)
+                        .truncate(),
+                ),
+        )
+}
+
+/// Bot panel > Bilgisayar > Denetim kaydı: the selected bot's newest durable
+/// computer-action decisions. The list is evidence, so it is honest about
+/// every state it can be in: loading, empty, failed, bounded by
+/// [`COMPUTER_AUDIT_LIMIT`] (and it says when it is bounded).
+fn audit_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
+    let mut out = col()
+        .key("bot-computer-audit")
+        .w_full()
+        .gap(6.0)
+        .child(field_label(computer_labels::AUDIT_TITLE, theme))
+        .child(note_line(
+            "bot-computer-audit-scope",
+            computer_labels::AUDIT_SCOPE_NOTE,
+            theme,
+        ));
+    let mut head = row()
+        .key("bot-computer-audit-head")
+        .w_full()
+        .gap(8.0)
+        .center_y();
+    if !s.computer_audit.is_empty() {
+        head = head.child(
+            col().grow(1.0).min_w(0.0).child(
+                text(format!("Son {} karar", s.computer_audit.len()))
+                    .key("bot-computer-audit-count")
+                    .font(ts::CAPTION)
+                    .color(theme.text_faint)
+                    .truncate(),
+            ),
+        );
+    } else {
+        head = head.child(col().grow(1.0));
+    }
+    head = head.child(
+        Button::new("Yenile")
+            .variant(ButtonVariant::Ghost)
+            .disabled(s.selected_bot.is_none())
+            .on_press(|st: &mut AppState| st.request_computer_audit_load(true))
+            .build(kit)
+            .key("bot-computer-audit-reload")
+            .shrink_by(0.0),
+    );
+    out = out.child(head);
+    if let Some(err) = &s.computer_audit_error {
+        out = out.child(
+            text(err.clone())
+                .key("bot-computer-audit-error")
+                .font(ts::LABEL)
+                .color(theme.danger)
+                .wrap(),
+        );
+    }
+    if s.selected_bot.is_none() {
+        out = out.child(note_line(
+            "bot-computer-audit-no-bot",
+            "Denetim kaydı bot bazındadır. Önce soldan bir bot seç.",
+            theme,
+        ));
+    } else if s.computer_audit_loading && s.computer_audit.is_empty() {
+        out = out.child(note_line(
+            "bot-computer-audit-loading",
+            computer_labels::AUDIT_LOADING_LINE,
+            theme,
+        ));
+    } else if s.computer_audit.is_empty() {
+        out = out.child(note_line(
+            "bot-computer-audit-empty",
+            computer_labels::AUDIT_EMPTY_LINE,
+            theme,
+        ));
+    } else {
+        for (idx, entry) in s.computer_audit.iter().enumerate() {
+            out = out.child(audit_row(idx, entry, theme));
+        }
+        if s.computer_audit.len() >= COMPUTER_AUDIT_LIMIT as usize {
+            out = out.child(note_line(
+                "bot-computer-audit-limited",
+                &computer_labels::AUDIT_LIMITED_LINE.replace(
+                    "{count}",
+                    &s.computer_audit.len().to_string(),
+                ),
+                theme,
+            ));
+        }
+    }
     out
 }
 
@@ -406,6 +621,11 @@ pub(super) fn computer_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
 mod tests {
     use super::*;
     use kumo_proto::{McpServerStatus, VmPlacement};
+
+    use rune::{Cx, ElementInfo, Env, Runtime};
+
+    use crate::computer_audit::AuditDecisionTone;
+    use crate::state::ClientEvent;
 
     fn server(id: &str, name: &str) -> McpServerSummary {
         McpServerSummary {
@@ -417,21 +637,283 @@ mod tests {
         }
     }
 
+    fn bot_panel_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+        let theme = UiTheme::new(s.theme_pref.is_dark(cx.system_dark()));
+        let kit = std::sync::Arc::new(theme.kit());
+        crate::bot_panel::render(s, &kit, &theme)
+    }
+
+    /// The audit block alone at the top of the window: the Bot tab is a long
+    /// settings column, so an interaction test renders its own block instead
+    /// of hit-testing a control that sits below the scroll viewport.
+    fn audit_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+        let theme = UiTheme::new(s.theme_pref.is_dark(cx.system_dark()));
+        let kit = std::sync::Arc::new(theme.kit());
+        col().w_full().child(audit_section(s, &kit, &theme))
+    }
+
+    /// One demo bot selected, so the panel renders its real sections
+    /// (computer config + the audit list) instead of the empty-selection
+    /// note.
+    fn panel_state() -> AppState {
+        let mut s = AppState::new();
+        s.load_demo();
+        s
+    }
+
+    fn audit_entry(id: &str, decision: &str, reason: &str, hard: Option<&str>) -> ComputerAuditEntry {
+        ComputerAuditEntry {
+            id: id.to_string(),
+            bot_id: "bot-1".to_string(),
+            turn_id: "turn_1".to_string(),
+            server_id: "browser-b1".to_string(),
+            tool_name: "mcp__browser-b1__browser_click".to_string(),
+            permission_level: "automatic".to_string(),
+            decision: decision.to_string(),
+            reason: reason.to_string(),
+            risk: "low".to_string(),
+            hard_class: hard.map(str::to_string),
+            profile_kind: "isolated".to_string(),
+            created_at: "2026-12-13T14:05:09.123456+00:00".to_string(),
+        }
+    }
+
+    fn has_key(rt: &Runtime<AppState>, key: &str) -> bool {
+        rt.elements()
+            .into_iter()
+            .any(|e| e.key.as_deref() == Some(key))
+    }
+
+    fn find(rt: &Runtime<AppState>, key: &str) -> ElementInfo {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("no element with key {key}"))
+    }
+
+    fn centre(e: &ElementInfo) -> (f32, f32) {
+        (e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0)
+    }
+
+    fn click(rt: &mut Runtime<AppState>, (x, y): (f32, f32)) {
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    }
+
     #[test]
-    fn permission_labels_offer_before_asking() {
+    fn the_three_modes_are_offered_with_their_own_words() {
+        // The panel offers exactly the three gate modes, safest first; the
+        // removed ladder (Rahat / Önce sor / Sıkı) is never a pick.
+        let offered: Vec<&str> = computer_labels::PERMISSION_LEVELS
+            .into_iter()
+            .map(computer_labels::permission_label)
+            .collect();
+        assert_eq!(offered, vec!["Her şeyi sor", "Otomatik", "Açık"]);
         assert_eq!(
-            computer_labels::permission_label(ComputerPermissionLevel::Rahat),
-            "Rahat"
+            computer_labels::PERMISSION_LEVELS,
+            [
+                ComputerPermissionLevel::AskAll,
+                ComputerPermissionLevel::Automatic,
+                ComputerPermissionLevel::Open,
+            ],
+            "the row reads safest first"
+        );
+        // Every pick carries the one line that says what it will do.
+        for level in computer_labels::PERMISSION_LEVELS {
+            assert!(
+                !computer_labels::permission_description(level).is_empty(),
+                "{level:?} is offered without a description"
+            );
+        }
+        assert!(
+            computer_labels::permission_carries_risk(ComputerPermissionLevel::Open),
+            "only the never-asking mode is drawn as a warning"
+        );
+    }
+
+    #[test]
+    fn the_chosen_modes_line_is_the_dictionary_line() {
+        // The line under the picks is the dictionary's, mode for mode: the
+        // panel cannot invent its own wording for a mode.
+        let mut s = panel_state();
+        for level in computer_labels::PERMISSION_LEVELS {
+            s.update_computer_config(|c| c.permission_level = level);
+            assert_eq!(
+                s.computer_config_draft().permission_level,
+                level,
+                "the pick commits the mode"
+            );
+            let expected_ink_is_warning = computer_labels::permission_carries_risk(level);
+            assert_eq!(
+                expected_ink_is_warning,
+                level == ComputerPermissionLevel::Open,
+                "{level:?} carries a risk only when it never asks"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_rows_render_time_mode_tool_decision_and_why() {
+        let mut s = panel_state();
+        s.computer_audit = vec![
+            audit_entry("aud_1", "asked_denied", "hard_class", Some("send")),
+            audit_entry("aud_2", "auto_allow", "open_mode", None),
+        ];
+        s.computer_audit_bot = Some("bot-1".to_string());
+        let mut rt = Runtime::new(s, bot_panel_view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+
+        assert!(has_key(&rt, "bot-computer-audit"), "the list block renders");
+        assert!(has_key(&rt, "bot-computer-audit-0"), "first decision row");
+        assert!(has_key(&rt, "bot-computer-audit-1"), "second decision row");
+        assert!(
+            !has_key(&rt, "bot-computer-audit-empty"),
+            "a filled list has no empty note"
         );
         assert_eq!(
-            computer_labels::permission_label(ComputerPermissionLevel::Sor),
-            "Önce sor",
-            "the pick reads as an offer, not the bare imperative"
+            find(&rt, "bot-computer-audit-stamp-0").text.as_deref(),
+            Some("13.12 14:05"),
+            "the stamp is the stored UTC stamp, read as day and time"
         );
         assert_eq!(
-            computer_labels::permission_label(ComputerPermissionLevel::Siki),
-            "Sıkı"
+            find(&rt, "bot-computer-audit-mode-0").text.as_deref(),
+            Some("Otomatik")
         );
+        assert_eq!(
+            find(&rt, "bot-computer-audit-tool-0").text.as_deref(),
+            Some("browser_click"),
+            "the wire wrapper is not shown to the user"
+        );
+        assert_eq!(
+            find(&rt, "bot-computer-audit-why-0").text.as_deref(),
+            Some("Sert sınıf: gönder")
+        );
+        assert_eq!(
+            computer_labels::audit_decision_label("asked_denied"),
+            "Reddedildi"
+        );
+        assert_eq!(
+            computer_audit::decision_tone("asked_denied"),
+            Some(AuditDecisionTone::Denied),
+            "a refused action wears the danger tone"
+        );
+        assert!(
+            !has_key(&rt, "bot-computer-audit-limited"),
+            "two rows are not a truncated list"
+        );
+    }
+
+    #[test]
+    fn audit_pane_is_honest_about_loading_empty_error_and_no_bot() {
+        // Loading: the first answer has not landed yet.
+        let mut s = panel_state();
+        s.computer_audit_loading = true;
+        let mut rt = Runtime::new(s, bot_panel_view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        assert!(has_key(&rt, "bot-computer-audit-loading"));
+        assert!(!has_key(&rt, "bot-computer-audit-empty"));
+
+        // Empty: the honest line points at what fills it.
+        let s = panel_state();
+        let mut rt = Runtime::new(s, bot_panel_view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        assert!(has_key(&rt, "bot-computer-audit-empty"));
+        assert_eq!(
+            find(&rt, "bot-computer-audit-empty").text.as_deref(),
+            Some(computer_labels::AUDIT_EMPTY_LINE)
+        );
+
+        // Error: the line stays visible, and the list keeps what it had.
+        let mut s = panel_state();
+        s.computer_audit = vec![audit_entry("aud_1", "auto_allow", "open_mode", None)];
+        s.computer_audit_bot = Some("bot-1".to_string());
+        s.computer_audit_error = Some("liste alınamadı".to_string());
+        let mut rt = Runtime::new(s, bot_panel_view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        assert!(has_key(&rt, "bot-computer-audit-error"));
+        assert!(has_key(&rt, "bot-computer-audit-0"), "the old rows stay");
+
+        // No bot: the list explains why it is empty instead of faking a
+        // history for a bot nobody selected. (The panel itself would show
+        // the "select a bot" note instead of any section, so this renders
+        // the block on its own.)
+        let mut s = AppState::new();
+        s.selected_bot = None;
+        let mut rt = Runtime::new(s, audit_view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        assert!(has_key(&rt, "bot-computer-audit-no-bot"));
+        assert!(!has_key(&rt, "bot-computer-audit-empty"));
+    }
+
+    #[test]
+    fn audit_list_says_when_it_is_bounded_and_its_reload_asks_the_contract_rows() {
+        let mut s = panel_state();
+        s.computer_audit = (0..COMPUTER_AUDIT_LIMIT)
+            .map(|i| audit_entry(&format!("aud_{i}"), "auto_allow", "open_mode", None))
+            .collect();
+        s.computer_audit_bot = Some("bot-1".to_string());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiCommand>();
+        s.cmd_tx = Some(tx);
+        let mut rt = Runtime::new(s, audit_view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        assert!(
+            has_key(&rt, "bot-computer-audit-limited"),
+            "a list at its budget says it was bounded"
+        );
+        assert_eq!(
+            find(&rt, "bot-computer-audit-count").text.as_deref(),
+            Some(format!("Son {COMPUTER_AUDIT_LIMIT} karar").as_str())
+        );
+
+        // Yenile goes through the one request seam, with the panel's
+        // reading budget and the selected bot.
+        let reload = centre(&find(&rt, "bot-computer-audit-reload"));
+        click(&mut rt, reload);
+        match rx.try_recv().expect("the reload press sends a command") {
+            UiCommand::LoadComputerAudit { bot_id, limit } => {
+                assert_eq!(bot_id, "bot-1");
+                assert_eq!(limit, COMPUTER_AUDIT_LIMIT);
+            }
+            _ => panic!("expected LoadComputerAudit"),
+        }
+        assert!(rt.state.computer_audit_loading, "the list is marked in flight");
+    }
+
+    #[test]
+    fn a_landed_audit_answer_replaces_the_list_and_drops_a_stale_bot() {
+        let mut s = panel_state();
+        s.computer_audit_bot = Some("bot-1".to_string());
+        s.computer_audit_loading = true;
+
+        // A stale answer for another bot never replaces this bot's list.
+        s.apply_client_event(ClientEvent::ComputerAuditLoaded {
+            bot_id: "bot-2".to_string(),
+            result: Ok(vec![audit_entry("aud_x", "auto_allow", "open_mode", None)]),
+        });
+        assert!(
+            s.computer_audit.is_empty(),
+            "a stale bot's rows are dropped whole"
+        );
+        assert!(s.computer_audit_loading, "and do not clear the flight");
+
+        // The live answer lands, clears the flight and keeps the tokens.
+        s.apply_client_event(ClientEvent::ComputerAuditLoaded {
+            bot_id: "bot-1".to_string(),
+            result: Ok(vec![audit_entry("aud_1", "ask_interrupted", "ask_all_action", None)]),
+        });
+        assert!(!s.computer_audit_loading);
+        assert_eq!(s.computer_audit.len(), 1);
+        assert_eq!(s.computer_audit[0].decision, "ask_interrupted");
+
+        // A failure keeps the rows it had and shows why it could not refresh.
+        s.apply_client_event(ClientEvent::ComputerAuditLoaded {
+            bot_id: "bot-1".to_string(),
+            result: Err("liste alınamadı".to_string()),
+        });
+        assert_eq!(s.computer_audit.len(), 1, "the old rows stay");
+        assert_eq!(s.computer_audit_error.as_deref(), Some("liste alınamadı"));
     }
 
     #[test]

@@ -1066,7 +1066,8 @@ mod tests {
         let perm = AcpPermissionContext {
             approval_gate: gate.clone(),
             bot_id: "bot_reverse_terminal".to_string(),
-            permission_level: ComputerPermissionLevel::Sor,
+            permission_level: ComputerPermissionLevel::AskAll,
+            db: db.clone(),
             timeout: std::time::Duration::from_secs(10),
             workspace_root: root.clone(),
         };
@@ -1153,7 +1154,8 @@ mod tests {
         let perm = AcpPermissionContext {
             approval_gate: gate.clone(),
             bot_id: bot_id.to_string(),
-            permission_level: ComputerPermissionLevel::Sor,
+            permission_level: ComputerPermissionLevel::AskAll,
+            db: db.clone(),
             timeout: std::time::Duration::from_secs(10),
             workspace_root: root.clone(),
         };

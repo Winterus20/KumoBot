@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 mod actions;
 mod schema;
+mod screens;
 #[cfg(test)]
 mod tests;
 mod visibility;
@@ -15,10 +16,12 @@ mod wait_scroll;
 pub mod win_focus;
 
 pub use schema::{
-    augment_computer_tool_schema, augment_tools_list_response, synthetic_batch_actions_mcp_info,
-    synthetic_batch_actions_tool_json, synthetic_scroll_into_view_mcp_info,
-    synthetic_scroll_into_view_tool_json, synthetic_wait_for_change_mcp_info,
-    synthetic_wait_for_change_tool_json,
+    augment_browser_tool_schema, augment_computer_tool_schema, augment_tools_list_response,
+    synthetic_batch_actions_mcp_info, synthetic_batch_actions_tool_json,
+    synthetic_list_screens_mcp_info, synthetic_list_screens_tool_json,
+    synthetic_scroll_into_view_mcp_info, synthetic_scroll_into_view_tool_json,
+    synthetic_wait_for_change_mcp_info, synthetic_wait_for_change_tool_json,
+    synthetic_wait_for_window_mcp_info, synthetic_wait_for_window_tool_json,
 };
 pub use visibility::{annotate_and_project_markdown, classify_web_element_visibility};
 
@@ -30,7 +33,7 @@ use visibility::{
     capture_id_from_result, check_click_offscreen, execute_get_window_state,
     filter_fake_expand_actions, inject_capture_id_into_header,
 };
-use wait_scroll::{execute_scroll_into_view, execute_wait_for_change};
+use wait_scroll::{execute_scroll_into_view, execute_wait_for_change, execute_wait_for_window};
 
 const MAX_SNAPSHOT_WINDOWS: usize = 16;
 const MAX_SNAPSHOTS_PER_WINDOW: usize = 4;
@@ -45,6 +48,99 @@ pub(super) const CONTENT_ONLY_MIN_MAX_ELEMENTS: u64 = 1500;
 pub(super) const CONTENT_ONLY_EXTRA_ELEMENTS: u64 = 400;
 pub(super) const MAX_DRIVER_ELEMENTS: u64 = 5000;
 pub(super) const CONTENT_ONLY_MIN_TIMEOUT_MS: u64 = 5000;
+
+/// Floor for `wait_for_change`'s light poll, in milliseconds.
+///
+/// The historical 250ms floor existed because *every* poll was a full
+/// `get_window_state` tree walk (a 30s wait meant ~120 walks). The default
+/// poll is now a `list_windows` probe that compares only the revision/title
+/// (no tree walk, no screenshot), so the floor drops to 100ms: waiting with
+/// 100ms granularity costs a window enumeration per tick instead of a tree
+/// walk, and still returns on the first changed tick.
+pub(super) const LIGHT_POLL_MS_FLOOR: u64 = 100;
+/// Default light poll interval (see [`LIGHT_POLL_MS_FLOOR`]).
+pub(super) const LIGHT_POLL_MS_DEFAULT: u64 = 100;
+/// Floor kept while polling degrades to full tree reads (the driver's
+/// window enumeration carried no usable revision/title, so each tick has to
+/// walk the tree): the old 250ms churn bound applies again unchanged.
+pub(super) const FULL_READ_POLL_MS_FLOOR: u64 = 250;
+
+/// KumoBot-only screenshot pre-downscale keys (`max_width`/`max_height`).
+/// The driver takes ONE bound (`max_image_dimension` — the long edge), so a
+/// box is collapsed to its longer edge before forwarding.
+pub(super) const MIN_SCREENSHOT_LONG_EDGE: u64 = 320;
+pub(super) const MAX_SCREENSHOT_LONG_EDGE: u64 = 3840;
+/// Default downscale of an internal re-read screenshot (1280x720 class):
+/// a landscape window then yields a <=1280x720 frame while every token,
+/// `snapshot_id` and `capture_id` (zoom's input) stays intact.
+pub(super) const SCREENSHOT_WIDTH: u64 = 1280;
+pub(super) const SCREENSHOT_HEIGHT: u64 = 720;
+
+/// Collapse a KumoBot `max_width`/`max_height` box to the driver's single
+/// long-edge bound; `None` when the caller asked for neither.
+pub(super) fn screenshot_long_edge(width: Option<u64>, height: Option<u64>) -> Option<u64> {
+    if width.is_none() && height.is_none() {
+        return None;
+    }
+    let edge = width.unwrap_or(0).max(height.unwrap_or(0));
+    Some(edge.clamp(MIN_SCREENSHOT_LONG_EDGE, MAX_SCREENSHOT_LONG_EDGE))
+}
+
+/// Strip the KumoBot-only `max_width`/`max_height` keys off a forwarded
+/// driver argument map and translate them into `max_image_dimension`. A
+/// caller-supplied driver bound is never overridden (additive only).
+pub(super) fn apply_screenshot_bounds(forwarded: &mut serde_json::Map<String, Value>) {
+    let width = forwarded.remove("max_width").and_then(|v| v.as_u64());
+    let height = forwarded.remove("max_height").and_then(|v| v.as_u64());
+    let Some(edge) = screenshot_long_edge(width, height) else {
+        return;
+    };
+    if forwarded.contains_key("max_image_dimension") {
+        return;
+    }
+    forwarded.insert("max_image_dimension".to_string(), json!(edge));
+}
+
+/// Add the default re-read downscale box (1280x720 class) to an internal
+/// read's arguments, unless the caller already chose a bound. Internal
+/// reads are exactly where a full-size frame is wasted work: the image is
+/// only a visual fallback for the model.
+pub(super) fn insert_default_screenshot_bounds(args: &mut serde_json::Map<String, Value>) {
+    if args.contains_key("max_width")
+        || args.contains_key("max_height")
+        || args.contains_key("max_image_dimension")
+    {
+        return;
+    }
+    args.insert("max_width".to_string(), json!(SCREENSHOT_WIDTH));
+    args.insert("max_height".to_string(), json!(SCREENSHOT_HEIGHT));
+}
+
+/// Read-cost counters for one middleware dispatch ("turn": one model tool
+/// call). `full_tree_reads` is the expensive unit — a `get_window_state`
+/// driver walk — and `light_polls` the cheap one (a `list_windows`
+/// enumeration with no tree walk). Both are cumulative on
+/// [`ComputerMiddlewareState`]; [`ComputerMiddlewareState::last_read_cost`]
+/// holds the per-dispatch delta so the optimization is measurable from a
+/// test and from one `tracing::debug!` line.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReadCostStats {
+    pub full_tree_reads: u64,
+    pub light_polls: u64,
+}
+
+impl ReadCostStats {
+    pub fn total(&self) -> u64 {
+        self.full_tree_reads + self.light_polls
+    }
+
+    fn delta(&self, before: Self) -> Self {
+        Self {
+            full_tree_reads: self.full_tree_reads.saturating_sub(before.full_tree_reads),
+            light_polls: self.light_polls.saturating_sub(before.light_polls),
+        }
+    }
+}
 
 const SENSITIVE_NAME_PATTERNS: &[&str] = &[
     "password",
@@ -73,6 +169,50 @@ pub(super) const BATCH_ALLOWED_TOOLS: &[&str] = &[
     "bring_to_front",
 ];
 
+/// Single-call action tools that carry an optional `caption` (short step
+///narration shown beside the agent cursor while the action runs). Derived
+/// from the batch action set minus `move_cursor` (pure cursor motion, not
+/// a step worth narrating) and `bring_to_front` — only calls that really
+/// DO something publish a caption.
+pub(super) const CAPTION_ACTION_TOOLS: &[&str] = &[
+    "click",
+    "double_click",
+    "right_click",
+    "drag",
+    "scroll",
+    "type_text",
+    "press_key",
+    "hotkey",
+    "set_value",
+];
+
+/// Defensive cap on a published caption, in characters.
+pub(super) const MAX_CAPTION_CHARS: usize = 200;
+
+/// Trim a caller-supplied caption and cap it at [`MAX_CAPTION_CHARS`]
+/// characters; whitespace-only input publishes nothing.
+pub(super) fn caption_for_publish(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(MAX_CAPTION_CHARS).collect())
+}
+
+/// Remove the KumoBot-only `caption` key from `args` (the driver must
+/// never see it) and return the publishable form, if any.
+pub(super) fn take_caption(args: &mut Value) -> Option<String> {
+    let raw = args.as_object_mut()?.remove("caption")?;
+    raw.as_str().and_then(caption_for_publish)
+}
+
+/// Publish `caption` through the invoker when present.
+pub(super) fn publish_caption(invoker: &dyn RawDriverInvoker, caption: Option<&str>) {
+    if let Some(caption) = caption {
+        invoker.note_caption(caption);
+    }
+}
+
 /// Bridge trait implemented by both the external relay and `McpManager` so
 /// middleware logic stays single-sourced.
 #[async_trait]
@@ -85,6 +225,12 @@ pub trait RawDriverInvoker: Send {
     /// executing a mutating action or batch iteration. Returns `Some(refusal)`
     /// when execution must stop immediately.
     fn check_takeover(&self, tool_name: &str) -> Option<String>;
+
+    /// Note the agent's step caption (short label shown beside the agent
+    /// cursor while the action runs). An empty caption finishes the
+    /// narration. Default: no-op — surfaces without a caption sink simply
+    /// never narrate.
+    fn note_caption(&self, _caption: &str) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -229,6 +375,10 @@ pub struct ComputerMiddlewareState {
     revision_tables: HashMap<(u32, i64), WindowRevisionMap>,
     snapshots: VecDeque<CachedSnapshot>,
     desktop_snapshot: Option<CachedSnapshot>,
+    /// Cumulative read-cost counters (see [`ReadCostStats`]).
+    read_cost: ReadCostStats,
+    /// Delta of the most recent [`execute_computer_tool`] dispatch.
+    last_read_cost: ReadCostStats,
     #[cfg(test)]
     pub(super) disable_live_win_focus: bool,
 }
@@ -236,6 +386,26 @@ pub struct ComputerMiddlewareState {
 impl ComputerMiddlewareState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Record one full `get_window_state` parity walk (the expensive unit).
+    pub(super) fn note_full_tree_read(&mut self) {
+        self.read_cost.full_tree_reads += 1;
+    }
+
+    /// Record one light poll (revision/title comparison, no tree walk).
+    pub(super) fn note_light_poll(&mut self) {
+        self.read_cost.light_polls += 1;
+    }
+
+    /// Cumulative read cost since the state was created.
+    pub fn read_cost(&self) -> ReadCostStats {
+        self.read_cost
+    }
+
+    /// Read cost of the most recent [`execute_computer_tool`] dispatch.
+    pub fn last_read_cost(&self) -> ReadCostStats {
+        self.last_read_cost
     }
 
     #[cfg(test)]
@@ -729,6 +899,163 @@ fn prepend_text_note(result: &mut Value, note: &str) {
     }
 }
 
+/// One-line remedy appended to a `parse_visual_regions` failure whose
+/// text names the missing perception extension, so the caller learns the
+/// fallback in the same response instead of a wasted retry round.
+const PERCEPTION_HINT: &str = "[perception] cua-perception extension is not installed (upstream signed catalog pending release); use zoom or get_window_state instead.";
+
+/// Whether `result` is the missing-perception-extension failure class:
+/// an error result whose joined text mentions `perception` together with
+/// `not installed` or `unavailable` (case-insensitive).
+fn perception_hint_needed(result: &Value) -> bool {
+    if !is_error_result(result) {
+        return false;
+    }
+    let text = result_text_joined(result).to_ascii_lowercase();
+    text.contains("perception") && (text.contains("not installed") || text.contains("unavailable"))
+}
+
+/// Append [`PERCEPTION_HINT`] to the first text block of a
+/// `parse_visual_regions` result when it matches
+/// [`perception_hint_needed`]; idempotent and a no-op otherwise.
+fn append_perception_hint(result: &mut Value) {
+    if !perception_hint_needed(result) {
+        return;
+    }
+    if let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) {
+        if let Some(first_text) = content
+            .iter_mut()
+            .find(|item| item.get("type").and_then(Value::as_str) == Some("text"))
+        {
+            let cur = first_text
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if cur.contains("[perception]") {
+                return;
+            }
+            first_text["text"] = Value::String(format!("{cur}\n{PERCEPTION_HINT}"));
+            return;
+        }
+        content.push(json!({ "type": "text", "text": PERCEPTION_HINT }));
+    }
+}
+
+/// Driver tool whose payload travels in `structuredContent.text` while the
+/// text layer only carries the driver sentence.
+const CLIPBOARD_READ_TOOL: &str = "clipboard_read";
+
+/// Cap on the clipboard excerpt appended to the text layer, in characters.
+/// A clipboard can hold megabytes; the text layer stays a readable digest
+/// and the untouched `structuredContent.text` remains the full payload.
+const MAX_CLIPBOARD_TEXT_CHARS: usize = 4000;
+
+/// Whether a `clipboard_read` caller asked for the clipboard text itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ClipboardTextAsk {
+    /// The forwarded tool is not `clipboard_read` (write/sibling untouched).
+    NotAClipboardRead,
+    /// `include_text` was passed with this value.
+    Explicit(bool),
+    /// `include_text` was omitted: resolve against the driver's own wording
+    /// ("text requested" in the result text), i.e. the documented default
+    /// the driver already applied.
+    Unspecified,
+}
+
+/// Read the clipboard-text request off the *caller's* arguments (before
+/// forwarding), so the text layer decision never depends on driver prose
+/// when the caller was explicit.
+pub(super) fn clipboard_text_ask(tool_name: &str, args: &Value) -> ClipboardTextAsk {
+    if !tool_name.eq_ignore_ascii_case(CLIPBOARD_READ_TOOL) {
+        return ClipboardTextAsk::NotAClipboardRead;
+    }
+    match args.get("include_text").and_then(Value::as_bool) {
+        Some(value) => ClipboardTextAsk::Explicit(value),
+        None => ClipboardTextAsk::Unspecified,
+    }
+}
+
+/// Surface the clipboard payload in the text layer of a `clipboard_read`
+/// result.
+///
+/// The driver answers `clipboard_read` with a status sentence in
+/// `content[].text` (`Clipboard read succeeded (N available type(s); text
+/// requested)`) and puts the actual string in `structuredContent.text`.
+/// Models read the text layer first, so without this transform the content
+/// costs an extra turn. The excerpt is bounded by
+/// [`MAX_CLIPBOARD_TEXT_CHARS`], truncation is stated, binary/image-only
+/// reads (no `text` key) are left byte-identical, and an already embedded
+/// payload is never appended twice. `structuredContent` is never modified,
+/// and the payload is never logged.
+pub(super) fn augment_clipboard_text_layer(result: &mut Value, ask: ClipboardTextAsk) {
+    if is_error_result(result) {
+        return;
+    }
+    match ask {
+        ClipboardTextAsk::NotAClipboardRead | ClipboardTextAsk::Explicit(false) => return,
+        ClipboardTextAsk::Explicit(true) | ClipboardTextAsk::Unspecified => {}
+    }
+    // Only the driver-proven payload key: `structuredContent.text`. Sibling
+    // shapes (`content`, `data.text`, `items[].text`) have no fixture
+    // evidence, so nothing is guessed.
+    let Some(payload) = result
+        .get("structuredContent")
+        .and_then(|sc| sc.get("text"))
+        .and_then(Value::as_str)
+    else {
+        return;
+    };
+    if payload.is_empty() {
+        return;
+    }
+    let existing = result_text_joined(result);
+    if ask == ClipboardTextAsk::Unspecified
+        && !existing.to_ascii_lowercase().contains("text requested")
+    {
+        // The caller said nothing and the driver did not claim to return
+        // text: keep the driver message as the only text.
+        return;
+    }
+    let total_chars = payload.chars().count();
+    let excerpt: String = payload.chars().take(MAX_CLIPBOARD_TEXT_CHARS).collect();
+    if existing.contains(&excerpt) {
+        // Idempotent: the driver (or an earlier pass) already embedded it.
+        return;
+    }
+    let mut block = format!("\n\n--- clipboard text ({total_chars} chars) ---\n{excerpt}");
+    if total_chars > MAX_CLIPBOARD_TEXT_CHARS {
+        block.push_str(&format!(
+            "\n…[truncated: {} chars]",
+            total_chars - MAX_CLIPBOARD_TEXT_CHARS
+        ));
+    }
+    let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if let Some(first_text) = content
+        .iter_mut()
+        .find(|item| item.get("type").and_then(Value::as_str) == Some("text"))
+    {
+        let current = first_text
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let joined = if current.is_empty() {
+            block.trim_start_matches('\n').to_string()
+        } else {
+            format!("{current}{block}")
+        };
+        first_text["text"] = Value::String(joined);
+        return;
+    }
+    content.push(json!({
+        "type": "text",
+        "text": block.trim_start_matches('\n'),
+    }));
+}
+
 /// Click-family path with optional `auto_scroll`: when the cached target
 /// is offscreen/obscured, run `scroll_into_view` first and forward the
 /// click with the rematched token + fresh revision; when the rematch
@@ -750,6 +1077,10 @@ async fn execute_click_with_auto_scroll(
     if let Some(obj) = args.as_object_mut() {
         obj.remove("auto_scroll");
     }
+    // KumoBot-only step caption: stripped here so the driver never sees
+    // it; published only at the actual invoke points below (after the
+    // offscreen/takeover guards pass).
+    let caption = take_caption(&mut args);
 
     if auto_scroll {
         let token = args
@@ -816,6 +1147,7 @@ async fn execute_click_with_auto_scroll(
                     if let Some(refusal) = invoker.check_takeover(tool_name) {
                         return Ok(tool_error_payload(refusal, None));
                     }
+                    publish_caption(invoker, caption.as_deref());
                     let mut click_res =
                         invoke_with_foreground_recovery(state, invoker, tool_name, args).await?;
                     prepend_text_note(
@@ -845,6 +1177,7 @@ async fn execute_click_with_auto_scroll(
     if let Some(refused) = check_click_offscreen(state, tool_name, &args) {
         return Ok(refused);
     }
+    publish_caption(invoker, caption.as_deref());
     invoke_with_foreground_recovery(state, invoker, tool_name, args).await
 }
 
@@ -923,7 +1256,33 @@ fn cache_desktop_snapshot(state: &mut ComputerMiddlewareState, result: &Value) {
 
 /// Unified entry point for executing any `computer-` driver tool through the
 /// KumoBot middleware.
+///
+/// Every dispatch is measured: the read-cost delta (full tree walks vs
+/// light polls) lands in [`ComputerMiddlewareState::last_read_cost`] and one
+/// `tracing::debug!` line, so a turn's read cost is observable without
+/// changing any tool result.
 pub async fn execute_computer_tool(
+    state: &mut ComputerMiddlewareState,
+    invoker: &mut dyn RawDriverInvoker,
+    tool_name: &str,
+    args: Value,
+    strip_injected_elements: bool,
+) -> Result<Value, String> {
+    let before = state.read_cost();
+    let outcome =
+        dispatch_computer_tool(state, invoker, tool_name, args, strip_injected_elements).await;
+    let last = state.read_cost().delta(before);
+    state.last_read_cost = last;
+    tracing::debug!(
+        tool = tool_name,
+        full_tree_reads = last.full_tree_reads,
+        light_polls = last.light_polls,
+        "computer read cost"
+    );
+    outcome
+}
+
+async fn dispatch_computer_tool(
     state: &mut ComputerMiddlewareState,
     invoker: &mut dyn RawDriverInvoker,
     tool_name: &str,
@@ -951,19 +1310,294 @@ pub async fn execute_computer_tool(
         "wait_for_change" => {
             execute_wait_for_change(state, invoker, args, strip_injected_elements).await
         }
+        "wait_for_window" => {
+            execute_wait_for_window(state, invoker, args, strip_injected_elements).await
+        }
+        "list_screens" => Ok(screens::execute_list_screens(&args)),
         "scroll_into_view" => {
             execute_scroll_into_view(state, invoker, args, strip_injected_elements).await
+        }
+        "parse_visual_regions" => {
+            let mut result =
+                invoke_with_foreground_recovery(state, invoker, tool_name, args).await?;
+            append_perception_hint(&mut result);
+            Ok(result)
         }
         "click" | "double_click" | "right_click" => {
             execute_click_with_auto_scroll(state, invoker, tool_name, args, strip_injected_elements)
                 .await
         }
         "type_text" | "set_value" => {
+            let mut args = args;
+            let caption = take_caption(&mut args);
             if let Some(refused) = check_form_write_safety(state, tool_name, &args) {
                 return Ok(refused);
             }
+            publish_caption(invoker, caption.as_deref());
             invoke_with_foreground_recovery(state, invoker, tool_name, args).await
         }
-        _ => invoke_with_foreground_recovery(state, invoker, tool_name, args).await,
+        _ => {
+            // `caption` is KumoBot-only: always stripped before forwarding
+            // (the default arm may reach the driver with any tool name),
+            // published only for the single action tools that carry it.
+            let mut args = args;
+            let caption = take_caption(&mut args);
+            if CAPTION_ACTION_TOOLS.contains(&tool_name) {
+                publish_caption(invoker, caption.as_deref());
+            }
+            // Resolved from the caller's args before forwarding; the
+            // clipboard excerpt is attached after the driver answers
+            // (post revision rewrite) so clipboard text is never
+            // reinterpreted as a `ui_tree_revision` number.
+            let clipboard_ask = clipboard_text_ask(tool_name, &args);
+            let mut result =
+                invoke_with_foreground_recovery(state, invoker, tool_name, args).await?;
+            augment_clipboard_text_layer(&mut result, clipboard_ask);
+            Ok(result)
+        }
+    }
+}
+
+#[cfg(test)]
+mod perception_hint_tests {
+    use super::*;
+
+    fn error_result(text: &str) -> Value {
+        json!({
+            "content": [{ "type": "text", "text": text }],
+            "isError": true,
+        })
+    }
+
+    #[test]
+    fn hint_appended_for_not_installed_and_unavailable() {
+        for failure in [
+            "perception extension not installed",
+            "Perception backend unavailable",
+            "cua-perception: NOT INSTALLED on this host",
+        ] {
+            let mut result = error_result(failure);
+            append_perception_hint(&mut result);
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("[perception]"), "{failure}: {text}");
+            assert!(
+                text.contains("use zoom or get_window_state instead"),
+                "{failure}: {text}"
+            );
+            // Idempotent: a second pass must not stack the hint.
+            append_perception_hint(&mut result);
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert_eq!(text.matches("[perception]").count(), 1, "{text}");
+        }
+    }
+
+    struct StubInvoker {
+        response: Value,
+    }
+
+    #[async_trait]
+    impl RawDriverInvoker for StubInvoker {
+        async fn invoke_raw(&mut self, _tool_name: &str, _args: Value) -> Result<Value, String> {
+            Ok(self.response.clone())
+        }
+
+        fn check_takeover(&self, _tool_name: &str) -> Option<String> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_appends_hint_only_for_parse_visual_regions() {
+        let failure = error_result("perception extension not installed");
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut invoker = StubInvoker {
+            response: failure.clone(),
+        };
+        let res = execute_computer_tool(
+            &mut state,
+            &mut invoker,
+            "parse_visual_regions",
+            json!({}),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            res["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("[perception]"),
+            "{res}"
+        );
+
+        // The same failure text on another tool passes through untouched.
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut invoker = StubInvoker { response: failure };
+        let res = execute_computer_tool(&mut state, &mut invoker, "zoom", json!({}), false)
+            .await
+            .unwrap();
+        assert!(
+            !res["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("[perception]"),
+            "{res}"
+        );
+    }
+
+    #[test]
+    fn hint_not_appended_for_other_outcomes() {
+        // Success, unrelated errors, and perception errors without the
+        // missing-extension wording all pass through untouched.
+        let success = json!({
+            "content": [{ "type": "text", "text": "perception regions ok" }],
+            "isError": false,
+        });
+        assert!(!perception_hint_needed(&success));
+        for failure in [
+            "background_unavailable: window refused",
+            "perception parse failed on region 3",
+            "extension not installed",
+        ] {
+            assert!(!perception_hint_needed(&error_result(failure)), "{failure}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod caption_tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    /// Fake invoker recording every forwarded call and every published
+    /// caption (the `MockDriver` pattern from `tests.rs`, local to this
+    /// module so the single-call publish paths can be pinned).
+    #[derive(Default)]
+    struct CaptionCapture {
+        calls: Arc<Mutex<Vec<(String, Value)>>>,
+        captions: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl CaptionCapture {
+        fn calls(&self) -> Vec<(String, Value)> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn captions(&self) -> Vec<String> {
+            self.captions.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl RawDriverInvoker for CaptionCapture {
+        async fn invoke_raw(&mut self, tool_name: &str, args: Value) -> Result<Value, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((tool_name.to_string(), args));
+            Ok(json!({
+                "content": [{ "type": "text", "text": "ok" }],
+                "isError": false
+            }))
+        }
+
+        fn check_takeover(&self, _tool_name: &str) -> Option<String> {
+            None
+        }
+
+        fn note_caption(&self, caption: &str) {
+            self.captions.lock().unwrap().push(caption.to_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn single_click_strips_caption_from_driver_args_and_publishes() {
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut invoker = CaptionCapture::default();
+        let res = execute_computer_tool(
+            &mut state,
+            &mut invoker,
+            "click",
+            json!({ "x": 10, "y": 20, "caption": "  Clicking Save  " }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["isError"], false);
+        assert_eq!(invoker.captions(), vec!["Clicking Save".to_string()]);
+        let calls = invoker.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "click");
+        assert!(
+            calls[0].1.get("caption").is_none(),
+            "the driver must never see `caption`: {}",
+            calls[0].1
+        );
+        assert_eq!(calls[0].1["x"], 10);
+    }
+
+    #[tokio::test]
+    async fn single_caption_is_truncated_to_200_chars() {
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut invoker = CaptionCapture::default();
+        let long = "a".repeat(250);
+        let _ = execute_computer_tool(
+            &mut state,
+            &mut invoker,
+            "press_key",
+            json!({ "key": "Enter", "caption": long }),
+            false,
+        )
+        .await
+        .unwrap();
+        let captions = invoker.captions();
+        assert_eq!(captions.len(), 1);
+        assert_eq!(captions[0].chars().count(), 200);
+        assert!(invoker.calls()[0].1.get("caption").is_none());
+    }
+
+    #[tokio::test]
+    async fn refused_single_call_publishes_no_caption() {
+        // Coordinate-targeted `type_text` is refused by the form-safety
+        // guard before any invoke: no publish, no driver call.
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut invoker = CaptionCapture::default();
+        let res = execute_computer_tool(
+            &mut state,
+            &mut invoker,
+            "type_text",
+            json!({ "x": 1, "y": 2, "text": "hi", "caption": "Typing hello" }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["isError"], true);
+        assert_eq!(
+            res["structuredContent"]["error_code"],
+            "coordinate_write_refused"
+        );
+        assert!(
+            invoker.captions().is_empty(),
+            "a refused call never narrates"
+        );
+        assert!(invoker.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn whitespace_only_caption_publishes_nothing() {
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut invoker = CaptionCapture::default();
+        let _ = execute_computer_tool(
+            &mut state,
+            &mut invoker,
+            "hotkey",
+            json!({ "keys": ["ctrl", "s"], "caption": "   " }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(invoker.captions().is_empty());
+        assert!(invoker.calls()[0].1.get("caption").is_none());
     }
 }

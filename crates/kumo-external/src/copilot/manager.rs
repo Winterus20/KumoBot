@@ -109,6 +109,10 @@ impl ModelListCache {
 pub struct CopilotSdkManager {
     pub(super) vault: Vault,
     pub(super) approval_gate: ApprovalGate,
+    /// The store the per-turn permission handler writes its `Open`-level
+    /// computer-action audit rows to (the external surface's durable evidence
+    /// for an auto-allow that never reached the gate).
+    pub(super) db: kumo_store::Db,
     pub(super) client: Arc<Mutex<Option<Arc<Client>>>>,
     pub(super) active_turns: ActiveCopilotTurns,
     models_cache: Arc<StdMutex<ModelListCache>>,
@@ -134,10 +138,11 @@ impl Drop for ActiveCopilotGuard {
 }
 
 impl CopilotSdkManager {
-    pub fn new(vault: Vault, approval_gate: ApprovalGate) -> Self {
+    pub fn new(vault: Vault, approval_gate: ApprovalGate, db: kumo_store::Db) -> Self {
         Self {
             vault,
             approval_gate,
+            db,
             client: Arc::new(Mutex::new(None)),
             active_turns: Arc::new(StdMutex::new(HashMap::new())),
             models_cache: Arc::new(StdMutex::new(ModelListCache::new(MODEL_LIST_TTL))),

@@ -298,7 +298,7 @@ fn forbidden_code_exec_class(key: &str) -> Option<&'static str> {
 }
 
 /// The exact cua-driver (0.73.7) tools the model surface may see on a
-/// `computer-` server (37 names; Faz C contract §1.7).
+/// `computer-` server (39 names; Faz C contract §1.7).
 ///
 /// This is policy data, not driver configuration: the driver still advertises
 /// its full 63-tool surface and the dispatch gate plus the MCP manager's
@@ -325,6 +325,7 @@ pub const COMPUTER_TOOL_ALLOWLIST: &[&str] = &[
     "verify_state",
     "get_guide",
     "parse_visual_regions",
+    "clipboard_read",
     // Actions.
     "click",
     "double_click",
@@ -347,27 +348,191 @@ pub const COMPUTER_TOOL_ALLOWLIST: &[&str] = &[
     "set_agent_cursor_theme",
     "start_session",
     "end_session",
+    "clipboard_write",
 ];
 
 /// KumoBot-synthesized tools served by the computer middleware/relay
 /// (never forwarded as raw driver tools; every step runs through KumoBot gates).
 /// This list is separate from [`COMPUTER_TOOL_ALLOWLIST`] above, which
-/// stays the exact 37-name cua-driver partition (16 Reading + 21 Actions):
+/// stays the exact 39-name cua-driver partition (17 Reading + 22 Actions):
 /// synthetics join the model surface through the chain in
 /// [`is_model_surface_tool_allowed`] instead of inflating the driver
-/// partition. Class split: `wait_for_change` is a Reading tool,
-/// `scroll_into_view` (like `batch_actions`) is an Actions tool.
-pub const COMPUTER_SYNTHETIC_TOOLS: &[&str] =
-    &["batch_actions", "scroll_into_view", "wait_for_change"];
+/// partition. Class split: `wait_for_change`, `wait_for_window` and
+/// `list_screens` are Reading tools, `scroll_into_view` (like
+/// `batch_actions`) is an Actions tool.
+pub const COMPUTER_SYNTHETIC_TOOLS: &[&str] = &[
+    "batch_actions",
+    "scroll_into_view",
+    "wait_for_change",
+    "wait_for_window",
+    "list_screens",
+];
 
 /// KumoBot-synthesized tools that only read (never mutate the desktop):
 /// the Reading subset of [`COMPUTER_SYNTHETIC_TOOLS`]. `wait_for_change`
-/// polls reads until a change is observed; the other synthetics
-/// (`batch_actions`, `scroll_into_view`) act, so they stay mutations for
-/// takeover-holder purposes. Single source for the relay holder gate
-/// (`kumo-mcp::proxy`), whose mutation class must not refuse a read
-/// while the user holds control.
-pub const COMPUTER_SYNTHETIC_READ_TOOLS: &[&str] = &["wait_for_change"];
+/// polls reads until a change is observed, `wait_for_window` waits for a
+/// window to appear and `list_screens` enumerates displays; the other
+/// synthetics (`batch_actions`, `scroll_into_view`) act, so they stay
+/// mutations for takeover-holder purposes. Single source for the relay
+/// holder gate (`kumo-mcp::proxy`), whose mutation class must not refuse
+/// a read while the user holds control.
+pub const COMPUTER_SYNTHETIC_READ_TOOLS: &[&str] =
+    &["wait_for_change", "wait_for_window", "list_screens"];
+
+/// Playwright tools that only observe the browser: the read partition of a
+/// `browser-` server.
+///
+/// The computer-surface read split is normally derived from the
+/// `// Reading.` prefix of [`COMPUTER_TOOL_ALLOWLIST`], but that list is the
+/// cua-driver partition: a `browser-` server (the per-bot Playwright clone)
+/// is deliberately never squeezed through it, so it needs its own single
+/// source. Only tools that leave page and session state untouched belong
+/// here: navigation, clicks, typing, form fills, key presses, uploads,
+/// dialog handling, tab actions, resizing, media emulation and JS evaluation
+/// all stay on the asking side.
+///
+/// Matching is the normalized whole name (`forbidden_match_key`), the same
+/// rule as every other name list in this module (`browserSnapshot` folds to
+/// `browser_snapshot`), never a prefix or substring. This is a read
+/// exemption for the approval modes only: the forbidden-tool layer
+/// ([`computer_surface_forbidden_tool`]) already runs before it, so a
+/// code-exec name can never be listed here and still be refused.
+pub const BROWSER_READ_TOOLS: &[&str] = &[
+    "browser_snapshot",
+    "browser_take_screenshot",
+    "browser_find",
+    "browser_console_messages",
+    "browser_network_requests",
+    "browser_network_request",
+    "browser_wait_for",
+];
+
+/// Whether `raw_tool` names a read-only `browser-` tool (see
+/// [`BROWSER_READ_TOOLS`]). Attributed by name only; the caller decides on
+/// which server the name is being called.
+pub fn is_browser_read_tool(raw_tool: &str) -> bool {
+    let key = forbidden_match_key(raw_tool);
+    BROWSER_READ_TOOLS
+        .iter()
+        .any(|allowed| forbidden_match_key(allowed) == key)
+}
+
+/// Computer tools KumoBot **withholds from the model surface** while the driver
+/// still serves them (17 names: the operating/diagnostic pool of
+/// `brain/research/2026-12-13-computer-use-arac-optimizasyon.md` §5.2/§7).
+///
+/// This is a **visibility mask above** [`COMPUTER_TOOL_ALLOWLIST`], never an
+/// edit of it: every name here stays in the driver partition, so the
+/// `// Reading.` / `// Actions.` section split that `crates/kumo-mcp/src/proxy.rs`
+/// indexes with its own `COMPUTER_READING_SECTION_LEN = 17` and the 39-name
+/// pin both keep their exact positions. The driver still advertises these
+/// tools, KumoBot's middleware/UI/health probe still call them (the
+/// non-model door is `McpManager::call_computer_internal_tool`), and only the
+/// model's selection surface loses them.
+///
+/// Four clusters, each with a structural reason (research §5.2):
+///
+/// - **diagnostics/health**: `check_permissions`, `health_report`,
+///   `debug_window_info`, `get_guide`, `parse_visual_regions` — the middleware
+///   probes on failure and returns the finding inside the error text, so a
+///   model-issued health dump spends a turn on the tooling instead of the
+///   task. `parse_visual_regions` additionally needs the (uninstalled)
+///   perception plugin, so every call is a guaranteed wasted turn.
+/// - **session lifecycle**: `get_session`, `list_sessions`, `start_session`,
+///   `end_session` — the driver opens an implicit session on the first call
+///   and the label is not sticky; the lifecycle belongs to the middleware.
+/// - **cursor/presentation**: `get_cursor_position`, `get_agent_cursor_state`,
+///   `set_agent_cursor_enabled`, `set_agent_cursor_badge`,
+///   `set_agent_cursor_motion`, `set_agent_cursor_theme`, `set_window_frame`
+///   — presentation and geometry choices are the UI layer's; exposing them
+///   only fills the model's selection space with near-duplicates.
+/// - **screen geometry**: `get_screen_size` duplicates the visible synthetic
+///   `list_screens` (and `get_desktop_state` already carries the size).
+///
+/// Matching is the same normalized whole-name rule the allowlist uses
+/// ([`is_model_hidden_computer_tool`]); [`is_model_visible_computer_tool`] is
+/// the single model-surface verdict both the advertise filter and the dispatch
+/// gate consume, so the mask cannot drift between the two sides. The list is
+/// disjoint from [`COMPUTER_SYNTHETIC_TOOLS`] and must never intersect
+/// [`computer_surface_forbidden_tool`]; both invariants are pinned by test.
+pub const MODEL_HIDDEN_COMPUTER_TOOLS: &[&str] = &[
+    // Diagnostics / health.
+    "health_report",
+    "debug_window_info",
+    "check_permissions",
+    "get_guide",
+    "parse_visual_regions",
+    // Screen geometry (covered by the visible `list_screens` synthetic).
+    "get_screen_size",
+    // Session lifecycle.
+    "get_session",
+    "list_sessions",
+    "start_session",
+    "end_session",
+    // Cursor / presentation.
+    "get_cursor_position",
+    "get_agent_cursor_state",
+    "set_agent_cursor_enabled",
+    "set_agent_cursor_badge",
+    "set_agent_cursor_motion",
+    "set_agent_cursor_theme",
+    "set_window_frame",
+];
+
+/// Whether `raw_tool` names a computer tool withheld from the model surface
+/// (see [`MODEL_HIDDEN_COMPUTER_TOOLS`]); normalized whole-name match.
+pub fn is_model_hidden_computer_tool(raw_tool: &str) -> bool {
+    let key = forbidden_match_key(raw_tool);
+    MODEL_HIDDEN_COMPUTER_TOOLS
+        .iter()
+        .any(|hidden| forbidden_match_key(hidden) == key)
+}
+
+/// The names the model actually sees on a `computer-` server: the
+/// [`COMPUTER_TOOL_ALLOWLIST`] partition plus [`COMPUTER_SYNTHETIC_TOOLS`],
+/// minus [`MODEL_HIDDEN_COMPUTER_TOOLS`] (27 names today: 22 driver + 5
+/// synthetic).
+///
+/// Order is stable (allowlist order, then synthetics) so tests can pin the
+/// exact surface. The returned list is *names only*: a caller still has to
+/// confirm the driver advertised each one.
+pub fn model_visible_computer_tools() -> Vec<&'static str> {
+    COMPUTER_TOOL_ALLOWLIST
+        .iter()
+        .chain(COMPUTER_SYNTHETIC_TOOLS.iter())
+        .copied()
+        .filter(|name| !is_model_hidden_computer_tool(name))
+        .collect()
+}
+
+/// The single **model-surface** verdict for a computer tool: may the model be
+/// *shown and allowed to call* `raw_tool` on `server_id`?
+///
+/// This is [`is_model_surface_tool_allowed`] (the driver partition plus the
+/// prefix/unverifiable/forbidden floor) with the visibility mask applied
+/// ([`is_model_hidden_computer_tool`]).
+///
+/// Advertise and dispatch both consume exactly this function —
+/// `kumo-agent::mcp_surface::computer_surface_denial` (which
+/// `mcp_tool_advertised` delegates to), the manager's last-line
+/// `computer_surface_gate` and the relay's `proxy_call_refusal` — so no
+/// side can show a tool the other refuses.
+///
+/// [`is_model_surface_tool_allowed`] stays the *unmasked* partition member
+/// check on purpose: KumoBot's own internal paths need it (the executor's
+/// defence-in-depth re-check uses it as a safety floor, and activity
+/// attribution asks whether a name is a computer tool at all), while the
+/// model's visibility rule is this narrower predicate. A hidden tool is
+/// therefore never "forbidden", only "not exposed to the model surface".
+pub fn is_model_visible_computer_tool(server_id: &str, raw_tool: &str) -> bool {
+    if !server_id.starts_with("computer-") {
+        // General-purpose and `browser-` servers keep their own rules
+        // (`is_model_surface_tool_allowed` is prefix-guarded, and the
+        // generic forbidden-tool layer is applied by the callers).
+        return true;
+    }
+    is_model_surface_tool_allowed(server_id, raw_tool) && !is_model_hidden_computer_tool(raw_tool)
+}
 
 /// Whether `raw_tool` names a KumoBot-synthesized computer tool.
 pub fn is_computer_synthetic_tool(raw_tool: &str) -> bool {
@@ -386,7 +551,18 @@ pub fn is_computer_synthetic_read_tool(raw_tool: &str) -> bool {
         .any(|allowed| forbidden_match_key(allowed) == key)
 }
 
-/// Whether the model surface may call `raw_tool` on `server_id`.
+/// Whether `raw_tool` passes the **driver-partition** layer for `server_id`:
+/// allowlisted on a `computer-` server, non-ASCII-free and not a forbidden
+/// code-exec name.
+///
+/// This is the layer *below* model visibility: the full model-surface verdict
+/// is [`is_model_visible_computer_tool`], which adds
+/// [`MODEL_HIDDEN_COMPUTER_TOOLS`] on top and is what advertise + dispatch
+/// share. This function is kept as the driver-partition question because
+/// KumoBot's own paths legitimately ask it — the executor's defence-in-depth
+/// re-check (`kumo-agent::computer_gate`) is a safety floor for any dispatch
+/// path, activity attribution asks "is this a computer tool at all", and the
+/// relay derives its takeover mutation class from the partition.
 ///
 /// Applies **only** to `computer-` servers (the cua-driver surface, whose
 /// allowlist is [`COMPUTER_TOOL_ALLOWLIST`]). Every other server — including
@@ -476,14 +652,17 @@ const APPROVAL_PAYLOAD_SAFE_KEYS: &[&str] = &[
     "command",
     "count",
     "cwd",
+    "decision",
     "delay",
     "destination",
     "elementtoken",
+    "element",
     "filename",
     "fingerprint",
     "fullcommandtext",
     "height",
     "href",
+    "hardclass",
     "id",
     "kind",
     "label",
@@ -493,7 +672,11 @@ const APPROVAL_PAYLOAD_SAFE_KEYS: &[&str] = &[
     "optionid",
     "options",
     "path",
+    "permission",
+    "permissionlevel",
+    "reason",
     "ref",
+    "risk",
     "selector",
     "server",
     "serverdisplayname",
@@ -523,18 +706,13 @@ const APPROVAL_PAYLOAD_SAFE_KEYS: &[&str] = &[
 const APPROVAL_PAYLOAD_TRANSPARENT_ARG_KEYS: &[&str] = &["args", "arguments", "rawinput"];
 
 /// SEC-MASK: the mask replacing one sensitive value in a persisted or
-/// broadcast approval payload. The key and the value's character length
-/// stay visible (the approval card still shows what kind of action is
-/// being asked about); the value itself never does. Keeping the length is
-/// a conscious trade-off: it leaks only the size of the typed text, never
-/// any of it.
-fn masked_approval_payload_value(value: &serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::String(text) => {
-            serde_json::Value::String(format!("••• (masked length={})", text.chars().count()))
-        }
-        _ => serde_json::Value::String("••• (masked)".to_string()),
-    }
+/// broadcast approval payload. Neither the value nor its **length** stays
+/// visible: the key still tells the approval card what kind of action is
+/// being asked about, and a fixed marker means the size of a typed password
+/// is not leaked either (a stored length is a fingerprint of the secret,
+/// small but useless to the reader).
+fn masked_approval_payload_value(_value: &serde_json::Value) -> serde_json::Value {
+    serde_json::Value::String("••• (masked)".to_string())
 }
 
 /// Split an object key into lowercased whole segments on separators and
@@ -1504,11 +1682,11 @@ mod tests {
 
     #[test]
     fn allowlist_never_contains_a_forbidden_tool() {
-        assert_eq!(COMPUTER_TOOL_ALLOWLIST.len(), 37);
+        assert_eq!(COMPUTER_TOOL_ALLOWLIST.len(), 39);
         let mut sorted: Vec<&&str> = COMPUTER_TOOL_ALLOWLIST.iter().collect();
         sorted.sort();
         sorted.dedup();
-        assert_eq!(sorted.len(), 37, "allowlist names are unique");
+        assert_eq!(sorted.len(), 39, "allowlist names are unique");
         for name in COMPUTER_TOOL_ALLOWLIST {
             assert_eq!(
                 computer_surface_forbidden_tool(name),
@@ -1517,6 +1695,180 @@ mod tests {
             );
             assert!(is_model_surface_tool_allowed("computer-ccddeeff", name));
         }
+    }
+
+    #[test]
+    fn model_visibility_mask_withholds_seventeen_operating_and_diagnostic_tools() {
+        // The 17-name mask (research §5.2/§7): it sits ABOVE the allowlist and
+        // never edits it. Every hidden name is an allowlisted driver tool, none
+        // is a KumoBot synthetic, and none is a code-exec class name.
+        assert_eq!(MODEL_HIDDEN_COMPUTER_TOOLS.len(), 17);
+        let mut unique = MODEL_HIDDEN_COMPUTER_TOOLS.to_vec();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), 17, "hidden names are unique");
+        for name in MODEL_HIDDEN_COMPUTER_TOOLS {
+            assert!(
+                COMPUTER_TOOL_ALLOWLIST.contains(name),
+                "{name} must stay in the 39-name driver partition"
+            );
+            assert!(
+                !COMPUTER_SYNTHETIC_TOOLS.contains(name),
+                "{name} must not be a KumoBot synthetic"
+            );
+            assert_eq!(
+                computer_surface_forbidden_tool(name),
+                None,
+                "{name} is withheld for selection economy, not for being unsafe"
+            );
+            assert!(is_model_hidden_computer_tool(name), "{name}");
+        }
+        // Normalized whole-name matching, exactly like the allowlist.
+        assert!(is_model_hidden_computer_tool("GetScreenSize"));
+        assert!(is_model_hidden_computer_tool("setAgentCursorEnabled"));
+        assert!(is_model_hidden_computer_tool("health-report"));
+        assert!(!is_model_hidden_computer_tool("click"));
+        assert!(!is_model_hidden_computer_tool("batch_actions"));
+        assert!(!is_model_hidden_computer_tool(""));
+    }
+
+    #[test]
+    fn model_visible_surface_is_the_twenty_seven_names_the_model_sees() {
+        // 39 driver tools + 5 synthetics = 44; minus the 17-name mask = 27.
+        // Pinned name by name: shrinking the model menu is a deliberate
+        // decision, so an accidental extra/missing entry must fail loudly.
+        let visible = model_visible_computer_tools();
+        assert_eq!(
+            visible,
+            vec![
+                // Reading (7 of 17 survive).
+                "list_windows",
+                "list_apps",
+                "get_window_state",
+                "get_desktop_state",
+                "zoom",
+                "verify_state",
+                "clipboard_read",
+                // Actions (15 of 22 survive).
+                "click",
+                "double_click",
+                "right_click",
+                "drag",
+                "scroll",
+                "type_text",
+                "press_key",
+                "hotkey",
+                "set_value",
+                "invoke_menu",
+                "bring_to_front",
+                "launch_app",
+                "kill_app",
+                "move_cursor",
+                "clipboard_write",
+                // KumoBot synthetics: all five stay visible.
+                "batch_actions",
+                "scroll_into_view",
+                "wait_for_change",
+                "wait_for_window",
+                "list_screens",
+            ]
+        );
+        assert_eq!(visible.len(), 27);
+        // The partition is closed under the mask: every allowlisted driver
+        // tool or synthetic is either visible or hidden, never neither.
+        for name in COMPUTER_TOOL_ALLOWLIST
+            .iter()
+            .chain(COMPUTER_SYNTHETIC_TOOLS.iter())
+        {
+            assert!(
+                visible.contains(name) || MODEL_HIDDEN_COMPUTER_TOOLS.contains(name),
+                "{name} must be visible or hidden"
+            );
+            assert!(
+                !(visible.contains(name) && MODEL_HIDDEN_COMPUTER_TOOLS.contains(name)),
+                "{name} cannot be both"
+            );
+        }
+        assert_eq!(
+            visible.len() + MODEL_HIDDEN_COMPUTER_TOOLS.len(),
+            COMPUTER_TOOL_ALLOWLIST.len() + COMPUTER_SYNTHETIC_TOOLS.len(),
+            "44 = 27 visible + 17 hidden"
+        );
+        // Synthetics stay visible (batch_actions and list_screens included).
+        for synthetic in COMPUTER_SYNTHETIC_TOOLS {
+            assert!(visible.contains(synthetic), "{synthetic} must stay visible");
+        }
+    }
+
+    #[test]
+    fn model_visibility_never_shifts_the_reading_action_boundary() {
+        // The relay derives its takeover holder class from this exact split
+        // (`crates/kumo-mcp/src/proxy.rs`: COMPUTER_READING_SECTION_LEN = 17),
+        // so the mask must not move any allowlist entry.
+        assert_eq!(COMPUTER_TOOL_ALLOWLIST.len(), 39);
+        assert_eq!(COMPUTER_TOOL_ALLOWLIST[16], "clipboard_read");
+        assert_eq!(COMPUTER_TOOL_ALLOWLIST[17], "click");
+        // A hidden name keeps its original position (index 5, Reading).
+        assert_eq!(COMPUTER_TOOL_ALLOWLIST[5], "get_screen_size");
+        assert!(is_model_hidden_computer_tool(COMPUTER_TOOL_ALLOWLIST[5]));
+        // Hidden names occur on both sides of the boundary: the split is
+        // positional, not visibility-derived.
+        let reading_hidden = COMPUTER_TOOL_ALLOWLIST[..17]
+            .iter()
+            .filter(|name| is_model_hidden_computer_tool(name))
+            .count();
+        let action_hidden = COMPUTER_TOOL_ALLOWLIST[17..]
+            .iter()
+            .filter(|name| is_model_hidden_computer_tool(name))
+            .count();
+        assert_eq!(reading_hidden, 10, "10 Reading tools are withheld");
+        assert_eq!(action_hidden, 7, "7 Actions tools are withheld");
+    }
+
+    #[test]
+    fn partition_membership_and_model_visibility_are_two_layers() {
+        // Layer 1 (is_model_surface_tool_allowed) is driver-partition
+        // membership: KumoBot's own internal paths need it (executor safety
+        // floor, activity attribution, relay mutation class). Layer 2
+        // (is_model_visible_computer_tool) is the model's rule, and it is the
+        // one advertise + dispatch share.
+        for name in COMPUTER_TOOL_ALLOWLIST
+            .iter()
+            .chain(COMPUTER_SYNTHETIC_TOOLS.iter())
+        {
+            assert!(is_model_surface_tool_allowed("computer-ccddeeff", name));
+            assert_eq!(
+                is_model_visible_computer_tool("computer-ccddeeff", name),
+                !is_model_hidden_computer_tool(name),
+                "{name}: visibility = partition membership minus the mask"
+            );
+        }
+        // Monotonicity: visible implies partitioned; never the other way.
+        for hidden in MODEL_HIDDEN_COMPUTER_TOOLS {
+            assert!(!is_model_visible_computer_tool("computer-ccddeeff", hidden));
+            assert!(is_model_surface_tool_allowed("computer-ccddeeff", hidden));
+        }
+        // Normalized spellings decide identically.
+        assert!(!is_model_visible_computer_tool(
+            "computer-ccddeeff",
+            "getScreenSize"
+        ));
+        assert!(is_model_visible_computer_tool(
+            "computer-ccddeeff",
+            "getWindowState"
+        ));
+        // Non-`computer-` servers are untouched by the mask: `browser-` keeps
+        // its own rules, general servers are never gated here.
+        assert!(is_model_visible_computer_tool(
+            "browser-ccddeeff",
+            "browser_navigate"
+        ));
+        assert!(is_model_visible_computer_tool("github", "anything"));
+        // A hidden name is still never visible on an unknown `computer-` id.
+        assert!(!is_model_visible_computer_tool(
+            "computer-00000000",
+            "health_report"
+        ));
     }
 
     #[test]
@@ -1571,9 +1923,14 @@ mod tests {
     fn synthetic_wait_and_scroll_tools_are_allowed_and_not_forbidden() {
         // Reading synthetic + Actions synthetic join via the synthetic
         // chain; the driver allowlist partition itself is unchanged.
-        assert_eq!(COMPUTER_SYNTHETIC_TOOLS.len(), 3);
-        assert_eq!(COMPUTER_TOOL_ALLOWLIST.len(), 37);
-        for name in ["wait_for_change", "scroll_into_view"] {
+        assert_eq!(COMPUTER_SYNTHETIC_TOOLS.len(), 5);
+        assert_eq!(COMPUTER_TOOL_ALLOWLIST.len(), 39);
+        for name in [
+            "wait_for_change",
+            "scroll_into_view",
+            "wait_for_window",
+            "list_screens",
+        ] {
             assert_eq!(computer_surface_forbidden_tool(name), None, "{name}");
             assert!(is_computer_synthetic_tool(name), "{name}");
             assert!(
@@ -1582,19 +1939,87 @@ mod tests {
             );
             assert!(
                 !COMPUTER_TOOL_ALLOWLIST.contains(&name),
-                "{name} stays out of the 37-name driver partition"
+                "{name} stays out of the 39-name driver partition"
             );
         }
         assert!(is_computer_synthetic_tool("waitForChange"));
         assert!(is_computer_synthetic_tool("scrollIntoView"));
-        // Read synthetics are exactly the Reading subset: `wait_for_change`
-        // reads, the other two act (`scroll_into_view` like `batch_actions`).
-        assert_eq!(COMPUTER_SYNTHETIC_READ_TOOLS, &["wait_for_change"]);
+        assert!(is_computer_synthetic_tool("waitForWindow"));
+        assert!(is_computer_synthetic_tool("listScreens"));
+        // Read synthetics are exactly the Reading subset: `wait_for_change`,
+        // `wait_for_window` and `list_screens` read, the other two act
+        // (`scroll_into_view` like `batch_actions`).
+        assert_eq!(
+            COMPUTER_SYNTHETIC_READ_TOOLS,
+            &["wait_for_change", "wait_for_window", "list_screens"]
+        );
         assert!(is_computer_synthetic_read_tool("wait_for_change"));
         assert!(is_computer_synthetic_read_tool("waitForChange"));
+        assert!(is_computer_synthetic_read_tool("wait_for_window"));
+        assert!(is_computer_synthetic_read_tool("list_screens"));
         assert!(!is_computer_synthetic_read_tool("scroll_into_view"));
         assert!(!is_computer_synthetic_read_tool("batch_actions"));
         assert!(!is_computer_synthetic_read_tool("click"));
+    }
+
+    #[test]
+    fn browser_read_tools_are_observations_only() {
+        // The `browser-` read partition exists because the driver allowlist
+        // prefix cannot cover the Playwright clone; the two decisions must
+        // not drift, so both sides are pinned here.
+        for name in [
+            "browser_snapshot",
+            "browser_take_screenshot",
+            "browser_find",
+            "browser_console_messages",
+            "browser_network_requests",
+            "browser_network_request",
+            "browser_wait_for",
+        ] {
+            assert!(is_browser_read_tool(name), "{name} reads");
+            // Every read name is a real, callable Playwright tool: the
+            // forbidden layer must leave it alone, otherwise the read
+            // exemption would be dead policy data.
+            assert_eq!(computer_surface_forbidden_tool(name), None, "{name}");
+        }
+        // Driver spellings normalize like the rest of this module.
+        assert!(is_browser_read_tool("browserSnapshot"));
+        assert!(is_browser_read_tool("BROWSER_SNAPSHOT"));
+
+        // Everything that changes page or session state stays on the
+        // asking side, including look-alikes of a read name.
+        for name in [
+            "browser_click",
+            "browser_type",
+            "browser_navigate",
+            "browser_navigate_back",
+            "browser_fill_form",
+            "browser_press_key",
+            "browser_select_option",
+            "browser_drag",
+            "browser_hover",
+            "browser_drop",
+            "browser_file_upload",
+            "browser_handle_dialog",
+            "browser_tabs",
+            "browser_resize",
+            "browser_emulate_media",
+            "browser_close",
+            "browser_snapshot_action",
+            "snapshot",
+            "",
+        ] {
+            assert!(!is_browser_read_tool(name), "{name} is not a read");
+        }
+        // A read name never leaks into the driver partition: the list only
+        // describes `browser-` tools, and the 39-name allowlist is untouched.
+        assert_eq!(COMPUTER_TOOL_ALLOWLIST.len(), 39);
+        for name in BROWSER_READ_TOOLS {
+            assert!(
+                !COMPUTER_TOOL_ALLOWLIST.contains(name),
+                "{name} must not join the cua-driver allowlist"
+            );
+        }
     }
 
     #[test]
@@ -1680,10 +2105,23 @@ mod tests {
             serde_json::json!("once-id")
         );
 
-        // Labels and lengths stay visible; non-string secrets never echo.
+        // Labels stay visible; neither the secret nor its length does — a
+        // stored length would still fingerprint the typed value.
         assert_eq!(
             masked["toolCall"]["rawInput"]["text"],
-            serde_json::json!("••• (masked length=14)")
+            serde_json::json!("••• (masked)")
+        );
+        let lengths = mask_approval_payload_value(&serde_json::json!({
+            "text": "short",
+            "secret": "a-much-longer-secret-value",
+        }));
+        assert_eq!(
+            lengths["text"], lengths["secret"],
+            "two secrets of different lengths mask to the identical marker: {lengths}"
+        );
+        assert!(
+            !lengths.to_string().contains("length"),
+            "the mask never reports a length: {lengths}"
         );
         let numeric = mask_approval_payload_value(&serde_json::json!({ "token": 12345678 }));
         assert!(

@@ -57,8 +57,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use kumo_proto::{
     computer_surface_forbidden_tool, is_computer_synthetic_read_tool, is_computer_synthetic_tool,
-    is_model_surface_tool_allowed, single_line_echo, McpServerConfig, COMPUTER_TOOL_ALLOWLIST,
-    MCP_NONASCII_SEGMENT_MARKER,
+    is_model_hidden_computer_tool, is_model_surface_tool_allowed, is_model_visible_computer_tool,
+    single_line_echo, McpServerConfig, COMPUTER_TOOL_ALLOWLIST, MCP_NONASCII_SEGMENT_MARKER,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -157,9 +157,10 @@ pub fn proxy_config_for_driver(
 /// `server_id`: the exact twin of the manager's last-line gate
 /// (`McpManager::computer_surface_gate`) — an unverifiable raw name
 /// (non-ASCII/control, or carrying the non-ASCII segment marker) is
-/// refused, a forbidden code-exec name is refused, and on a `computer-`
-/// server anything outside the model-surface allowlist is refused
-/// (default-deny).
+/// refused, a forbidden code-exec name is refused, a tool withheld from the
+/// model surface (`kumo_proto::MODEL_HIDDEN_COMPUTER_TOOLS`) is refused, and
+/// on a `computer-` server anything outside the model-visible allowlist is
+/// refused (default-deny).
 pub fn proxy_tool_allowed(server_id: &str, name: &str) -> bool {
     proxy_call_refusal(server_id, name).is_none()
 }
@@ -172,21 +173,32 @@ pub fn proxy_call_refusal(server_id: &str, name: &str) -> Option<String> {
         || name.contains(MCP_NONASCII_SEGMENT_MARKER)
     {
         return Some(format!(
-            "tool '{}' is not exposed through the KumoBot computer relay \
+            "tool '{}' is not exposed to the model surface through the KumoBot computer relay \
              (unverifiable tool name)",
             single_line_echo(name)
         ));
     }
     if let Some(reason) = computer_surface_forbidden_tool(name) {
         return Some(format!(
-            "tool '{}' is not exposed through the KumoBot computer relay: {}",
+            "tool '{}' is not exposed to the model surface through the KumoBot computer relay: {}",
             single_line_echo(name),
             reason
         ));
     }
-    if !is_model_surface_tool_allowed(server_id, name) {
+    // The visibility mask (driver-internal operating/diagnostic tools): the
+    // driver still serves them and KumoBot's own diagnostics still call them,
+    // but the model surface does not. Refused before the takeover-holder gate
+    // so a hidden name never even parks the relay.
+    if server_id.starts_with("computer-") && is_model_hidden_computer_tool(name) {
         return Some(format!(
-            "tool '{}' is not exposed through the KumoBot computer relay \
+            "tool '{}' is not exposed to the model surface through the KumoBot computer relay \
+             (withheld driver-internal operating/diagnostic tool)",
+            single_line_echo(name)
+        ));
+    }
+    if !is_model_visible_computer_tool(server_id, name) {
+        return Some(format!(
+            "tool '{}' is not exposed to the model surface through the KumoBot computer relay \
              (not in the computer tool allowlist)",
             single_line_echo(name)
         ));
@@ -202,6 +214,14 @@ pub const TAKEOVER_FLAG_FILE: &str = "takeover.flag";
 /// written alongside [`TAKEOVER_FLAG_FILE`] under `<home>/computer/<bot_id>/`
 /// whenever an external agent invokes a computer tool through `kumod computer-proxy`.
 pub const ACTIVITY_STAMP_FILE: &str = "activity.stamp";
+
+/// File name of the relay's step-caption stamp, written alongside
+/// [`ACTIVITY_STAMP_FILE`] under `<home>/computer/<bot_id>/` whenever an
+/// external agent captions a computer action through `kumod computer-proxy`.
+/// Format: line 1 unix ms, line 2 streaming (`0`/`1`), the rest (possibly
+/// multi-line) the caption text. An empty caption writes `streaming=0`
+/// with no text lines (finish).
+pub const CAPTION_STAMP_FILE: &str = "caption.stamp";
 
 /// Upper bound on takeover-flag age the relay still honours. The server
 /// writes the flag only at `take` (there is no heartbeat refresh), so a
@@ -222,7 +242,7 @@ const TAKEOVER_FLAG_MAX_FUTURE_SKEW_SECS: i64 = 300;
 /// above the `// Actions.` section). Pinned by tests at the boundary
 /// names so an allowlist edit that shifts the sections fails loudly here
 /// instead of silently misclassifying tools.
-const COMPUTER_READING_SECTION_LEN: usize = 16;
+const COMPUTER_READING_SECTION_LEN: usize = 17;
 
 /// Who holds computer control, as far as the relay can prove from the
 /// takeover flag file. `Unknown` covers every *present-but-unverifiable*
@@ -264,6 +284,11 @@ pub fn takeover_flag_path(home: &Path, bot_id: &str) -> PathBuf {
 /// The relay activity-stamp path for one bot under the daemon data home.
 pub fn activity_stamp_path(home: &Path, bot_id: &str) -> PathBuf {
     home.join("computer").join(bot_id).join(ACTIVITY_STAMP_FILE)
+}
+
+/// The relay caption-stamp path for one bot under the daemon data home.
+pub fn caption_stamp_path(home: &Path, bot_id: &str) -> PathBuf {
+    home.join("computer").join(bot_id).join(CAPTION_STAMP_FILE)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -351,6 +376,46 @@ pub fn clear_activity_stamp(home: &Path, bot_id: &str) {
     if safe_bot_segment(bot_id) {
         let _ = std::fs::remove_file(activity_stamp_path(home, bot_id));
     }
+}
+
+/// Write `<unix_ms>\n<streaming>\n<caption text>` via a temp rename so the
+/// daemon never reads a half-written caption stamp (same discipline as
+/// [`write_activity_stamp`]). An empty caption writes `streaming=0` with
+/// no text lines — the finish stamp that supersedes any earlier caption.
+pub fn write_caption_stamp(home: &Path, bot_id: &str, caption: &str) -> std::io::Result<()> {
+    write_caption_stamp_at(home, bot_id, now_unix_ms(), caption)
+}
+
+fn write_caption_stamp_at(
+    home: &Path,
+    bot_id: &str,
+    unix_ms: u64,
+    caption: &str,
+) -> std::io::Result<()> {
+    if !safe_bot_segment(bot_id) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "bot_id is not a safe path segment",
+        ));
+    }
+    let path = caption_stamp_path(home, bot_id);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let streaming = if caption.is_empty() { 0 } else { 1 };
+    let body = if caption.is_empty() {
+        format!("{unix_ms}\n{streaming}\n")
+    } else {
+        format!("{unix_ms}\n{streaming}\n{caption}\n")
+    };
+    let tmp = path.with_extension("stamp.tmp");
+    if std::fs::write(&tmp, &body).is_ok() {
+        if std::fs::rename(&tmp, &path).is_ok() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    std::fs::write(&path, body)
 }
 
 fn now_unix_secs() -> i64 {
@@ -515,6 +580,9 @@ pub fn proxy_is_mutation_tool(server_id: &str, name: &str) -> bool {
     if !server_id.starts_with("computer-") {
         return false;
     }
+    // Partition membership, deliberately *not* the model-visibility mask: a
+    // withheld tool is still an acting tool for holder purposes, and the mask
+    // is a selection decision (its call is refused before this gate anyway).
     if !is_model_surface_tool_allowed(server_id, name) {
         return false;
     }
@@ -796,6 +864,14 @@ impl RawDriverInvoker for ProxyDriverInvoker<'_> {
 
     fn check_takeover(&self, tool_name: &str) -> Option<String> {
         holder_gate_refusal(self.server_id, tool_name, self.transport.holder_probe())
+    }
+
+    fn note_caption(&self, caption: &str) {
+        if let (Some(home), Some(bot_id)) =
+            (&self.transport.holder_home, &self.transport.holder_bot_id)
+        {
+            let _ = write_caption_stamp(home, bot_id, caption);
+        }
     }
 }
 
@@ -1165,6 +1241,7 @@ mod tests {
             "result": {
                 "tools": [
                     { "name": "click", "description": "click", "inputSchema": { "type": "object" } },
+                    { "name": "list_windows", "inputSchema": { "type": "object" } },
                     { "name": "get_screen_size", "inputSchema": { "type": "object" } },
                     { "name": "run_script", "description": "code exec", "inputSchema": { "type": "object" } },
                     { "name": "evaluate_script", "inputSchema": { "type": "object" } },
@@ -1185,7 +1262,9 @@ mod tests {
             .iter()
             .filter_map(|tool| tool.get("name").and_then(|n| n.as_str()))
             .collect();
-        assert_eq!(names, vec!["click", "get_screen_size"]);
+        // `get_screen_size` is a withheld operating tool: the driver still
+        // advertises it, the relay drops it from the model surface.
+        assert_eq!(names, vec!["click", "list_windows"]);
         // Kept entries are verbatim (description/schema untouched).
         assert_eq!(filtered["result"]["tools"][0]["description"], "click");
     }
@@ -1216,6 +1295,22 @@ mod tests {
                 ]
             }
         });
+        // The raw driver payload carries none of the KumoBot-only read
+        // controls (probed live: the bundled 0.73.7 shim advertises bare
+        // `{"type": "object"}` schemas), so the augmentation below is what
+        // adds them.
+        assert!(
+            raw["result"]["tools"][0]["inputSchema"]["properties"]
+                .get("content_only")
+                .is_none(),
+            "the pre-augmentation driver schema must not carry content_only"
+        );
+        assert!(
+            raw["result"]["tools"][0]["inputSchema"]["properties"]
+                .get("max_elements")
+                .is_none(),
+            "the pre-augmentation driver schema must not carry max_elements"
+        );
         let mut relayed = filter_tools_list_response(&raw, &server_id());
         augment_tools_list_response(&mut relayed, &server_id());
         let tools = relayed["result"]["tools"].as_array().expect("tools array");
@@ -1229,7 +1324,9 @@ mod tests {
                 "get_window_state",
                 "batch_actions",
                 "wait_for_change",
-                "scroll_into_view"
+                "scroll_into_view",
+                "wait_for_window",
+                "list_screens"
             ]
         );
         let gws = tools
@@ -1244,6 +1341,31 @@ mod tests {
         assert_eq!(
             gws["inputSchema"]["properties"]["content_only"]["default"],
             false
+        );
+        // The other three read-shaping controls must ride the relayed
+        // payload too, with documented defaults, or an external agent plans
+        // the same overflowing read the native surface is told to avoid.
+        for key in ["exclude_offscreen", "compact"] {
+            let prop = &gws["inputSchema"]["properties"][key];
+            assert_eq!(prop["type"], "boolean", "{key}: {prop}");
+            assert_eq!(prop["default"], false, "{key}: {prop}");
+            assert!(
+                prop["description"]
+                    .as_str()
+                    .is_some_and(|d| !d.trim().is_empty()),
+                "{key} must document itself: {prop}"
+            );
+        }
+        let cap = &gws["inputSchema"]["properties"]["max_elements"];
+        assert_eq!(cap["type"], "integer", "{cap}");
+        assert_eq!(cap["minimum"], 1, "{cap}");
+        assert_eq!(cap["maximum"], 5000, "{cap}");
+        assert_eq!(cap["default"], 250, "{cap}");
+        assert!(
+            gws["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("bookmarks") && d.contains("max_elements")),
+            "the relayed description must name chrome/bookmarks and the budget: {gws}"
         );
         // The synthetic batch tool carries the observe_screenshot option.
         let batch = tools
@@ -1277,11 +1399,39 @@ mod tests {
         assert!(proxy_call_refusal(&id, "click_nonascii").is_some());
         assert!(proxy_call_refusal(&id, "click\u{0435}").is_some());
         assert!(proxy_call_refusal(&id, "click\r").is_some());
-        // Allowlisted ordinary tools pass.
-        for allowed in ["click", "get_screen_size", "type_text", "list_windows"] {
+        // Withheld operating/diagnostic tools: refused for visibility, with
+        // the reason named — the driver still serves them to KumoBot's own
+        // middleware and health probe.
+        for hidden in kumo_proto::MODEL_HIDDEN_COMPUTER_TOOLS {
+            let refusal = proxy_call_refusal(&id, hidden)
+                .unwrap_or_else(|| panic!("{hidden} must be refused"));
+            assert!(
+                refusal.contains("not exposed to the model surface"),
+                "{refusal}"
+            );
+            assert!(refusal.contains("withheld"), "{refusal}");
+            assert!(refusal.contains(hidden), "{refusal}");
+            assert!(!refusal.contains('\n'), "one line: {refusal}");
+            assert!(!proxy_tool_allowed(&id, hidden));
+        }
+        // Allowlisted, model-visible ordinary tools pass.
+        for allowed in [
+            "click",
+            "get_window_state",
+            "type_text",
+            "list_windows",
+            "batch_actions",
+            "list_screens",
+        ] {
             assert_eq!(proxy_call_refusal(&id, allowed), None, "{allowed}");
             assert!(proxy_tool_allowed(&id, allowed));
         }
+        // The mask never touches `browser-` or general servers.
+        assert_eq!(
+            proxy_call_refusal("browser-x", "get_screen_size"),
+            None,
+            "the browser surface keeps its own tools"
+        );
     }
 
     #[tokio::test]
@@ -1443,10 +1593,10 @@ mod tests {
     fn mutation_classification_derives_from_proto_allowlist_sections() {
         // Boundary pin: the Reading/Actions split index must keep pointing
         // at the proto sections (last Reading name, first Actions name).
-        assert_eq!(COMPUTER_TOOL_ALLOWLIST.len(), 37);
+        assert_eq!(COMPUTER_TOOL_ALLOWLIST.len(), 39);
         assert_eq!(
             COMPUTER_TOOL_ALLOWLIST[COMPUTER_READING_SECTION_LEN - 1],
-            "parse_visual_regions"
+            "clipboard_read"
         );
         assert_eq!(
             COMPUTER_TOOL_ALLOWLIST[COMPUTER_READING_SECTION_LEN],
@@ -1469,6 +1619,7 @@ mod tests {
             "launch_app",
             "kill_app",
             "set_window_frame",
+            "clipboard_write",
             // Synthetic Actions tool (proxy synthetic shortcut).
             "scroll_into_view",
         ] {
@@ -1609,11 +1760,11 @@ mod tests {
             .with_takeover_flag_source(home.clone(), HOLDER_BOT)
             .with_takeover_park_timeout(Duration::from_millis(50));
 
-        // Mutation, bring_to_front, and read while the user holds: all refused, driver never started.
+        // Mutation, bring_to_front, and reads while the user holds: all refused, driver never started.
         for tool in [
             "click",
             "bring_to_front",
-            "get_screen_size",
+            "list_windows",
             "get_window_state",
         ] {
             let refused = handler.handle(&call_params(tool)).await.expect("answers");
@@ -1637,11 +1788,24 @@ mod tests {
             .with_takeover_flag_source(home.clone(), HOLDER_BOT)
             .with_takeover_park_timeout(Duration::from_secs(2));
         let after_clear = unpark_handler
-            .handle(&call_params("get_screen_size"))
+            .handle(&call_params("list_windows"))
             .await
             .expect("answers");
         let text = result_text(&after_clear);
         assert!(text.contains("computer driver unavailable"), "{text}");
+
+        // A withheld diagnostic tool is refused *before* the holder gate: it
+        // never parks on a takeover, because the model surface cannot see it.
+        let mut hidden_handler = ComputerProxyHandler::new(server_id(), None)
+            .with_takeover_flag_source(home.clone(), HOLDER_BOT);
+        let refusal = hidden_handler
+            .handle(&call_params("get_screen_size"))
+            .await
+            .expect("answers");
+        assert_eq!(refusal["result"]["isError"], true);
+        let text = result_text(&refusal);
+        assert!(text.contains("not exposed to the model surface"), "{text}");
+        assert!(!hidden_handler.driver_started(), "{text}");
 
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -1789,6 +1953,65 @@ mod tests {
 
         clear_activity_stamp(&home, HOLDER_BOT);
         assert_eq!(read_activity_stamp(&home, HOLDER_BOT), None);
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn caption_stamp_format_streaming_and_finish() {
+        let home = holder_temp_home("caption");
+        let bot = "bot_captionstamp01";
+
+        // Streaming caption (multi-line kept verbatim after the meta lines).
+        write_caption_stamp_at(
+            &home,
+            bot,
+            1_700_000_000_900,
+            "Opening the app\nthen clicking Save",
+        )
+        .expect("write caption stamp");
+        let content =
+            std::fs::read_to_string(caption_stamp_path(&home, bot)).expect("caption stamp exists");
+        let mut lines = content.lines();
+        assert_eq!(lines.next(), Some("1700000000900"));
+        assert_eq!(lines.next(), Some("1"));
+        assert_eq!(lines.next(), Some("Opening the app"));
+        assert_eq!(lines.next(), Some("then clicking Save"));
+        assert_eq!(lines.next(), None);
+
+        // Empty caption = finish: `streaming=0`, no text lines, still
+        // overwrites the previous stamp atomically.
+        write_caption_stamp_at(&home, bot, 1_700_000_001_000, "").expect("write finish stamp");
+        let content =
+            std::fs::read_to_string(caption_stamp_path(&home, bot)).expect("finish stamp exists");
+        let mut lines = content.lines();
+        assert_eq!(lines.next(), Some("1700000001000"));
+        assert_eq!(lines.next(), Some("0"));
+        assert_eq!(lines.next(), None);
+
+        // The invoker writes through the handler-known home/bot pair.
+        let mut transport = ProxyTransport {
+            driver_config: None,
+            driver: None,
+            next_id: 1,
+            holder_home: Some(home.clone()),
+            holder_bot_id: Some(bot.to_string()),
+            last_target: None,
+        };
+        let invoker = ProxyDriverInvoker {
+            server_id: "computer-captionstamp",
+            transport: &mut transport,
+        };
+        invoker.note_caption("via invoker");
+        let content =
+            std::fs::read_to_string(caption_stamp_path(&home, bot)).expect("invoker stamp exists");
+        let mut lines = content.lines();
+        assert!(lines.next().is_some_and(|s| s.parse::<u64>().is_ok()));
+        assert_eq!(lines.next(), Some("1"));
+        assert_eq!(lines.next(), Some("via invoker"));
+
+        // An unsafe bot segment is refused like every other stamp write.
+        assert!(write_caption_stamp_at(&home, "../escape", 1, "x").is_err());
 
         let _ = std::fs::remove_dir_all(&home);
     }

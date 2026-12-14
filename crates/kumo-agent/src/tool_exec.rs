@@ -4,7 +4,10 @@ use super::support::{resolve_tool_timeout, split_result};
 use super::tools;
 use super::{AgentLoop, AgentResult, TurnContext};
 use kumo_bots::format_roster_update;
-use kumo_proto::{ApprovalKind, BotRole, HookDecision, HookPoint, ToolCallDto};
+use kumo_proto::{
+    is_computer_surface_server, mcp_server_id_from_tool_name, mcp_tool_segment_from_tool_name,
+    ApprovalKind, BotRole, HookDecision, HookPoint, ToolCallDto,
+};
 use kumo_provider::{ToolCallOutcome, ToolImageBlock};
 use serde_json::json;
 
@@ -82,6 +85,14 @@ impl AgentLoop {
         // Ephemeral images admitted by the computer gate (Faz D §4.2);
         // every other arm leaves this empty and the text path is exact.
         let mut tool_images: Vec<ToolImageBlock> = Vec::new();
+        // `true` when this call's text came back from an external-provider
+        // dispatch arm that may serve a computer surface (`computer-` driver
+        // calls and the generic MCP arm, which also carries `browser-`
+        // clones). The envelope itself is applied after the on_after_tool
+        // hook, and `untrusted::wrap_surface_result` decides per tool name
+        // whether the result really is a surface result — general-purpose
+        // MCP output passes through byte-identical.
+        let mut surface_dispatch = false;
         let (mut output, mut is_error) = match tc.name.as_str() {
             "fs_grep" => {
                 let root = self.inner.workspace_root.clone();
@@ -176,11 +187,12 @@ impl AgentLoop {
                     .get("command")
                     .and_then(|v| v.as_str())
                     .unwrap_or("<unknown>");
+                // Sert-sınıf shell gate, mode-scoped: Açık runs without a
+                // prompt and writes the durable audit row, HerŞeyiSor and
+                // Otomatik keep asking (see `policy::require_shell_exec_approval`).
                 match self
-                    .require_tool_approval(
+                    .require_shell_exec_approval(
                         ctx,
-                        "shell_exec",
-                        ApprovalKind::ShellExec,
                         format!("Run shell command: {cmd_preview}"),
                         effective_args.clone(),
                     )
@@ -193,10 +205,35 @@ impl AgentLoop {
                     Err(denial) => (denial, true),
                 }
             }
-            "shell_job" => split_result(
-                self.run_shell_job(ctx, &effective_args, tool_deadline)
-                    .await,
-            ),
+            "shell_job" => {
+                let job_id = effective_args
+                    .get("job_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("<unknown>");
+                let action = effective_args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("status");
+                // `shell_job` never starts a command, but `action: "kill"`
+                // ends a running process: it is the same sert-sınıf shell
+                // class, so it is gated exactly like `shell_exec` — Açık runs
+                // it and writes the durable audit row, HerŞeyiSor/Otomatik
+                // ask (see `policy::require_shell_job_audit`).
+                match self
+                    .require_shell_job_audit(
+                        ctx,
+                        format!("Background shell job '{job_id}' (action: {action})"),
+                        effective_args.clone(),
+                    )
+                    .await?
+                {
+                    Ok(()) => split_result(
+                        self.run_shell_job(ctx, &effective_args, tool_deadline)
+                            .await,
+                    ),
+                    Err(denial) => (denial, true),
+                }
+            }
             "recall_history" => {
                 let memory = self.inner.memory.clone();
                 let bot_id = ctx.bot_id.clone();
@@ -346,8 +383,8 @@ impl AgentLoop {
                     (denial, true)
                 } else {
                     // Pre-approval driver refusals, at this dispatch
-                    // surface and before any Sor/Siki prompt: a
-                    // computer-driver call in Browser/Off mode (§7) or
+                    // surface and before any HerŞeyiSor/Otomatik prompt:
+                    // a computer-driver call in Browser/Off mode (§7) or
                     // with unwired control (§4.2) is refused here, so
                     // the user is never prompted for a call that
                     // cannot run. Advertise parity is untouched — the
@@ -401,6 +438,20 @@ impl AgentLoop {
                                         // park). The unwired arm stays as
                                         // a fail-closed backstop (§4.2)
                                         // even though preflight ran first.
+                                        //
+                                        // The model's own `risk` claim is
+                                        // KumoBot's gate argument, not a
+                                        // driver argument: the gate above,
+                                        // the approval card and the audit
+                                        // row all read it from the original
+                                        // arguments, and the driver receives
+                                        // the stripped copy so a strict input
+                                        // schema cannot reject an unknown
+                                        // field.
+                                        let driver_args =
+                                            super::computer_gate::driver_dispatch_args(
+                                                &effective_args,
+                                            );
                                         match driver_control {
                                             None => (
                                                 super::computer_gate::CONTROL_UNWIRED_REFUSAL
@@ -437,7 +488,7 @@ impl AgentLoop {
                                                             &server_id,
                                                             &raw_tool,
                                                             other,
-                                                            effective_args.clone(),
+                                                            driver_args,
                                                             ctx.bot.computer.mode,
                                                             super::computer_gate::VisualPolicy {
                                                                 enabled: ctx
@@ -453,13 +504,50 @@ impl AgentLoop {
                                                         )
                                                         .await;
                                                     tool_images = outcome.images;
+                                                    // Driver text is always a
+                                                    // surface result (`other`
+                                                    // is a `computer-` name
+                                                    // here), including the
+                                                    // gate's own refusals: the
+                                                    // gate returns one text
+                                                    // channel, so this layer
+                                                    // marks the whole arm rather
+                                                    // than guess which lines the
+                                                    // driver authored (over-
+                                                    // marking is the safe
+                                                    // direction).
+                                                    surface_dispatch = true;
                                                     (outcome.text, outcome.is_error)
                                                 }
                                             }
                                         }
                                     } else {
                                         let name = other.to_string();
-                                        let args = effective_args.clone();
+                                        // `risk` is KumoBot's gate argument,
+                                        // never an MCP argument — and every
+                                        // computer-surface tool schema now
+                                        // declares it, the `browser-` clones
+                                        // included. The `computer-` driver has
+                                        // its own arm above; this one strips the
+                                        // same top-level field from the other
+                                        // surface calls (`browser-`) with the
+                                        // same single rule, so no surface call
+                                        // ships a field the server would only
+                                        // have to ignore. Only the dispatch copy
+                                        // is stripped and only at the top level:
+                                        // the card and the audit row already
+                                        // read the original, and a
+                                        // general-purpose MCP server (no KumoBot
+                                        // surface) is not ours to rewrite.
+                                        let args = if mcp_server_id_from_tool_name(other)
+                                            .is_some_and(is_computer_surface_server)
+                                        {
+                                            super::computer_gate::driver_dispatch_args(
+                                                &effective_args,
+                                            )
+                                        } else {
+                                            effective_args.clone()
+                                        };
                                         let out = tools::with_tool_timeout(
                                             other,
                                             self.inner.config.tool_timeout,
@@ -477,6 +565,37 @@ impl AgentLoop {
                                             },
                                         )
                                         .await;
+                                        // A `browser-` read that carried an element
+                                        // tree is what the browser gate later resolves
+                                        // a click's `ref` from, and a page-changing
+                                        // call is what invalidates it. A `browser-`
+                                        // call is not a `computer-` dispatch, so this
+                                        // arm is the only writer of that slot (`browser_
+                                        // snapshot` fills it, navigation empties it,
+                                        // everything else leaves it alone). A failed
+                                        // call proves nothing and never touches it.
+                                        if let Some(server_id) = mcp_server_id_from_tool_name(other)
+                                        {
+                                            if let Some(raw_tool) =
+                                                mcp_tool_segment_from_tool_name(other)
+                                            {
+                                                if let Some(control) = self.computer_control() {
+                                                    super::browser_elements::note_browser_result(
+                                                        control.as_ref(),
+                                                        &ctx.bot_id,
+                                                        server_id,
+                                                        raw_tool,
+                                                        out.as_deref().ok(),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        // A `browser-` surface call lands
+                                        // here (the `computer-` driver has
+                                        // its own arm above); general MCP
+                                        // servers are decided inside the
+                                        // marking layer, not here.
+                                        surface_dispatch = true;
                                         split_result(out)
                                     }
                                 } else {
@@ -512,6 +631,15 @@ impl AgentLoop {
             if let Some(err_flag) = payload.get("is_error").and_then(|v| v.as_bool()) {
                 is_error = err_flag;
             }
+        }
+
+        // Provenance marking, and deliberately the *last* writer before the
+        // model: a plugin's `on_after_tool` rewrite cannot drop the envelope
+        // off a surface result, because the envelope is applied after it.
+        // Only text is marked — `tool_images` is a separate channel and never
+        // enters the block. Non-surface output is returned byte-identical.
+        if surface_dispatch {
+            output = super::untrusted::wrap_surface_result(&tc.name, &output);
         }
 
         Ok(ToolCallOutcome {

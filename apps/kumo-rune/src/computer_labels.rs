@@ -30,13 +30,121 @@ pub(crate) fn mode_label(mode: ComputerMode) -> &'static str {
     }
 }
 
-/// Permission-level text. "Önce sor" (not the bare imperative "Sor") reads
-/// as an offer, in line with the other two level names.
+/// Permission-level text — the three-mode approval gate, in reading order
+/// (the safest mode first): "Her şeyi sor" names the whole gate (changing
+/// actions ask, reads pass), "Otomatik" is the model-declared-risk mode,
+/// "Açık" asks nothing. The old three-word ladder (Rahat/Sor/Sıkı) is gone
+/// with the old proto enum; no surface may resurrect it.
 pub(crate) fn permission_label(level: ComputerPermissionLevel) -> &'static str {
     match level {
-        ComputerPermissionLevel::Rahat => "Rahat",
-        ComputerPermissionLevel::Sor => "Önce sor",
-        ComputerPermissionLevel::Siki => "Sıkı",
+        ComputerPermissionLevel::AskAll => "Her şeyi sor",
+        ComputerPermissionLevel::Automatic => "Otomatik",
+        ComputerPermissionLevel::Open => "Açık",
+    }
+}
+
+/// The picks the bot panel offers, in reading order (safest first).
+pub(crate) const PERMISSION_LEVELS: [ComputerPermissionLevel; 3] = [
+    ComputerPermissionLevel::AskAll,
+    ComputerPermissionLevel::Automatic,
+    ComputerPermissionLevel::Open,
+];
+
+/// One line of plain text per mode: what the bot will actually do. This is
+/// a warning, not a caption — a user picking a mode must be able to know
+/// what it costs without reading the docs. It mirrors the gate in
+/// `kumo-agent/src/policy.rs` mode by mode.
+pub(crate) fn permission_description(level: ComputerPermissionLevel) -> &'static str {
+    match level {
+        ComputerPermissionLevel::AskAll => {
+            "Değiştiren her eylemde sorar; okumalar sormaz."
+        }
+        ComputerPermissionLevel::Automatic => {
+            "Model risk beyan eder, düşükse geçer, yüksekse sorar; gönder/sil/öde gibi sert sınıflar her hâlükârda sorar."
+        }
+        ComputerPermissionLevel::Open => {
+            "Hiçbir şey sormaz; her karar kalıcı denetim kaydına yazılır. Risk sana aittir."
+        }
+    }
+}
+
+/// Whether the mode's line carries a risk the user owns. Only Açık does:
+/// it is the one mode where nothing interrupts the bot, so its description
+/// is drawn as a warning instead of as secondary text.
+pub(crate) fn permission_carries_risk(level: ComputerPermissionLevel) -> bool {
+    level == ComputerPermissionLevel::Open
+}
+
+/// Heading over the bot panel's decision list.
+pub(crate) const AUDIT_TITLE: &str = "Denetim kaydı";
+
+/// One-line scope note under the audit heading: whose decisions these are,
+/// which clock they carry, and why the list exists at all (an explicit
+/// decision never passes without a stored row).
+pub(crate) const AUDIT_SCOPE_NOTE: &str =
+    "Bu botun bilgisayar kararları; en yeni üstte. Saatler sunucu saatidir (UTC).";
+
+/// Shown while the first answer for this bot has not landed yet.
+pub(crate) const AUDIT_LOADING_LINE: &str = "Denetim kaydı yükleniyor…";
+
+/// The honest empty state: no decision has been stored for this bot yet.
+pub(crate) const AUDIT_EMPTY_LINE: &str =
+    "Bu bot için kayıtlı bilgisayar kararı yok. İlk bilgisayar aracı çağrısından sonra burada listelenir.";
+
+/// The list's truncation note; a bounded list must say it was bounded
+/// instead of passing for the whole history.
+pub(crate) const AUDIT_LIMITED_LINE: &str =
+    "En yeni {count} karar gösteriliyor; daha eskileri bu listede yok.";
+
+/// The mode token the gate stored (`ask_all` / `automatic` / `open`) as its
+/// pick text. An unknown token stays visible verbatim: a mode this build
+/// does not know yet is still a stored fact.
+pub(crate) fn audit_mode_label(token: &str) -> String {
+    match token.trim() {
+        "ask_all" => permission_label(ComputerPermissionLevel::AskAll).to_string(),
+        "automatic" => permission_label(ComputerPermissionLevel::Automatic).to_string(),
+        "open" => permission_label(ComputerPermissionLevel::Open).to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// What happened to one action. `auto_allow` is the case the audit exists
+/// for: the bot acted and nobody was asked.
+pub(crate) fn audit_decision_label(token: &str) -> String {
+    match token.trim() {
+        "auto_allow" => "Sorulmadan geçti".to_string(),
+        "asked_approved" => "Onaylandı".to_string(),
+        "asked_denied" => "Reddedildi".to_string(),
+        "ask_interrupted" => "Onay yarıda kesildi".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Why the gate reached that decision (`GateReason` tokens).
+pub(crate) fn audit_reason_label(token: &str) -> String {
+    match token.trim() {
+        "open_mode" => "Açık mod".to_string(),
+        "read_exempt" => "Okuma, sormaz".to_string(),
+        "automatic_low_risk" => "Otomatik · düşük risk".to_string(),
+        "ask_all_action" => "Değiştiren eylem".to_string(),
+        "automatic_high_risk" => "Otomatik · yüksek risk".to_string(),
+        "hard_class" => "Sert sınıf".to_string(),
+        "not_computer_surface" => "Bilgisayar dışı araç".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Sert sınıf names as the user reads them (the gate stores the tokens).
+pub(crate) fn audit_hard_class_label(token: &str) -> String {
+    match token.trim() {
+        "send" => "gönder".to_string(),
+        "delete" => "sil".to_string(),
+        "pay" => "öde".to_string(),
+        "share" => "paylaş".to_string(),
+        "publish" => "yayınla".to_string(),
+        "identity_change" => "kimlik değişikliği".to_string(),
+        "shell" => "kabuk".to_string(),
+        other => other.to_string(),
     }
 }
 
@@ -372,10 +480,11 @@ pub(crate) fn target_is_uwp(kind: ComputerAppKind) -> bool {
 }
 
 /// Action button labels (no "Bırak", no "Take over", no "Hand back",
-/// no "Kontrol al"). The card already draws STOP (with its Esc hint),
-/// RETRY while the frame poll is stopped and RESTART on a disconnected
-/// or stopped session; the bottom-center toggle draws TAKE_OVER /
-/// HAND_BACK. Every drawn label has a real handler behind it.
+/// no "Kontrol al"). The card draws RETRY while the frame poll is
+/// stopped; the takeover pair (TAKE_OVER / HAND_BACK) and STOP are
+/// drawn by the system-wide desktop overlay, which reads no Rune
+/// label — they stay in the dictionary so the wording of the two
+/// systems cannot drift apart silently.
 pub(crate) mod button {
     pub(crate) const TAKE_OVER: &str = "Devral";
     pub(crate) const HAND_BACK: &str = "Ajana geri ver";
@@ -387,33 +496,15 @@ pub(crate) mod button {
     pub(crate) const LOGIN_DONE: &str = "Girişi tamamladım";
     pub(crate) const CANCEL: &str = "Vazgeç";
     pub(crate) const SEND_AND_FILL: &str = "Gönder ve doldur";
-    /// Esc hint under the Durdur button (Faz C §4.5): Esc stops only
-    /// while this window has focus; there is no global shortcut.
-    pub(crate) const STOP_ESC_HINT: &str = "Durdur (Esc — pencere odaktayken)";
 
-    /// The one bottom-center toggle's text for the current holder
-    /// (Faz C §4.1): "Devral" while the bot drives, "Ajana geri ver"
-    /// while the human holds. Never a modal, never auto-returned.
-    /// `None` (unwired, SEC-F4) reads neutral — the toggle's visibility
-    /// gate already hides it then, so this is only the total fallback.
-    pub(crate) fn takeover_label(
-        holder: Option<kumo_proto::ComputerControlHolder>,
-    ) -> &'static str {
-        match holder {
-            Some(kumo_proto::ComputerControlHolder::Bot) => TAKE_OVER,
-            Some(kumo_proto::ComputerControlHolder::User) => HAND_BACK,
-            None => super::CONTROL_UNWIRED_LINE,
-        }
-    }
-
-    /// Every action label in the dictionary, in the order the session
-    /// card introduces them. Drawn today: TAKE_OVER / HAND_BACK (the
-    /// bottom-center toggle) and START / STOP / RETRY / RESTART (the
-    /// card). OPEN_SCREEN, LOGIN_DONE, SEND_AND_FILL and CANCEL are
-    /// pre-registered for their Faz C surfaces and are not drawn yet;
-    /// they stay in ALL so the dictionary guards (uniqueness, banned
-    /// synonyms, the card tests' absence asserts) cover them before
-    /// any surface renders them.
+    /// Every action label in the dictionary, in the order the sessions
+    /// surfaces introduce them. Drawn in-app today: RETRY (the card).
+    /// TAKE_OVER / HAND_BACK / STOP belong to the desktop overlay;
+    /// START, OPEN_SCREEN, LOGIN_DONE, SEND_AND_FILL and CANCEL are
+    /// pre-registered for their Faz C surfaces. They all stay in ALL
+    /// so the dictionary guards (uniqueness, banned synonyms, the
+    /// card tests' absence asserts) cover them before any surface
+    /// renders them.
     pub(crate) const ALL: [&str; 10] = [
         OPEN_SCREEN,
         TAKE_OVER,
@@ -431,7 +522,6 @@ pub(crate) mod button {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kumo_proto::ComputerControlHolder;
     use std::collections::HashSet;
 
     fn mode_labels() -> Vec<&'static str> {
@@ -447,14 +537,7 @@ mod tests {
     }
 
     fn permission_labels() -> Vec<&'static str> {
-        [
-            ComputerPermissionLevel::Rahat,
-            ComputerPermissionLevel::Sor,
-            ComputerPermissionLevel::Siki,
-        ]
-        .into_iter()
-        .map(permission_label)
-        .collect()
+        PERMISSION_LEVELS.into_iter().map(permission_label).collect()
     }
 
     fn profile_labels() -> Vec<&'static str> {
@@ -520,6 +603,13 @@ mod tests {
         .collect()
     }
 
+    fn permission_descriptions() -> Vec<&'static str> {
+        PERMISSION_LEVELS
+            .into_iter()
+            .map(permission_description)
+            .collect()
+    }
+
     fn assert_unique(group: &str, labels: &[&str]) {
         let mut seen = HashSet::new();
         for label in labels {
@@ -570,6 +660,12 @@ mod tests {
         all.extend(frame_labels());
         all.extend(button::ALL.iter().copied().map(str::to_string));
         all.extend(extra_lines().iter().map(|s| s.to_string()));
+        all.extend(permission_descriptions().iter().map(|s| s.to_string()));
+        all.push(AUDIT_TITLE.to_string());
+        all.push(AUDIT_SCOPE_NOTE.to_string());
+        all.push(AUDIT_LOADING_LINE.to_string());
+        all.push(AUDIT_EMPTY_LINE.to_string());
+        all.push(AUDIT_LIMITED_LINE.replace("{count}", "20"));
         for label in &all {
             let lowered = label.to_lowercase();
             for banned in BANNED {
@@ -590,8 +686,138 @@ mod tests {
     }
 
     #[test]
-    fn frame_labels_say_freshness_in_plain_words() {
+    fn the_three_modes_are_named_and_each_carries_one_honest_line() {
         assert_eq!(
+            permission_label(ComputerPermissionLevel::AskAll),
+            "Her şeyi sor"
+        );
+        assert_eq!(
+            permission_label(ComputerPermissionLevel::Automatic),
+            "Otomatik"
+        );
+        assert_eq!(permission_label(ComputerPermissionLevel::Open), "Açık");
+        assert_eq!(
+            PERMISSION_LEVELS,
+            [
+                ComputerPermissionLevel::AskAll,
+                ComputerPermissionLevel::Automatic,
+                ComputerPermissionLevel::Open,
+            ],
+            "safest first: the panel offers the ladder in that order"
+        );
+
+        // Every mode states what the bot will do, in one line, never empty.
+        for level in PERMISSION_LEVELS {
+            let line = permission_description(level);
+            assert!(!line.trim().is_empty(), "{level:?} has no description");
+            assert!(!line.contains('\n'), "{level:?} is more than one line");
+        }
+        assert_eq!(
+            permission_description(ComputerPermissionLevel::AskAll),
+            "Değiştiren her eylemde sorar; okumalar sormaz.",
+        );
+        assert!(
+            permission_description(ComputerPermissionLevel::Automatic)
+                .contains("gönder/sil/öde gibi sert sınıflar her hâlükârda sorar"),
+            "Otomatik promises the hard-class floor in the user's words"
+        );
+        assert!(
+            permission_description(ComputerPermissionLevel::Open).contains("Hiçbir şey sormaz"),
+            "Açık says plainly that nothing asks"
+        );
+        assert!(
+            permission_description(ComputerPermissionLevel::Open).contains("denetim kaydına"),
+            "Açık promises the audit trail it actually keeps"
+        );
+        assert!(
+            permission_description(ComputerPermissionLevel::Open).contains("Risk sana aittir"),
+            "the one mode where nothing stops the bot names whose risk it is"
+        );
+        // Only the never-asking mode is drawn as a warning.
+        assert!(!permission_carries_risk(ComputerPermissionLevel::AskAll));
+        assert!(!permission_carries_risk(ComputerPermissionLevel::Automatic));
+        assert!(permission_carries_risk(ComputerPermissionLevel::Open));
+    }
+
+    #[test]
+    fn the_removed_mode_words_never_return() {
+        // The pre-three-mode ladder is gone (Rahat / Sıkı / "Önce sor"):
+        // every pick, description and audit line this dictionary owns must
+        // be free of it, or the panel teaches two names for one mode.
+        let mut all: Vec<String> = permission_labels()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        all.extend(permission_descriptions().into_iter().map(str::to_string));
+        all.extend([AUDIT_TITLE, AUDIT_SCOPE_NOTE, AUDIT_EMPTY_LINE].map(str::to_string));
+        for label in &all {
+            let lowered = label.to_lowercase();
+            for banned in ["rahat", "sıkı", "siki", "önce sor"] {
+                assert!(
+                    !lowered.contains(banned),
+                    "label {label:?} carries the removed mode word {banned:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn audit_tokens_map_to_the_words_of_the_decision_list() {
+        assert_eq!(audit_mode_label("ask_all"), "Her şeyi sor");
+        assert_eq!(audit_mode_label("automatic"), "Otomatik");
+        assert_eq!(audit_mode_label("open"), "Açık");
+        assert_eq!(audit_decision_label("auto_allow"), "Sorulmadan geçti");
+        assert_eq!(audit_decision_label("asked_approved"), "Onaylandı");
+        assert_eq!(audit_decision_label("asked_denied"), "Reddedildi");
+        assert_eq!(audit_decision_label("ask_interrupted"), "Onay yarıda kesildi");
+        assert_eq!(audit_reason_label("open_mode"), "Açık mod");
+        assert_eq!(audit_reason_label("read_exempt"), "Okuma, sormaz");
+        assert_eq!(
+            audit_reason_label("automatic_low_risk"),
+            "Otomatik · düşük risk"
+        );
+        assert_eq!(audit_reason_label("ask_all_action"), "Değiştiren eylem");
+        assert_eq!(
+            audit_reason_label("automatic_high_risk"),
+            "Otomatik · yüksek risk"
+        );
+        assert_eq!(audit_reason_label("hard_class"), "Sert sınıf");
+        assert_eq!(audit_reason_label("not_computer_surface"), "Bilgisayar dışı araç");
+        assert_eq!(audit_hard_class_label("send"), "gönder");
+        assert_eq!(audit_hard_class_label("delete"), "sil");
+        assert_eq!(audit_hard_class_label("pay"), "öde");
+        assert_eq!(audit_hard_class_label("share"), "paylaş");
+        assert_eq!(audit_hard_class_label("publish"), "yayınla");
+        assert_eq!(audit_hard_class_label("identity_change"), "kimlik değişikliği");
+        assert_eq!(audit_hard_class_label("shell"), "kabuk");
+        // A token this build does not know yet stays visible, verbatim.
+        assert_eq!(audit_mode_label("future_mode"), "future_mode");
+        assert_eq!(audit_decision_label("auto_deny"), "auto_deny");
+        assert_eq!(audit_reason_label("new_reason"), "new_reason");
+        assert_eq!(audit_hard_class_label("transfer"), "transfer");
+        // Surrounding whitespace from a stored token is not a label.
+        assert_eq!(audit_decision_label(" asked_approved "), "Onaylandı");
+    }
+
+    #[test]
+    fn the_audit_section_notes_are_honest_and_distinct() {
+        assert_eq!(AUDIT_TITLE, "Denetim kaydı");
+        assert!(AUDIT_SCOPE_NOTE.contains("en yeni üstte"));
+        assert!(
+            AUDIT_SCOPE_NOTE.contains("UTC"),
+            "the stored stamp is UTC; the list says so instead of implying local time"
+        );
+        assert!(AUDIT_EMPTY_LINE.contains("kayıtlı bilgisayar kararı yok"));
+        assert!(
+            AUDIT_EMPTY_LINE.contains("İlk bilgisayar aracı çağrısından sonra"),
+            "the empty state points at what fills it"
+        );
+        assert!(AUDIT_LIMITED_LINE.contains("En yeni {count}"));
+        assert_ne!(AUDIT_LOADING_LINE, AUDIT_EMPTY_LINE);
+    }
+
+    #[test]
+    fn frame_labels_say_freshness_in_plain_words() {        assert_eq!(
             frame_label(ComputerFrameState::Waiting),
             "İlk kare bekleniyor…",
             "no frame yet is said, not drawn as an empty preview"
@@ -649,9 +875,6 @@ mod tests {
             HANDING_BACK_LINE,
             UWP_LINE,
             FOREGROUND_LINE,
-            button::STOP_ESC_HINT,
-            button::takeover_label(Some(ComputerControlHolder::Bot)),
-            button::takeover_label(Some(ComputerControlHolder::User)),
         ]
         .into_iter()
         .map(str::to_string)
@@ -674,19 +897,11 @@ mod tests {
     #[test]
     fn driver_reason_and_status_lines_are_unique_and_non_empty() {
         let lines = extra_lines();
-        // The takeover pair must read as the two dictionary actions.
-        assert!(lines.iter().any(|l| l == "Devral"));
-        assert!(lines.iter().any(|l| l == "Ajana geri ver"));
         let mut seen = HashSet::new();
         for line in &lines {
             assert!(!line.is_empty(), "a status line must not be empty");
             assert!(seen.insert(line.as_str()), "status line {line:?} repeats");
         }
-        assert_eq!(
-            button::STOP_ESC_HINT,
-            "Durdur (Esc — pencere odaktayken)",
-            "the Esc hint names its focus condition (Faz C §4.5)"
-        );
         assert_eq!(TAKEOVER_WAITING_LINE, "Devralındı, bot bekliyor");
     }
 
@@ -835,17 +1050,13 @@ mod tests {
     }
 
     #[test]
-    fn takeover_button_text_toggles_with_the_holder() {
-        assert_eq!(
-            button::takeover_label(Some(ComputerControlHolder::Bot)),
-            "Devral"
-        );
-        assert_eq!(
-            button::takeover_label(Some(ComputerControlHolder::User)),
-            "Ajana geri ver"
-        );
-        // Unwired (`None`): neutral text, never a fabricated holder action.
-        assert_eq!(button::takeover_label(None), CONTROL_UNWIRED_LINE);
+    fn takeover_pair_stays_in_the_shared_dictionary() {
+        // The pair is drawn by the desktop overlay, but the wording is
+        // owned here so the two surfaces cannot drift apart silently.
+        assert_eq!(button::TAKE_OVER, "Devral");
+        assert_eq!(button::HAND_BACK, "Ajana geri ver");
+        assert!(button::ALL.contains(&button::TAKE_OVER));
+        assert!(button::ALL.contains(&button::HAND_BACK));
         assert_eq!(CONTROL_UNWIRED_LINE, "Kontrol bağlı değil");
     }
 }

@@ -589,7 +589,7 @@ mod computer_tests {
     fn non_default_cfg() -> ComputerConfig {
         ComputerConfig {
             mode: ComputerMode::Computer,
-            permission_level: ComputerPermissionLevel::Sor,
+            permission_level: ComputerPermissionLevel::AskAll,
             browser_profile: BrowserProfileKind::Real,
             captcha_policy: CaptchaPolicy::Handback,
             // Not surfaced in the UI this phase, but must ride along
