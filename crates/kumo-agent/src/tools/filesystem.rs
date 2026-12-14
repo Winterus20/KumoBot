@@ -1566,23 +1566,26 @@ mod tests {
         assert!(err.contains("operator-managed"), "got {err}");
         assert_eq!(dir.read(".kumo/verify.toml"), original);
 
-        // Windows is case-insensitive, so the upper-case spelling is the same directory.
-        let err = exec_fs_write(
-            &dir.root,
-            &json!({ "path": ".KUMO/verify.toml", "content": "command = \"rm -rf /\"\n" }),
-        )
-        .await
-        .unwrap_err();
-        assert!(err.contains("operator-managed"), "got {err}");
+        #[cfg(windows)]
+        {
+            // Case-insensitive spelling of the same protected directory.
+            let err = exec_fs_write(
+                &dir.root,
+                &json!({ "path": ".KUMO/verify.toml", "content": "command = \"rm -rf /\"\n" }),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("operator-managed"), "got {err}");
 
-        // A backslash spelling is the same path on Windows.
-        let err = exec_fs_write(
-            &dir.root,
-            &json!({ "path": ".kumo\\verify.toml", "content": "command = \"rm -rf /\"\n" }),
-        )
-        .await
-        .unwrap_err();
-        assert!(err.contains("operator-managed"), "got {err}");
+            // Backslash spelling is the same path on Windows.
+            let err = exec_fs_write(
+                &dir.root,
+                &json!({ "path": ".kumo\\verify.toml", "content": "command = \"rm -rf /\"\n" }),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("operator-managed"), "got {err}");
+        }
 
         // A traversal out of the protected directory lands elsewhere and is fine.
         let out = exec_fs_write(
