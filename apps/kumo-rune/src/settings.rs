@@ -1,11 +1,13 @@
 //! Settings screen (Phase 3 slice, plan 11 D16; web parity:
 //! SettingsView + botsSettings sections, rune-docs/08 lines 108-113):
 //! a left-nav split (Görünüm / Kısayollar / Sağlayıcılar / Bağlantı /
-//! MCP / Vault / İzinler / Arşiv); other sections show their card in the right
-//! pane, while Sağlayıcılar jumps straight to the providers screen
-//! (no pane/card). Plus a search box that filters section/row labels
-//! and jumps to the hit's section (or straight to providers). Each
-//! pane section stays its own card fn; render picks one pane by
+//! MCP / Vault / İzinler / Arşiv); each section shows in the right
+//! pane — Sağlayıcılar embeds the providers body (providers::content)
+//! instead of jumping to a full screen, so `settings_content` stays
+//! the one scroll owner and no card wraps the providers body. Plus a
+//! search box that filters section/row labels and jumps to the hit's
+//! section. Each pane section stays its own card fn (providers
+//! aside); render picks one pane by
 //! `AppState::settings_section`. Narrow windows
 //! (<600pt) collapse the nav behind the header "Bölümler" toggle
 //! (the DESIGN §6 drawer pattern, inline above the pane).
@@ -22,7 +24,7 @@ use rune_kit::{Button, ButtonVariant, Kit, Switch, TextInput};
 
 use crate::icons;
 use crate::mot;
-use crate::state::{fold_tr, AppState, RailTab, SettingsSection, ThemePref, UiCommand};
+use crate::state::{fold_tr, AppState, SettingsSection, ThemePref, UiCommand};
 use crate::theme::{hit, radius, ts, with_alpha, UiTheme, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH};
 
 mod archive;
@@ -647,14 +649,42 @@ fn shortcuts_section(s: &AppState, theme: &UiTheme) -> El {
         .child(list)
 }
 
-/// Jump straight to the providers screen — the transition the old
-/// intermediate providers card button performed, verbatim.
-/// Sağlayıcılar has no settings pane: nav and search entries switch
-/// the rail tab instead of `settings_section`, which is intentionally
-/// left untouched so the providers back button returns to the pane
-/// the user came from (the providers header carries the way back).
-fn open_providers_screen(st: &mut AppState) {
-    st.tab = RailTab::Providers;
+/// Sağlayıcılar pane: the providers body embedded in the Settings
+/// pane (no `card()` wrapper — the body carries its own cards, so a
+/// card here would nest one card inside another). The shared section
+/// header (the MCP pattern: grow column around
+/// `section_header_with_icon`) carries the tile, title and status
+/// summary; the Yenile ghost sits beside it on the same row.
+/// `settings_content` owns the measure and the one scroll.
+fn providers_section(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El {
+    let summary = crate::providers::status_summary(s);
+    col()
+        .key("settings-providers")
+        .w_full()
+        .gap(14.0)
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(col().grow(1.0).min_w(0.0).child(section_header_with_icon(
+                    &icons::PROVIDERS,
+                    "Sağlayıcılar",
+                    &summary,
+                    theme,
+                )))
+                .child(
+                    Button::new("Yenile")
+                        .variant(ButtonVariant::Ghost)
+                        .disabled(s.providers_loading)
+                        .on_press(|st: &mut AppState| st.refresh_providers())
+                        .build(kit)
+                        .key("settings-providers-refresh")
+                        .shrink_by(0.0),
+                ),
+        )
+        .child(card_divider("settings-providers-header-divider", theme))
+        .child(crate::providers::content(s, kit, theme, narrow))
 }
 
 /// Nav icon per section (existing card icons, one per pane).
@@ -672,13 +702,11 @@ fn settings_section_icon(section: SettingsSection) -> &'static rune::Icon {
 }
 
 /// One left-nav row: icon + label, selected state by fill + ink
-/// (never colour alone). Pressing selects the section — except
-/// Sağlayıcılar, which jumps straight to the providers screen and is
-/// therefore never shown selected (the highlight tracks the pane
-/// section, and the jump leaves it untouched). In narrow mode the
-/// press also closes the drawer list.
+/// (never colour alone). Pressing selects the section through the
+/// one gate (`open_settings_section`); in narrow mode the press also
+/// closes the drawer list.
 fn settings_nav_item(section: SettingsSection, s: &AppState, theme: &UiTheme) -> El {
-    let active = s.settings_section == section && section != SettingsSection::Providers;
+    let active = s.settings_section == section;
     let ink = if active {
         theme.text
     } else {
@@ -701,11 +729,7 @@ fn settings_nav_item(section: SettingsSection, s: &AppState, theme: &UiTheme) ->
         .token_press_motion(mot::press(), mot::press())
         .motion_intent(MotionIntent::COMPOSITE | MotionIntent::OVERSHOOT)
         .on_press(move |st: &mut AppState| {
-            if section == SettingsSection::Providers {
-                open_providers_screen(st);
-            } else {
-                st.open_settings_section(section);
-            }
+            st.open_settings_section(section);
             st.settings_nav_open = false;
         });
     if active {
@@ -775,6 +799,11 @@ fn settings_search_catalog() -> Vec<(SettingsSection, &'static str)> {
         (Shortcuts, "Sonraki bota git"),
         (Providers, "Sağlayıcılar"),
         (Providers, "Model sağlayıcıları"),
+        (Providers, "API anahtarı"),
+        (Providers, "CLI kur"),
+        (Providers, "CLI güncelle"),
+        (Providers, "Giriş yap"),
+        (Providers, "Sağlayıcıyı kaldır"),
         (Connection, "Bağlantı"),
         (Connection, "Daemon bağlantısı"),
         (Connection, "Base URL"),
@@ -807,9 +836,9 @@ fn settings_search_hits(query: &str) -> Vec<(SettingsSection, &'static str)> {
 }
 
 /// Settings search box + live results. A hit press jumps to its
-/// section (Sağlayıcılar hits jump straight to the providers screen)
-/// and clears the query; the list is tiny, so filtering is instant
-/// with no debounce.
+/// section through the one gate (`open_settings_section`) and clears
+/// the query; the list is tiny, so filtering is instant with no
+/// debounce.
 fn settings_search_block(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     let mut out = col()
         .key("settings-search-wrap")
@@ -867,11 +896,7 @@ fn settings_search_block(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                         .hover(theme.hover_fill)
                         .token_hover_motion(mot::hover(), mot::hover())
                         .on_press(move |st: &mut AppState| {
-                            if section == SettingsSection::Providers {
-                                open_providers_screen(st);
-                            } else {
-                                st.open_settings_section(section);
-                            }
+                            st.open_settings_section(section);
                             st.settings_nav_open = false;
                             st.settings_search_edit = Default::default();
                             st.settings_search_query.clear();
@@ -897,15 +922,13 @@ fn settings_search_block(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     out
 }
 
-/// The selected section's card (the Wave-1 card fns, one per pane).
-/// Sağlayıcılar has no pane (nav/search jump straight to the providers
-/// screen); a stale Providers section therefore falls back to
-/// Appearance so Settings never renders a providers card.
+/// The selected section's pane (the Wave-1 card fns, one per pane;
+/// Sağlayıcılar embeds the providers body without a card wrapper).
 fn settings_pane(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El {
     match s.settings_section {
         SettingsSection::Appearance => appearance_section(s, kit, theme),
         SettingsSection::Shortcuts => shortcuts_section(s, theme),
-        SettingsSection::Providers => appearance_section(s, kit, theme),
+        SettingsSection::Providers => providers_section(s, kit, theme, narrow),
         SettingsSection::Connection => daemon_section(s, kit, theme, narrow),
         SettingsSection::Mcp => mcp_section(s, kit, theme),
         SettingsSection::Vault => vault_section(s, kit, theme),
@@ -934,7 +957,6 @@ fn settings_content(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> E
                     .max_w(CONTENT_WIDTH)
                     .px(20.0)
                     .py(16.0)
-                    .gap(20.0)
                     .child(settings_pane(s, kit, theme, narrow)),
             ),
         )
@@ -1028,6 +1050,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::{RailTab, UiCommand};
     use rune::{Cx, ElementInfo, Env, Runtime};
 
     fn settings_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
@@ -1035,12 +1058,6 @@ mod tests {
         let kit = std::sync::Arc::new(theme.kit());
         let (win_w, _win_h) = cx.window_size();
         render(s, &kit, &theme, win_w < 600.0)
-    }
-
-    fn providers_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
-        let theme = UiTheme::new(s.theme_pref.is_dark(cx.system_dark()));
-        let kit = std::sync::Arc::new(theme.kit());
-        crate::providers::render(s, &kit, &theme)
     }
 
     fn has_key(rt: &Runtime<AppState>, key: &str) -> bool {
@@ -1067,14 +1084,49 @@ mod tests {
         rt.frame(1.0 / 60.0);
     }
 
+    /// Minimal ready API-key catalog entry — the same fixture shape
+    /// as the providers.rs test helper (`entry`), which is private
+    /// to that module, so it is spelled out once here and shared by
+    /// the pane tests below.
+    fn demo_provider_entry() -> kumo_proto::ProviderCatalogEntry {
+        use kumo_proto::{
+            ProviderAuthKind, ProviderInstallState, ProviderKind, ProviderSetupStep,
+        };
+        kumo_proto::ProviderCatalogEntry {
+            setup_step: ProviderSetupStep::Ready,
+            device_sign_in_available: false,
+            id: "demo".to_string(),
+            label: "Demo".to_string(),
+            provider: ProviderKind::OpenAiCompat,
+            acp_preset: None,
+            auth_kind: ProviderAuthKind::ApiKey,
+            default_base_url: None,
+            vault_key_name: None,
+            has_vault_key: false,
+            vault_key_masked_preview: None,
+            available: true,
+            status_detail: None,
+            default_model: None,
+            install_kind: None,
+            install_command: None,
+            cli_version: None,
+            latest_cli_version: None,
+            update_available: false,
+            update_command: None,
+            uninstall_command: None,
+            install_state: ProviderInstallState::NotRequired,
+        }
+    }
+
     #[test]
-    fn nav_providers_jumps_straight_to_providers_screen() {
-        let mut rt = Runtime::new(
-            AppState::new(),
-            settings_view,
-            (1280.0, 800.0),
-            Env::new(true, 1.0),
-        );
+    fn nav_providers_opens_pane_inside_settings() {
+        let mut s = AppState::new();
+        s.tab = RailTab::Settings;
+        // Seeded catalog: the pane must render the loaded body (rail +
+        // detail), not the loading skeleton an unseeded state shows.
+        s.providers = vec![demo_provider_entry()];
+        s.providers_loaded = true;
+        let mut rt = Runtime::new(s, settings_view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(1.0 / 60.0);
         assert!(
             has_key(&rt, "settings-nav-saglayicilar"),
@@ -1086,25 +1138,49 @@ mod tests {
         );
         assert!(
             !has_key(&rt, "settings-providers"),
-            "no providers pane card"
+            "providers pane not shown before the nav press"
         );
         let item = centre(&find(&rt, "settings-nav-saglayicilar"));
         click(&mut rt, item);
         assert_eq!(
             rt.state.tab,
-            RailTab::Providers,
-            "nav jumps straight to providers screen"
+            RailTab::Settings,
+            "nav press stays on the Settings tab"
         );
         assert_eq!(
             rt.state.settings_section,
-            SettingsSection::Appearance,
-            "providers jump leaves the settings section untouched"
+            SettingsSection::Providers,
+            "nav press selects the Providers pane"
+        );
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            has_key(&rt, "settings-providers"),
+            "providers pane renders inside Settings"
+        );
+        assert!(
+            has_key(&rt, "providers-content"),
+            "providers body renders inside the pane"
+        );
+        assert!(
+            has_key(&rt, "providers-body"),
+            "loaded catalog renders the rail+detail body, not the skeleton"
+        );
+        assert!(
+            has_key(&rt, "settings-nav-pill"),
+            "providers nav row shows the active pill"
+        );
+        assert!(
+            !has_key(&rt, "providers-back"),
+            "no full-screen back button inside the pane"
         );
     }
 
     #[test]
-    fn settings_search_hit_jumps_to_providers_screen() {
+    fn settings_search_hit_opens_providers_pane() {
         let mut s = AppState::new();
+        s.tab = RailTab::Settings;
         s.settings_search_query = "Sağlayıcılar".to_string();
         let mut rt = Runtime::new(s, settings_view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(1.0 / 60.0);
@@ -1112,17 +1188,32 @@ mod tests {
         click(&mut rt, hit);
         assert_eq!(
             rt.state.tab,
-            RailTab::Providers,
-            "search hit jumps straight to providers screen"
+            RailTab::Settings,
+            "search hit stays on the Settings tab"
         );
         assert_eq!(
             rt.state.settings_section,
-            SettingsSection::Appearance,
-            "providers jump leaves the settings section untouched"
+            SettingsSection::Providers,
+            "search hit selects the Providers pane"
         );
         assert!(
             rt.state.settings_search_query.is_empty(),
             "hit press clears the query"
+        );
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            has_key(&rt, "settings-providers"),
+            "providers pane renders after the search hit"
+        );
+        assert!(
+            has_key(&rt, "providers-content"),
+            "providers body renders inside the pane"
+        );
+        assert!(
+            !has_key(&rt, "providers-back"),
+            "no full-screen back button inside the pane"
         );
     }
 
@@ -1271,13 +1362,113 @@ mod tests {
     }
 
     #[test]
-    fn providers_back_button_returns_to_settings() {
+    fn open_providers_section_kicks_catalog_load() {
         let mut s = AppState::new();
-        s.tab = RailTab::Providers;
-        let mut rt = Runtime::new(s, providers_view, (1280.0, 800.0), Env::new(true, 1.0));
-        rt.frame(1.0 / 60.0);
-        let back = centre(&find(&rt, "providers-back"));
-        click(&mut rt, back);
-        assert_eq!(rt.state.tab, RailTab::Settings, "back returns to Settings");
+        // A stale error from a previous failed load: entering the pane
+        // must clear it (ensure_providers_loaded, state/catalog.rs).
+        s.providers_error = Some("x".to_string());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiCommand>();
+        s.cmd_tx = Some(tx);
+        s.open_settings_section(SettingsSection::Providers);
+        assert_eq!(s.settings_section, SettingsSection::Providers);
+        assert!(
+            s.providers_loading,
+            "opening Sağlayıcılar starts the catalog load"
+        );
+        assert!(
+            s.providers_error.is_none(),
+            "kick clears the old error"
+        );
+        match rx.try_recv().expect("entering Sağlayıcılar queues the load") {
+            UiCommand::LoadProviders => {}
+            _ => panic!("expected LoadProviders"),
+        }
+        // A second entry while the load is in flight is a no-op: the
+        // loaded/loading guard queues nothing twice.
+        s.open_settings_section(SettingsSection::Providers);
+        assert!(
+            rx.try_recv().is_err(),
+            "an in-flight load is not queued twice"
+        );
+    }
+
+    #[test]
+    fn providers_refresh_button_requeues_catalog_load() {
+        let mut s = AppState::new();
+        s.tab = RailTab::Settings;
+        s.settings_section = SettingsSection::Providers;
+        s.providers = vec![demo_provider_entry()];
+        s.providers_loaded = true;
+        s.providers_error = Some("x".to_string());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiCommand>();
+        s.cmd_tx = Some(tx);
+        let mut rt = Runtime::new(s, settings_view, (1280.0, 800.0), Env::new(true, 1.0));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            has_key(&rt, "settings-providers-refresh"),
+            "header refresh button renders"
+        );
+        let refresh = centre(&find(&rt, "settings-providers-refresh"));
+        click(&mut rt, refresh);
+        // refresh_providers (state/catalog.rs): flips loading, clears
+        // the stale error and queues exactly one LoadProviders.
+        assert!(
+            rt.state.providers_loading,
+            "Yenile starts a reload"
+        );
+        assert!(
+            rt.state.providers_error.is_none(),
+            "Yenile clears the old error"
+        );
+        match rx.try_recv().expect("Yenile queues the reload") {
+            UiCommand::LoadProviders => {}
+            _ => panic!("expected LoadProviders"),
+        }
+        // While that reload is in flight the button is disabled (and
+        // refresh_providers guards anyway): a second press queues
+        // nothing new.
+        let refresh = centre(&find(&rt, "settings-providers-refresh"));
+        click(&mut rt, refresh);
+        assert!(
+            rx.try_recv().is_err(),
+            "Yenile press during a load queues nothing"
+        );
+        assert!(
+            rt.state.providers_loading,
+            "still loading after the disabled press"
+        );
+    }
+
+    #[test]
+    fn providers_pane_narrow_detail_stays_in_window() {
+        let mut s = AppState::new();
+        s.tab = RailTab::Settings;
+        s.settings_section = SettingsSection::Providers;
+        s.providers_loaded = true;
+        s.providers = vec![demo_provider_entry()];
+        let mut rt = Runtime::new(s, settings_view, (412.0, 800.0), Env::new(true, 1.0));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            has_key(&rt, "providers-detail-wrap"),
+            "narrow pane renders the provider detail"
+        );
+        let detail = find(&rt, "providers-detail-wrap");
+        assert!(
+            detail.rect[0] >= 0.0
+                && detail.rect[1] >= 0.0
+                && detail.rect[0] + detail.rect[2] <= 412.0
+                && detail.rect[1] + detail.rect[3] <= 800.0,
+            "detail rect stays inside the 412x800 window: {:?}",
+            detail.rect
+        );
+        assert!(
+            detail.rect[2] >= 240.0,
+            "detail keeps a usable width at 412pt (rail stacked above): {:?}",
+            detail.rect
+        );
     }
 }

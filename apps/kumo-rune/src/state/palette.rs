@@ -158,9 +158,9 @@ impl AppState {
             }
         }
         for tab in RailTab::ALL {
-            // No Sohbet/Sağlayıcılar tab items: bots are the chat entries
+            // No Sohbet tab item: bots are the chat entries
             // (Bota git above) and providers live inside Settings.
-            if matches!(tab, RailTab::Chat | RailTab::Providers) {
+            if matches!(tab, RailTab::Chat) {
                 continue;
             }
             items.push(PaletteItem {

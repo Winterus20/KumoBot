@@ -171,7 +171,7 @@ pub fn view(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .child(
                     text(
                         "Bir isim verin, sağlayıcı ve model seçin. API anahtarını \
-                         botu oluşturduktan sonra Sağlayıcılar ekranından ekleyebilirsiniz.",
+                         botu oluşturduktan sonra Ayarlar > Sağlayıcılar bölümünden ekleyebilirsiniz.",
                     )
                     .font(ts::LABEL)
                     .color(theme.text_secondary)

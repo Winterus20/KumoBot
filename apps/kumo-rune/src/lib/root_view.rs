@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    bot_create, bot_list, chat, command_palette, mot, plugins, providers, rail, sdui, settings,
+    bot_create, bot_list, chat, command_palette, mot, plugins, rail, sdui, settings,
 };
 
 /// Slice 3+4 (docs/14-motion-plan.md §3): a tab pane is one visual replaced by
@@ -60,7 +60,6 @@ pub(super) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 chat::column(s, &kit, &theme, narrow, main_width, safe_top, safe_bottom)
             }
         }
-        RailTab::Providers => providers::render(s, &kit, &theme),
         RailTab::Panels => sdui::render(s, &kit, &theme),
         RailTab::Usage => usage::render(s, &kit, &theme),
         RailTab::Plugins => plugins::render(s, &kit, &theme),
@@ -335,8 +334,8 @@ mod tests {
             s.computer_stopping.is_empty(),
             "no stop fired from the app (the overlay owns Durdur)"
         );
-        s.tab = RailTab::Providers;
-        assert!(!esc(&mut s), "Esc stays with the Providers tab");
+        s.tab = RailTab::Settings;
+        assert!(!esc(&mut s), "Esc stays with the Settings tab");
         assert!(s.computer_stopping.is_empty());
     }
 }

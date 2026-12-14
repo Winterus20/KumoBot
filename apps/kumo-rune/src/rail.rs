@@ -118,7 +118,6 @@ fn status_help(s: &AppState) -> String {
 fn tab_icon(tab: RailTab) -> &'static rune::Icon {
     match tab {
         RailTab::Chat => &icons::CHAT,
-        RailTab::Providers => &icons::PROVIDERS,
         RailTab::Usage => &icons::USAGE,
         RailTab::Plugins => &icons::PLUGINS,
         RailTab::Panels => &icons::PANELS,

@@ -19,7 +19,7 @@ use crate::icons;
 use crate::mot;
 use crate::state::{
     human_model_label, human_model_name, model_row_meta, AppState, ChatMsg, ConnectionStatus,
-    HeaderRailEntry, PickerRow, PickerStateKind, RailTab, TimelineItem,
+    HeaderRailEntry, PickerRow, PickerStateKind, RailTab, SettingsSection, TimelineItem,
 };
 use crate::theme::{hit, radius, ts, with_alpha, UiTheme, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH};
 
@@ -1325,7 +1325,8 @@ pub fn model_menu_overlay(
             "Sağlayıcıları aç",
             |st: &mut AppState| {
                 st.close_header_model_menu();
-                st.tab = RailTab::Providers;
+                st.tab = RailTab::Settings;
+                st.open_settings_section(SettingsSection::Providers);
             },
         )
     } else {

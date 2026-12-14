@@ -103,9 +103,10 @@ impl Default for RunePrefs {
     }
 }
 
-/// Settings screen left-nav section (default Appearance). The
-/// Providers section keeps its card behaviour: it pushes the
-/// full-screen providers screen instead of an inline pane.
+/// Settings screen left-nav section (default Appearance). Every
+/// section renders as an inline pane — Providers embeds the
+/// providers body inside the Settings pane rather than pushing a
+/// full-screen providers screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsSection {
     #[default]

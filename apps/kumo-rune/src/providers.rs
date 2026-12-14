@@ -28,13 +28,9 @@ use rune_kit::{
 use crate::icons;
 use crate::mot;
 use crate::state::{
-    fold_tr, AppState, ProviderInstallJobView, ProviderViewFilter, ProvidersStatusFilter, RailTab,
+    fold_tr, AppState, ProviderInstallJobView, ProviderViewFilter, ProvidersStatusFilter,
 };
 use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH, UiTheme};
-
-/// Reading measure shared with the chat column and Settings (760pt).
-/// Reading measure shared with the chat column and Settings (760pt).
-const CONTENT_WIDTH: f32 = crate::chat::READING_MEASURE;
 
 /// Rail group of a catalog entry (brief §3.1/§3.2 single source).
 /// Fixed top-to-bottom rail order; empty groups print no header.
@@ -1358,6 +1354,7 @@ fn provider_section(
     theme: &UiTheme,
     entry: &ProviderCatalogEntry,
     heading: &str,
+    narrow: bool,
 ) -> El {
     let info = entry_status(s, entry);
     col()
@@ -1366,12 +1363,12 @@ fn provider_section(
         .gap(10.0)
         .child(Divider::horizontal().build(kit))
         .child(section_heading(theme, entry, heading, &info))
-        .child(detail_inner(s, kit, theme, entry, None))
+        .child(detail_inner(s, kit, theme, entry, None, narrow))
 }
 
 /// Single-entry card: the card head plus its one body, exactly as before
 /// the merge.
-fn detail(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) -> El {
+fn detail(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry, narrow: bool) -> El {
     let status = entry_status(s, entry);
     detail_inner(
         s,
@@ -1385,6 +1382,7 @@ fn detail(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry
             tile_ready: status.group == ProviderGroup::Ready,
             section_label: None,
         }),
+        narrow,
     )
 }
 
@@ -1400,6 +1398,7 @@ fn merged_detail(
     theme: &UiTheme,
     primary: &ProviderCatalogEntry,
     secondary: &ProviderCatalogEntry,
+    narrow: bool,
 ) -> El {
     let (product, api_source) = match s.product_pair_for_entry(&primary.id) {
         Some((_, _, product, api_source)) => (product.to_string(), api_source.to_string()),
@@ -1418,8 +1417,9 @@ fn merged_detail(
             tile_ready: merged.group == ProviderGroup::Ready,
             section_label: Some(api_source),
         }),
+        narrow,
     );
-    out = out.child(provider_section(s, kit, theme, secondary, "CLI"));
+    out = out.child(provider_section(s, kit, theme, secondary, "CLI", narrow));
     out
 }
 
@@ -1429,6 +1429,7 @@ fn detail_inner(
     theme: &UiTheme,
     entry: &ProviderCatalogEntry,
     header: Option<DetailHeader>,
+    narrow: bool,
 ) -> El {
     let disabled = s.provider_busy_label(&entry.id).is_some();
     let status = entry_status(s, entry);
@@ -1460,6 +1461,13 @@ fn detail_inner(
     if let Some(h) = &header {
         let dot_color = h.pill_tone.color(theme);
         let tile_ready = h.tile_ready;
+        // Narrow: the title column must shrink (min_w 0) and truncate
+        // so the status pill keeps its own width inside the card
+        // instead of being pushed past the right edge.
+        let mut title_col = col().grow(1.0);
+        if narrow {
+            title_col = title_col.min_w(0.0);
+        }
         out = out.child(
             row()
                 .key(format!("provider-head-{}", entry.id))
@@ -1478,14 +1486,12 @@ fn detail_inner(
                         .child(provider_tile_glyph(entry, if tile_ready { ident_ink } else { theme.text_secondary })),
                 )
                 .child(
-                    col()
-                        .grow(1.0)
-                        .child(
-                            text(h.label.clone())
-                                .font(ts::TITLE)
-                                .color(theme.text)
-                                .truncate(),
-                        ),
+                    title_col.child(
+                        text(h.label.clone())
+                            .font(ts::TITLE)
+                            .color(theme.text)
+                            .truncate(),
+                    ),
                 )
                 .child(
                     row()
@@ -2174,16 +2180,6 @@ let header = row()
     out
 }
 
-fn centered_pane(key: &str, body: El) -> El {
-    row()
-        .key(key.to_string())
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .center()
-        .child(body)
-}
-
 /// First-load placeholder: skeleton rows in the same 760 measure the
 /// real list will occupy, so the pane does not jump when the catalog
 /// lands. The loading words ride in the status label (the skeletons
@@ -2368,7 +2364,7 @@ fn pick_default<'v, 'a>(
 
 /// Header summary replacing the bare total (brief 3.1): one
 /// fragment per non-empty group, in rail order.
-fn status_summary(s: &AppState) -> String {
+pub(crate) fn status_summary(s: &AppState) -> String {
     // Products, not catalog entries: a merged pair speaks once, under
     // its merged status.
     let rows = merged_provider_rows(s);
@@ -2445,9 +2441,6 @@ fn loading_pane(kit: &Kit, theme: &UiTheme) -> El {
     let mut rows = col()
         .key("providers-loading-content")
         .w_full()
-        .max_w(CONTENT_WIDTH)
-        .px(16.0)
-        .py(12.0)
         .gap(12.0);
     for i in 0..5 {
         rows = rows.child(
@@ -2499,83 +2492,26 @@ fn loading_pane(kit: &Kit, theme: &UiTheme) -> El {
         .role("status")
         .label("Sağlayıcılar yükleniyor…")
         .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .center()
+        .py(12.0)
         .child(rows)
 }
 
-pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
-    let mut root = col()
-        .key("providers-screen")
-        .grow(1.0)
-        .min_h(0.0)
-        .h_full()
-        .fill(theme.surface)
-        .child(
-            row()
-                .key("providers-header")
-                .w_full()
-                .px(16.0)
-                .py(12.0)
-                .gap(10.0)
-                .center_y()
-                .child(
-                    el()
-                        .key("providers-back")
-                        .role("button")
-                        .label("Ayarlara dön")
-                        .help("Ayarlara dön")
-                        .focusable(true)
-                        .size(hit::MD, hit::MD)
-                        .radius(radius::ROW)
-                        .fill(with_alpha(theme.text, 0.0))
-                        .hover(theme.hover_fill)
-                        .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
-                        .center()
-                        .on_press(|st: &mut AppState| st.tab = RailTab::Settings)
-                        .child(
-                            icon(&icons::CHEVRON_DOWN, 18.0)
-                                .color(theme.text_secondary)
-                                .icon_rotation(std::f32::consts::FRAC_PI_2),
-                        ),
-                )
-                .child(
-                    col()
-                        .grow(1.0)
-                        .gap(2.0)
-                        .child(
-                            text("Sağlayıcılar")
-                                .font(ts::DOC)
-                                .color(theme.text)
-                                .truncate(),
-                        )
-                        .child(
-                            text(status_summary(s))
-                            .font(ts::LABEL)
-                            .color(theme.text_secondary)
-                            .truncate(),
-                        ),
-                )
-                .child(
-                    Button::new("Yenile")
-                        .variant(ButtonVariant::Ghost)
-                        .disabled(s.providers_loading)
-                        .on_press(|st: &mut AppState| st.refresh_providers())
-                        .build(kit),
-                ),
-        )
-        .child(Divider::horizontal().build(kit));
+pub(crate) fn content(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El {
+    // Embeddable body for the Settings pane: settings_content owns the
+    // measure (760 + px 20) and the one scroll, so this column carries
+    // no screen root, header, measure or scroll of its own.
+    let mut root = col().key("providers-content").w_full().gap(12.0);
 
     if s.providers_loading && s.providers.is_empty() {
         root = root.child(loading_pane(kit, theme));
     } else if s.providers.is_empty() {
         if let Some(err) = &s.providers_error {
-            root = root.child(centered_pane(
-                "providers-error",
+            root = root.child(
                 col()
+                    .key("providers-error")
+                    .w_full()
+                    .py(12.0)
                     .gap(10.0)
-                    .center()
                     .child(
                         text("Sağlayıcılar yüklenemedi")
                             .font(ts::TITLE)
@@ -2599,13 +2535,14 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                             .on_press(|st: &mut AppState| st.refresh_providers())
                             .build(kit),
                     ),
-            ));
+            );
         } else if s.providers_loaded {
-            root = root.child(centered_pane(
-                "providers-empty",
+            root = root.child(
                 col()
+                    .key("providers-empty")
+                    .w_full()
+                    .py(12.0)
                     .gap(10.0)
-                    .center()
                     .child(
                         text("Henüz sağlayıcı yok")
                             .font(ts::TITLE)
@@ -2623,23 +2560,16 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                             .on_press(|st: &mut AppState| st.refresh_providers())
                             .build(kit),
                     ),
-            ));
+            );
         } else {
             // Not requested yet (poll trigger fires on the next frame);
             // show the same honest loading state instead of a flash of empty.
             root = root.child(loading_pane(kit, theme));
         }
     } else {
-        // Settings measure (settings.rs): the scroll column centers a
-        // max-760 content column, so the rail + detail hold the reading
-        // measure at any window width instead of stretching edge to edge.
-        let mut list = col()
-            .key("providers-content")
-            .w_full()
-            .max_w(CONTENT_WIDTH)
-            .px(16.0)
-            .py(12.0)
-            .gap(12.0);
+        // The body grows out of the shared root column: the Settings
+        // pane above owns the measure and the one scroll.
+        let mut list = root;
         if let Some(err) = &s.providers_error {
             list = list.child(
                 row()
@@ -2718,18 +2648,30 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                     .child(text(label).font(ts::LABEL).color(if selected { theme.accent } else { theme.text_secondary }).truncate()),
             );
         }
-        list = list.child(
-            row().key("providers-search-row").w_full().gap(8.0).center_y()
-                .child(col().grow(1.0).min_w(0.0).child(search_input))
-                .child(chips),
-        );
+        // Narrow stacks the search full-width above the chips: in one
+        // row the chips' intrinsic width squeezes the field to a
+        // sliver (measured 36pt at 412) and the placeholder clips.
+        if narrow {
+            list = list.child(
+                col().key("providers-search-row").w_full().gap(8.0)
+                    .child(col().w_full().child(search_input))
+                    .child(chips),
+            );
+        } else {
+            list = list.child(
+                row().key("providers-search-row").w_full().gap(8.0).center_y()
+                    .child(col().grow(1.0).min_w(0.0).child(search_input))
+                    .child(chips),
+            );
+        }
         // Two-pane body: grouped rail (248) + the selected detail.
         let visible = visible_providers(s);
         let selected_row = pick_default(&visible, s.providers_selected.as_deref());
-        let mut rail = col()
-            .key("providers-rail")
-            .w(248.0)
-            .gap(2.0);
+        let mut rail = if narrow {
+            col().key("providers-rail").w_full().gap(2.0)
+        } else {
+            col().key("providers-rail").w(248.0).gap(2.0)
+        };
         if visible.is_empty() {
             rail = rail
                 .child(
@@ -2778,33 +2720,30 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 }
             }
         }
-        let mut body = row().key("providers-body").w_full().gap(12.0).child(rail);
+        // Wide: rail beside the detail. Narrow: the rail stacks on top
+        // (search + chips already filter above) and the detail takes
+        // the full width below it.
+        let mut body = if narrow {
+            col().key("providers-body").w_full().gap(12.0).child(rail)
+        } else {
+            row().key("providers-body").w_full().gap(12.0).child(rail)
+        };
         if let Some(row) = selected_row {
             // One card per row: a merged pair renders the product card
             // with both member sections; anything else is the plain
             // single-entry card, unchanged.
             let detail_el = match row.secondary {
-                Some(secondary) => merged_detail(s, kit, theme, row.primary, secondary),
-                None => detail(s, kit, theme, row.primary),
+                Some(secondary) => merged_detail(s, kit, theme, row.primary, secondary, narrow),
+                None => detail(s, kit, theme, row.primary, narrow),
             };
-            body = body.child(col().key("providers-detail-wrap").grow(1.0).min_w(0.0).child(detail_el));
+            body = body.child(if narrow {
+                col().key("providers-detail-wrap").w_full().child(detail_el)
+            } else {
+                col().key("providers-detail-wrap").grow(1.0).min_w(0.0).child(detail_el)
+            });
         }
         list = list.child(body);
-                root = root.child(
-            col()
-                .key("providers-list")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .child(
-                    col()
-                        .key("providers-center")
-                        .w_full()
-                        .center()
-                        .child(list),
-                ),
-        );
+        root = list;
     }
     root
 }
