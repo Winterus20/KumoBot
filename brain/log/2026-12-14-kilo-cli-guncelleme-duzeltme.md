@@ -30,3 +30,26 @@ manifesti 404 (`ScoopInstaller/Main/.../bucket/kilo.json`).
 - Canlı: doğrudan npm tarifiyle kilo 7.7.7 → 7.8.40 oldu; `kilo --version`
   doğruladı. KumoBot üzerinden güncelleme düğmesi, yeni derlemeden sonra
   aynı yolu koşacak.
+
+## Genelleştirme: global yöntem kuralı (aynı gün)
+
+Kullanıcı kararı: her zaman global yöntem seçilsin. Kapsam soruldu, seçim:
+"konuma göre global". Uygulama:
+
+- npm -g tarifli raylar — kilo, cline, command-code, codex — güncellemede
+  self-upgrade yerine global npm tarifini `@latest` ile yeniden koşuyor
+  (`upgrade_command: None`); kural `InstallSpec::upgrade_command` doc'unda.
+- cline ve command-code da bu tura dahil edildi (`cline update` /
+  `command-code update` kaldırıldı).
+- opencode tek istisna: çok-yöntemli global kurulum (bun/curl/npm/pnpm…),
+  `opencode upgrade`'in yöntem listesinde scoop yok ve bu makinede çözülen
+  kopya bun global olduğu için npm zorlaması gölgelenmiş ikinci kopya
+  bırakırdı (~/.bun/bin, %APPDATA%\npm'den önce çözülüyor). Kendi
+  upgrade'i çözülen kopyayı güncelliyor.
+- Script rayları (agy/grok/cursor) ve manual-only ori değişmedi: global
+  npm paketleri yok, vendor yolu tek unattended yol.
+
+Doğrulama: `check.ps1 -Fast -Package kumo-provider` PASS; hedefli nextest
+3/3 PASS (latest_version_sources, both_cli_rails, upgrade_args). Canlı
+mekanizma kilo üzerinden bu oturumda kanıtlandı (aynı npm kod yolu);
+cline/command-code için ayrıca canlı güncelleme koşulmadı.

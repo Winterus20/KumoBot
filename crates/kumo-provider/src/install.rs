@@ -131,10 +131,16 @@ pub struct InstallSpec {
     pub binary: &'static str,
     /// Command shown verbatim in the UI, whether or not the daemon runs it.
     pub command_display: String,
-    /// Human-readable self-update command for an installed CLI (e.g.
-    /// `opencode upgrade`, which auto-detects the install method). `None`
-    /// means an update reruns the install recipe instead (official-script
-    /// rails) and the install command doubles as the update display.
+    /// Human-readable self-update command for an installed CLI. `None`
+    /// means an update reruns the install recipe instead, and the install
+    /// command doubles as the update display. The rerun is the default
+    /// "global method": rails whose canonical install is the global npm
+    /// prefix always rerun that recipe rather than trusting the vendor's
+    /// install-method auto-detection, which mis-detected an npm-installed
+    /// kilo as scoop (404 manifest, verified live 2026-12-14). Only
+    /// multi-method global installs keep a self-upgrade command (opencode:
+    /// bun/curl/npm globals; its detector has no scoop choice and correctly
+    /// updates whichever global copy resolves first).
     pub upgrade_command: Option<String>,
     /// Ordered steps the daemon runs itself; empty means manual-only.
     /// Most rails need exactly one step; the Claude rail needs two
@@ -167,6 +173,13 @@ pub fn install_spec(rail_id: &str) -> Option<InstallSpec> {
         // `@opencode/cli` is the v2 npm package whose `opencode` binary
         // exposes both `opencode acp` and `opencode models`, which is what
         // the ACP adapter drives. (The v1 `opencode-ai` package is stale.)
+        // Self-upgrade kept (the one exception to the global-rerun rule):
+        // opencode ships under several global methods and `opencode
+        // upgrade` offers curl/npm/pnpm/bun/yarn/brew/winget -- no scoop
+        // trap. Forcing the npm recipe would strand a shadowed copy when
+        // the resolved binary is the bun global (~/.bun/bin resolves
+        // before %APPDATA%\npm), so the update must follow the copy that
+        // actually resolves.
         "acp_opencode" => Some(InstallSpec {
             rail_id: "acp_opencode",
             kind: ProviderInstallKind::Automatic,
@@ -206,12 +219,14 @@ pub fn install_spec(rail_id: &str) -> Option<InstallSpec> {
         // Windows alias `cmdc` (see kumo-external command resolution). The
         // install recipe installs the npm package; @latest is shown verbatim
         // while the daemon recipe resolves the current release at run time.
+        // No self-upgrade: the global npm recipe is canonical, so an update
+        // reruns it at @latest (global-method rule on InstallSpec).
         "acp_commandcode" => Some(InstallSpec {
             rail_id: "acp_commandcode",
             kind: ProviderInstallKind::Automatic,
             binary: "command-code",
             command_display: "npm i -g command-code@latest".to_string(),
-            upgrade_command: Some("command-code update".to_string()),
+            upgrade_command: None,
             recipes: vec![InstallRecipe::Npm {
                 package: "command-code".to_string(),
             }],
@@ -236,12 +251,15 @@ pub fn install_spec(rail_id: &str) -> Option<InstallSpec> {
                 package: "@kilocode/cli".to_string(),
             }],
         }),
+        // Cline npm CLI from the global npm prefix. No self-upgrade: an
+        // update reruns the global npm recipe at @latest (global-method
+        // rule on InstallSpec), never `cline update` detection.
         "cline" => Some(InstallSpec {
             rail_id: "cline",
             kind: ProviderInstallKind::Automatic,
             binary: "cline",
             command_display: "npm install -g cline".to_string(),
-            upgrade_command: Some("cline update".to_string()),
+            upgrade_command: None,
             recipes: vec![InstallRecipe::Npm {
                 package: "cline".to_string(),
             }],
