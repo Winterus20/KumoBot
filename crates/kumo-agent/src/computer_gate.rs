@@ -27,10 +27,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kumo_proto::{
-    format_mcp_tool_name, frame_fingerprint, is_model_visible_computer_tool,
+    format_mcp_tool_name, frame_fingerprint, is_model_surface_tool_allowed,
     mcp_server_id_from_tool_name, mcp_tool_segment_from_tool_name, ComputerFlightConfig,
-    ComputerMode,
+    ComputerFlightMode, ComputerMode,
 };
+use kumo_computer::flight::StepClass;
 use kumo_provider::{ExternalToolProvider, ToolCallOutcome, ToolCallPayload, ToolImageBlock};
 use serde_json::Value;
 
@@ -853,9 +854,17 @@ impl Drop for ParkGuard<'_> {
     }
 }
 
-/// Mutating driver tools (§6.1). Everything else (reads, cursor moves,
-/// agent-cursor setters, `bring_to_front`, session lifecycle) passes
-/// without a post-read and without the taze-okuma lock.
+/// Mutating driver tools (§6.1) plus the one mutating semantic tool.
+/// Everything else (reads, cursor moves, agent-cursor setters,
+/// `bring_to_front`, session lifecycle, and `computer_say` — which narrates
+/// through the overlay without touching the desktop) passes without a
+/// post-read and without the taze-okuma lock.
+///
+/// `computer_act` is a batch of typed steps: the model never sees the driver
+/// verbs any more, so the batch is the mutation the gate must park, post-read
+/// and classify. The driver names stay in the set: KumoBot's own middleware
+/// and health probe still call them, and the relay derives its takeover class
+/// from the same list.
 pub(crate) fn is_mutation_tool(raw_tool: &str) -> bool {
     let raw_tool = mcp_tool_segment_from_tool_name(raw_tool).unwrap_or(raw_tool);
     matches!(
@@ -876,14 +885,25 @@ pub(crate) fn is_mutation_tool(raw_tool: &str) -> bool {
             | "batch_actions"
             | "scroll_into_view"
             | "clipboard_write"
+            | "computer_act"
     )
 }
 
 /// Reads that clear the taze-okuma flag (§4.4 step 4).
+///
+/// `computer_find` and `computer_check` join the driver reads: both observe
+/// the screen and return the revision/snapshot of that read, so a fresh one
+/// is exactly the evidence the lock demands. `computer_say` stays out — its
+/// payload carries no observation, so it could never clear the flag honestly.
 fn is_fresh_read_tool(raw_tool: &str) -> bool {
     matches!(
         raw_tool,
-        "get_window_state" | "get_desktop_state" | "verify_state" | "wait_for_change"
+        "get_window_state"
+            | "get_desktop_state"
+            | "verify_state"
+            | "wait_for_change"
+            | "computer_find"
+            | "computer_check"
     )
 }
 
@@ -1156,7 +1176,13 @@ fn browser_target_name(args: &Value, table: Option<&BrowserElements>) -> Option<
 ///   its own precedence;
 /// - **`batch_actions`** — every `steps[]`/`actions[]` click-family step,
 ///   recursively resolved, because the batch name alone proved nothing
-///   about the eight clicks inside it.
+///   about the eight clicks inside it;
+/// - **`computer_act`** — the semantic batch: every click-family step's own
+///   target (a token, or an `x,y` pair), resolved against the same pre-tree a
+///   click uses, plus the focus + `confirm` pair for an Enter-like key step.
+///   The first target-bearing step is what makes the resolution *required*
+///   under Otomatik; a later `Delete` click is reported too, so it cannot ride
+///   in behind an earlier harmless step.
 ///
 /// Names are returned raw (as the UI spells them) so the policy table's
 /// own word matching — including inflected forms — sees exactly what the
@@ -1271,8 +1297,78 @@ fn collect_target_names(
                 }
             }
         }
+        "computer_act" => {
+            // The semantic batch: the tool name alone proves nothing about
+            // the steps inside it, exactly like `batch_actions`. Every
+            // click-family step is resolved against the same pre-tree a
+            // click uses (token → element table, `x,y` target → hit test),
+            // and an Enter-like key step contributes the focus fallback plus
+            // the `confirm` marker the driver key rule uses. A batch the
+            // engine's own parser rejects contributes nothing: the target is
+            // then unproven, which under Otomatik is itself evidence
+            // (`unresolved_target`), never a silent pass.
+            let Ok(steps) = kumo_computer::semantic::parse_act_steps(args) else {
+                return;
+            };
+            let observation = control.and_then(|control| control.observation(bot_id));
+            for step in &steps {
+                match step.verb {
+                    kumo_computer::semantic::StepVerb::Click
+                    | kumo_computer::semantic::StepVerb::DoubleClick
+                    | kumo_computer::semantic::StepVerb::RightClick => {
+                        if let Some(target) = step.target.as_deref() {
+                            push_point_name(
+                                observation.as_ref(),
+                                act_step_point(target),
+                                names,
+                            );
+                        }
+                    }
+                    kumo_computer::semantic::StepVerb::PressKey
+                    | kumo_computer::semantic::StepVerb::Hotkey => {
+                        if !is_enter_like_key("hotkey", &enter_key_args(step)) {
+                            continue;
+                        }
+                        if let Some(name) = observation.as_ref().and_then(|observation| {
+                            focused_element_name(observation)
+                                .or_else(|| last_interaction_element_name(observation))
+                        }) {
+                            push_unique(names, name);
+                        }
+                        push_unique(names, CONFIRM_TARGET_NAME.to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
         _ => {}
     }
+}
+
+/// The step's `keys` text as the argument shape [`is_enter_like_key`] reads
+/// (one string, comma or `+` separated: `Enter`, `ctrl+Enter`).
+fn enter_key_args(step: &kumo_computer::semantic::ActStep) -> Value {
+    serde_json::json!({ "key": step.keys.clone().unwrap_or_default() })
+}
+
+/// One `computer_act` step target as a resolvable point: an `x,y` pair
+/// (window coordinate space, like a coordinate click) or the
+/// `element_token` the step names. The parser is the semantic engine's own
+/// coordinate shape (`12,34` / `12 34`), so a target the engine accepts is
+/// classified here too.
+fn act_step_point(target: &str) -> Option<TargetPoint<'_>> {
+    let parts: Vec<&str> = target
+        .split(|ch: char| ch == ',' || ch.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.len() == 2 {
+        if let (Ok(x), Ok(y)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) {
+            if x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0 {
+                return Some(TargetPoint::Point(x, y));
+            }
+        }
+    }
+    Some(TargetPoint::Token(target))
 }
 
 /// The name(s) of the element a mutation call targets, or `None` when none
@@ -1392,6 +1488,42 @@ pub(crate) fn form_write_target_sensitivity(
     let token = args.get("element_token").and_then(Value::as_str)?;
     let meta = resolve_element_meta(&observation, token)?;
     Some(classify_form_target(meta))
+}
+
+/// The §8 verdict for a `computer_act` batch's text steps: the first step
+/// whose target token the **pre-tree** proves Sensitive.
+///
+/// Only a proven token is refused. The semantic engine resolves a natural
+/// label (`"Search box"`) itself, so a label the gate cannot classify is the
+/// executor's business; inventing a fail-closed "no metadata, no write" rule
+/// here would block every legitimate label-targeted write. A token the
+/// pre-tree does prove sensitive (password flag tri-state, or a credential
+/// name pattern) is refused before the driver ever sees the step.
+fn act_batch_sensitive_write(
+    args: &Value,
+    observation: Option<&ObservationRecord>,
+) -> Option<String> {
+    let steps = kumo_computer::semantic::parse_act_steps(args).ok()?;
+    let observation = observation?;
+    for step in &steps {
+        if !matches!(
+            step.verb,
+            kumo_computer::semantic::StepVerb::TypeText
+                | kumo_computer::semantic::StepVerb::SetValue
+        ) {
+            continue;
+        }
+        let Some(target) = step.target.as_deref() else {
+            continue;
+        };
+        let Some(meta) = resolve_element_meta(observation, target) else {
+            continue;
+        };
+        if classify_form_target(meta) == Sensitivity::Sensitive {
+            return Some(format!("{}:{}", step.verb.as_str(), meta.element_token));
+        }
+    }
+    None
 }
 
 /// Arguments for one `computer-` driver call: the model's own `risk` claim is
@@ -1806,18 +1938,39 @@ pub(crate) fn computer_driver_preflight_denial(
     }
 }
 
-/// Pre-approval refusal for plan-only (dry-run) flight: with
-/// `flight.dry_run` on, every **mutating** driver tool is refused, so a
-/// dry-run bot cannot act even when its permission level would let it.
+/// Pre-approval refusal for the bot's flight mode: [`ComputerFlightConfig`]
+/// decides *how* a call may be delivered and *whether* it may mutate at all,
+/// a separate axis from the surface mode and from the approval level.
 ///
-/// Reads (`get_window_state`, `list_windows`, `get_desktop_state`, cursor
-/// moves, …) stay free — the plan needs the observation. The mutation set is
-/// [`is_mutation_tool`]'s, the single source shared with the post-read and
-/// taze-okuma rules, so a newly added mutation tool is covered here by
-/// construction rather than by a second list that could drift.
+/// The classification is the engine's own (`kumo_computer::flight`), so the
+/// gate cannot drift from the step executor that will really run the call:
+///
+/// - `None`/`Drive`: nothing is refused — byte-identical to every bot stored
+///   before this field existed.
+/// - `DryRun`: no mutation runs; reads stay free so the plan needs the
+///   observation.
+/// - `Guide`: no mutation is withheld silently — the refusal says the target
+///   is highlighted for the user instead.
+/// - `Background`: a step that needs the user's cursor/focus is refused, and
+///   the reason names `Drive` as the fix.
+///
+/// The gate's own mutation set is the floor for driver verbs
+/// ([`is_mutation_tool`]): a name the engine's verb table has never heard of
+/// is still a mutation here, while a name the gate knows as a *read*
+/// (`wait_for_change`, `bring_to_front`) stays free even though the engine
+/// cannot classify it. `computer_act` is classified by its **steps**: the
+/// batch needs the foreground only when one of its steps does.
+///
+/// Every reason carries a stable code (`dry_run_refused`,
+/// `guide_mutation_withheld`, `background_foreground_unavailable`) and the
+/// refused tool name. The `DryRun` line keeps the model-facing
+/// [`DRY_RUN_REFUSAL`] prefix the transcript and its tests pin.
+///
+/// `args` is the call's own argument object (the gate's copy; the `risk`
+/// claim has already been stripped by `tool_exec`, the `steps` have not).
 ///
 /// `tool_exec` checks this at the dispatch surface **before** the three-mode
-/// approval gate, so the user is never prompted for an action that will not
+/// approval gate, so the user is never prompted for a call that will not
 /// run; [`execute_computer_tool_call`] re-checks it as defense in depth.
 ///
 /// Deliberately outside the approval/audit path: the refusal itself is not an
@@ -1827,12 +1980,121 @@ pub(crate) fn computer_driver_preflight_denial(
 pub(crate) fn computer_flight_denial(
     flight: Option<&ComputerFlightConfig>,
     raw_tool: &str,
+    args: &Value,
 ) -> Option<String> {
     let flight = flight?;
-    if !flight.is_dry_run() || !is_mutation_tool(raw_tool) {
+    let mode = flight.effective_mode();
+    if mode == ComputerFlightMode::Drive {
         return None;
     }
-    Some(format!("{DRY_RUN_REFUSAL} (tool '{raw_tool}' rejected)"))
+    let (class, verb) = gate_flight_class(raw_tool, args);
+    let refused = match mode {
+        // A plan-only flight never mutates: `computer_act` is a mutation by
+        // definition (its batch may click), so it is refused whatever its
+        // steps are.
+        ComputerFlightMode::DryRun | ComputerFlightMode::Guide => class != StepClass::Read,
+        ComputerFlightMode::Background => class == StepClass::ForegroundRequired,
+        ComputerFlightMode::Drive => false,
+    };
+    if !refused {
+        return None;
+    }
+
+    // The reason text comes from the engine for the verb that actually
+    // forced the refusal, so the code is one source. Only when the engine
+    // cannot classify that verb (the gate's own set is wider than the
+    // engine's table) does the refusal fall back to the stable
+    // `flight_refused` code — never to a silent `None` that would let the
+    // call run.
+    let engine_verb = if class == StepClass::ForegroundRequired
+        && kumo_computer::flight::step_class(&verb) != StepClass::ForegroundRequired
+    {
+        // Canonical foreground verb: the batch needs the foreground because
+        // of a step like this, and the engine's message names it.
+        "click".to_string()
+    } else if kumo_computer::flight::step_class(&verb) == StepClass::Read {
+        "scroll".to_string()
+    } else {
+        verb
+    };
+    let reason = match kumo_computer::flight::flight_denial(Some(flight), &engine_verb) {
+        Some(reason) => reason,
+        None => format!(
+            "flight_refused: this bot flies in {} and `{raw_tool}` is not permitted (tool \
+             '{raw_tool}' rejected)",
+            kumo_computer::flight::flight_label(Some(flight))
+        ),
+    };
+    if mode == ComputerFlightMode::DryRun {
+        return Some(format!(
+            "{DRY_RUN_REFUSAL} — {reason} (tool '{raw_tool}' rejected)"
+        ));
+    }
+    Some(format!("{reason} (tool '{raw_tool}' rejected)"))
+}
+
+/// The step class the *gate* sees for one call, plus the verb that produced
+/// it (the engine's text names that verb).
+///
+/// Reads the gate knows by construction stay [`StepClass::Read`] even when
+/// the engine's verb table cannot classify them (`wait_for_change` is a read
+/// that clears the taze-okuma lock; refusing it under `DryRun` would take the
+/// recovery path away from a bot that never mutates). Everything in
+/// [`is_mutation_tool`] takes the engine's verdict for that verb — so a click
+/// is `ForegroundRequired` while a scroll is a background-able `Mutate`. A
+/// semantic batch takes the worst class of its steps.
+fn gate_flight_class(raw_tool: &str, args: &Value) -> (StepClass, String) {
+    let raw_tool = mcp_tool_segment_from_tool_name(raw_tool).unwrap_or(raw_tool);
+    if raw_tool == SEMANTIC_ACT_TOOL {
+        return act_batch_class(args);
+    }
+    if !is_mutation_tool(raw_tool) {
+        return (StepClass::Read, raw_tool.to_string());
+    }
+    let class = kumo_computer::flight::step_class(raw_tool);
+    // A name this gate already knows as a mutation can never be a free read,
+    // whatever the engine's (necessarily partial) verb table says about it.
+    if class == StepClass::Read {
+        return (StepClass::Mutate, raw_tool.to_string());
+    }
+    (class, raw_tool.to_string())
+}
+
+/// The one mutating semantic tool (proto `COMPUTER_SEMANTIC_TOOLS`'s action
+/// arm): a batch of typed steps, classified by the worst step it contains.
+const SEMANTIC_ACT_TOOL: &str = "computer_act";
+
+/// Worst step class in one `computer_act` batch, plus the verb that produced
+/// it.
+///
+/// The batch is a mutation by definition (it may click), so the floor is
+/// [`StepClass::Mutate`]. A batch the engine's parser rejects is
+/// `ForegroundRequired` on purpose: an unreadable batch might hold a click,
+/// and an unknown step must never be treated as a free read or as a
+/// background-able action.
+fn act_batch_class(args: &Value) -> (StepClass, String) {
+    let Ok(steps) = kumo_computer::semantic::parse_act_steps(args) else {
+        return (
+            StepClass::ForegroundRequired,
+            SEMANTIC_ACT_TOOL.to_string(),
+        );
+    };
+    let mut first_mutation: Option<&'static str> = None;
+    for step in &steps {
+        match kumo_computer::flight::step_class(step.verb.as_str()) {
+            StepClass::ForegroundRequired => {
+                return (StepClass::ForegroundRequired, step.verb.as_str().to_string());
+            }
+            StepClass::Mutate => {
+                first_mutation.get_or_insert(step.verb.as_str());
+            }
+            StepClass::Read => {}
+        }
+    }
+    (
+        StepClass::Mutate,
+        first_mutation.unwrap_or(SEMANTIC_ACT_TOOL).to_string(),
+    )
 }
 
 /// Visual-input policy for one gate call (Faz D §4.4, O-D5): the bot
@@ -1983,6 +2245,85 @@ fn forwardable_images(
     vec![image.clone()]
 }
 
+/// The immutable identity of one gate call.
+///
+/// Every exit writes through it — the refusal arms as well as the surviving
+/// mutation path — so a refused call leaves the same shape of record as a
+/// performed one: one `ActionRecord` (the last-action pill and the DTO) and
+/// one SixClocks line. The alternative (only the happy path measured) made a
+/// denial indistinguishable from "the driver was never asked", which is
+/// exactly the question a takeover/refusal investigation asks first.
+struct GateRecord<'a> {
+    control: &'a dyn ComputerControlPort,
+    six_clocks: Option<&'a kumo_computer::clocks::SixClocksSink>,
+    bot_id: &'a str,
+    turn_id: Option<&'a str>,
+    action_id: &'a str,
+    raw_tool: &'a str,
+    flight_label: &'static str,
+    /// Gate entry, for the `total_ms` of a call that never parked.
+    started: Instant,
+}
+
+impl GateRecord<'_> {
+    /// One `ActionRecord` plus one clocks entry for this call's true outcome.
+    ///
+    /// A phase that was never measured stays `None`: coercing it to `0`
+    /// would report a driver round trip that did not happen.
+    fn record_gate_outcome(
+        &self,
+        outcome: ControlOutcome,
+        delivery: Option<String>,
+        detail: &str,
+        observe_ms: Option<u64>,
+        dispatch_ms: Option<u64>,
+        total_ms: u64,
+    ) {
+        self.control.note_action(
+            self.bot_id,
+            ActionRecord {
+                action_id: self.action_id.to_string(),
+                tool: self.raw_tool.to_string(),
+                outcome,
+                delivery,
+                detail: Some(detail.to_string()),
+            },
+        );
+        if let Some(sink) = self.six_clocks {
+            sink.record(&kumo_computer::clocks::SixClocksEntry {
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                bot_id: self.bot_id.to_string(),
+                turn_id: self.turn_id.map(str::to_string),
+                action_id: self.action_id.to_string(),
+                tool_name: self.raw_tool.to_string(),
+                driver_wiring: kumo_computer::clocks::DriverWiring::InProcess,
+                flight_mode: self.flight_label.to_string(),
+                outcome: outcome.log_label().to_string(),
+                observe_ms,
+                transport_ms: None,
+                infer_ms: None,
+                dispatch_ms,
+                settle_ms: None,
+                feedback_ms: None,
+                approval_ms: None,
+                total_ms: Some(total_ms),
+            });
+        }
+    }
+
+    /// A refusal that never reached the driver: nothing was measured.
+    fn refuse(&self, detail: &str) {
+        self.record_gate_outcome(
+            ControlOutcome::Unverified,
+            None,
+            detail,
+            None,
+            None,
+            elapsed_ms(self.started),
+        );
+    }
+}
+
 /// Executes one `computer-` driver call through the full gate and
 /// returns the model-visible [`ToolCallOutcome`] (text + admitted
 /// ephemeral images, Faz D §4.1). Approval has
@@ -2054,31 +2395,58 @@ pub(crate) async fn execute_computer_tool_call_with_clocks(
     _goal: Option<&str>,
     six_clocks: Option<&kumo_computer::clocks::SixClocksSink>,
 ) -> ToolCallOutcome {
+    // Every exit of this call writes one clocks line and one action row
+    // through `record` (refusals included), so the ledger never depends on
+    // which arm happened to return first.
+    let gate_started = Instant::now();
+    let record = GateRecord {
+        control,
+        six_clocks,
+        bot_id,
+        turn_id,
+        action_id,
+        raw_tool,
+        flight_label: kumo_computer::flight::flight_label(flight.as_ref()),
+        started: gate_started,
+    };
+
     // §7 mode rule, re-checked fail-closed (already enforced before
     // approval in `tool_exec`; `control` here is wired by definition).
     if let Some(denial) = computer_driver_preflight_denial(mode, raw_tool, true) {
+        record.refuse(&denial);
         return ToolCallOutcome::plain(denial, true);
     }
 
-    // Plan-only flight, re-checked (already enforced before approval in
-    // `tool_exec`). A dispatch path that skipped the surface check still
-    // cannot mutate: the same [`is_mutation_tool`] set decides, so no second
-    // list can drift.
-    if let Some(denial) = computer_flight_denial(flight.as_ref(), raw_tool) {
+    // Flight, re-checked (already enforced before approval in `tool_exec`).
+    // A dispatch path that skipped the surface check still cannot mutate
+    // under `DryRun`/`Guide`, nor take the foreground under `Background`:
+    // the classification is the engine's own, so no second list can drift.
+    if let Some(denial) = computer_flight_denial(flight.as_ref(), raw_tool, &args) {
+        record.refuse(&denial);
         return ToolCallOutcome::plain(denial, true);
     }
 
-    // §1.7 defense in depth: the advertise filter and the surface gate
-    // already refused this name, but the driver branch re-checks the
-    // proto allowlist *and* the model-visibility mask so no dispatch
-    // path can reach the driver with a non-allowlisted (`run_script`
-    // must never pass) or model-withheld tool — the mask lives in one
-    // function so advertise, dispatch and this last check cannot drift.
-    if !is_model_visible_computer_tool(server_id, raw_tool) {
-        return ToolCallOutcome::plain(
-            format!("tool '{raw_tool}' is not exposed for computer use on server '{server_id}'"),
-            true,
+    // §1.7 defense in depth: the driver branch re-checks the **driver
+    // partition** (the 39-name allowlist, the forbidden code-exec family and
+    // the non-ASCII marker) so no dispatch path can reach the driver with
+    // `run_script` or an unknown name.
+    //
+    // It deliberately asks the partition question, not the model-visibility
+    // one: v2 hands the model four semantic tools and withholds every driver
+    // verb from its surface ([`kumo_proto::MODEL_HIDDEN_COMPUTER_TOOLS`]),
+    // while KumoBot's own middleware, the relay and the health probe still
+    // execute driver verbs through this gate. "Withheld from the model" is
+    // not "forbidden", and the model's own door is the surface gate
+    // (`mcp_surface::computer_surface_denial`), which refuses a hidden name
+    // before approval is ever asked and shares its verdict with the advertise
+    // filter.
+    if !is_model_surface_tool_allowed(server_id, raw_tool) {
+        let denial = format!(
+            "tool '{raw_tool}' is not allowed on the computer driver partition of server \
+             '{server_id}' (not in the cua-driver allowlist, or a forbidden code-exec name)"
         );
+        record.refuse(&denial);
+        return ToolCallOutcome::plain(denial, true);
     }
 
     let mutation = is_mutation_tool(raw_tool);
@@ -2087,6 +2455,7 @@ pub(crate) async fn execute_computer_tool_call_with_clocks(
     // the bot already holds control (where `wait_until_free` is ready
     // immediately and could otherwise win the race below).
     if cancel.is_cancelled() {
+        record.refuse(CANCELLED_REFUSAL);
         return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
     }
 
@@ -2112,6 +2481,7 @@ pub(crate) async fn execute_computer_tool_call_with_clocks(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
+                record.refuse(CANCELLED_REFUSAL);
                 return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
             }
             clearance = control.wait_until_free(bot_id, admitted_epoch) => clearance,
@@ -2120,6 +2490,7 @@ pub(crate) async fn execute_computer_tool_call_with_clocks(
     let park_ms = elapsed_ms(park_started);
     match clearance {
         Clearance::Stopped { .. } => {
+            record.refuse(STOPPED_REFUSAL);
             return ToolCallOutcome::plain(STOPPED_REFUSAL, true);
         }
         Clearance::Granted {
@@ -2130,6 +2501,7 @@ pub(crate) async fn execute_computer_tool_call_with_clocks(
             // fire on the stale picture; reads proceed and clear the
             // flag (§4.4 step 4).
             if granted_epoch != admitted_epoch && mutation {
+                record.refuse(FRESH_READ_REFUSAL);
                 return ToolCallOutcome::plain(FRESH_READ_REFUSAL, true);
             }
         }
@@ -2138,12 +2510,14 @@ pub(crate) async fn execute_computer_tool_call_with_clocks(
     // §4.4 taze-okuma kilidi: the first mutation after a hand-back is
     // refused until a successful read lands. The flag stays set.
     if mutation && control.needs_fresh_read(bot_id) {
+        record.refuse(FRESH_READ_REFUSAL);
         return ToolCallOutcome::plain(FRESH_READ_REFUSAL, true);
     }
 
     // §7 UWP/AppContainer: unmeasured target class, mutations refused;
     // reads stay free.
     if mutation && control.target_app_kind(bot_id) == ComputerAppKind::Uwp {
+        record.refuse(UWP_REFUSAL);
         return ToolCallOutcome::plain(UWP_REFUSAL, true);
     }
 
@@ -2162,16 +2536,39 @@ pub(crate) async fn execute_computer_tool_call_with_clocks(
     // `is_password` classifies Sensitive and the write is refused.
     if is_form_write_tool(raw_tool) {
         if args.get("element_token").and_then(Value::as_str).is_none() {
+            record.refuse(COORDINATE_REFUSAL);
             return ToolCallOutcome::plain(COORDINATE_REFUSAL, true);
         }
         match form_write_target_sensitivity(server_id, raw_tool, &args, Some(control), bot_id) {
             Some(Sensitivity::Sensitive) => {
+                record.refuse(SENSITIVE_REFUSAL);
                 return ToolCallOutcome::plain(SENSITIVE_REFUSAL, true);
             }
             Some(Sensitivity::Normal) => {}
             // The token exists but no metadata proves it (stale or
             // invalidated snapshot): no classification, no write.
-            None => return ToolCallOutcome::plain(META_MISSING_REFUSAL, true),
+            None => {
+                record.refuse(META_MISSING_REFUSAL);
+                return ToolCallOutcome::plain(META_MISSING_REFUSAL, true);
+            }
+        }
+    }
+
+    // The same §8 rule for the semantic tool: a `computer_act` batch with a
+    // `type_text`/`set_value` step aimed at a token the pre-tree classifies
+    // Sensitive is refused before the step executor can type into it. Only a
+    // *proven* token is refused here: a step that names a natural label is
+    // resolved by the executor itself, and inventing a fail-closed rule for
+    // unprovable labels would block every legitimate label-targeted write.
+    if raw_tool == SEMANTIC_ACT_TOOL {
+        if let Some(sensitive) = act_batch_sensitive_write(&args, pre.as_ref()) {
+            tracing::warn!(
+                bot_id,
+                step = sensitive.as_str(),
+                "computer_act refused: a text step targets a sensitive field"
+            );
+            record.refuse(SENSITIVE_REFUSAL);
+            return ToolCallOutcome::plain(SENSITIVE_REFUSAL, true);
         }
     }
 
@@ -2185,6 +2582,7 @@ pub(crate) async fn execute_computer_tool_call_with_clocks(
     // `call_payload` await'ine kadar kalan yarış belgeli olarak durur
     // (dispatch kilit altında değildir).
     if control.holder(bot_id) != ComputerHolder::Bot {
+        record.refuse(USER_TOOK_CONTROL_REFUSAL);
         return ToolCallOutcome::plain(USER_TOOK_CONTROL_REFUSAL, true);
     }
 
@@ -2197,40 +2595,45 @@ pub(crate) async fn execute_computer_tool_call_with_clocks(
     let payload = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
+            record.refuse(CANCELLED_REFUSAL);
             return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
         }
         _ = control.wait_for_takeover(bot_id) => {
+            record.refuse(USER_TOOK_CONTROL_REFUSAL);
             return ToolCallOutcome::plain(USER_TOOK_CONTROL_REFUSAL, true);
         }
         res = call_payload(provider, exposed_name, args.clone(), tool_timeout) => match res {
             Ok(payload) => payload,
-            Err(error) => return ToolCallOutcome::plain(error, true),
+            Err(error) => {
+                record.refuse(&error);
+                return ToolCallOutcome::plain(error, true);
+            }
         },
     };
     let action_ms = elapsed_ms(action_started);
     if cancel.is_cancelled() {
+        record.refuse(CANCELLED_REFUSAL);
         return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
     }
     if control.holder(bot_id) != ComputerHolder::Bot {
+        record.refuse(USER_TOOK_CONTROL_REFUSAL);
         return ToolCallOutcome::plain(USER_TOOK_CONTROL_REFUSAL, true);
     }
     if payload.is_error {
         // Driver refusal (background_unavailable, window_minimized,
         // bounded codes…): passed through verbatim (§4.6 kural 4),
-        // never retried, never escalated.
-        if mutation {
-            let detail = payload.text.lines().next().unwrap_or_default().to_string();
-            control.note_action(
-                bot_id,
-                ActionRecord {
-                    action_id: action_id.to_string(),
-                    tool: raw_tool.to_string(),
-                    outcome: ControlOutcome::Unverified,
-                    delivery: structured_delivery_mode(&payload),
-                    detail: Some(detail),
-                },
-            );
-        }
+        // never retried, never escalated. The call *did* reach the driver
+        // and came back refused, so the row and the timing line are written
+        // here too — the measured phases are the ones that really elapsed.
+        let detail = payload.text.lines().next().unwrap_or_default().to_string();
+        record.record_gate_outcome(
+            ControlOutcome::Unverified,
+            structured_delivery_mode(&payload),
+            &detail,
+            None,
+            Some(action_ms),
+            elapsed_ms(gate_started),
+        );
         return ToolCallOutcome::plain(
             tools::cap_tool_output(payload.text, tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES),
             true,
@@ -2280,6 +2683,17 @@ pub(crate) async fn execute_computer_tool_call_with_clocks(
                 .and_then(Value::as_bool)
                 == Some(true)
             {
+                // The driver answered, but its own verification says the
+                // foreground was not taken: that is this call's true
+                // outcome, not a silent success.
+                record.record_gate_outcome(
+                    ControlOutcome::Unverified,
+                    structured_delivery_mode(&payload),
+                    "foreground_lock_blocked",
+                    None,
+                    Some(action_ms),
+                    elapsed_ms(gate_started),
+                );
                 return ToolCallOutcome::plain(capped_text, true);
             }
             if let Some((pid, window_id)) =
@@ -2306,10 +2720,28 @@ pub(crate) async fn execute_computer_tool_call_with_clocks(
 
     // Re-check right before firing the post-read: never issue a second
     // driver call if the user took control or cancelled in the meantime.
+    // The action itself already ran, so the record carries its dispatch span
+    // and the honest "unverified, post-read never taken" outcome.
     if cancel.is_cancelled() {
+        record.record_gate_outcome(
+            ControlOutcome::Unverified,
+            structured_delivery_mode(&payload),
+            "cancelled before the post-read",
+            None,
+            Some(action_ms),
+            elapsed_ms(gate_started),
+        );
         return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
     }
     if control.holder(bot_id) != ComputerHolder::Bot {
+        record.record_gate_outcome(
+            ControlOutcome::Unverified,
+            structured_delivery_mode(&payload),
+            USER_TOOK_CONTROL_REFUSAL,
+            None,
+            Some(action_ms),
+            elapsed_ms(gate_started),
+        );
         return ToolCallOutcome::plain(USER_TOOK_CONTROL_REFUSAL, true);
     }
 
@@ -2319,7 +2751,7 @@ pub(crate) async fn execute_computer_tool_call_with_clocks(
     // `structuredContent.observation`, so the gate consumes it instead of
     // walking the tree a second time: one batch = one full walk, never two
     // back to back.
-    let embedded_post = if raw_tool == "batch_actions" {
+    let embedded_post = if raw_tool == "batch_actions" || raw_tool == SEMANTIC_ACT_TOOL {
         batch_embedded_observation(&payload)
     } else {
         None
@@ -2397,9 +2829,25 @@ pub(crate) async fn execute_computer_tool_call_with_clocks(
         let post_payload = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
+                record.record_gate_outcome(
+                    ControlOutcome::Unverified,
+                    structured_delivery_mode(&payload),
+                    "cancelled during the post-read",
+                    None,
+                    Some(action_ms),
+                    elapsed_ms(gate_started),
+                );
                 return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
             }
             _ = control.wait_for_takeover(bot_id) => {
+                record.record_gate_outcome(
+                    ControlOutcome::Unverified,
+                    structured_delivery_mode(&payload),
+                    USER_TOOK_CONTROL_REFUSAL,
+                    None,
+                    Some(action_ms),
+                    elapsed_ms(gate_started),
+                );
                 return ToolCallOutcome::plain(USER_TOOK_CONTROL_REFUSAL, true);
             }
             res = call_payload(provider, &post_exposed, post_args, POST_READ_TIMEOUT) => res
@@ -2410,9 +2858,25 @@ pub(crate) async fn execute_computer_tool_call_with_clocks(
         post_payload
     };
     if cancel.is_cancelled() {
+        record.record_gate_outcome(
+            ControlOutcome::Unverified,
+            structured_delivery_mode(&payload),
+            "cancelled after the post-read",
+            post_read_ms,
+            Some(action_ms),
+            elapsed_ms(gate_started),
+        );
         return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
     }
     if control.holder(bot_id) != ComputerHolder::Bot {
+        record.record_gate_outcome(
+            ControlOutcome::Unverified,
+            structured_delivery_mode(&payload),
+            USER_TOOK_CONTROL_REFUSAL,
+            post_read_ms,
+            Some(action_ms),
+            elapsed_ms(gate_started),
+        );
         return ToolCallOutcome::plain(USER_TOOK_CONTROL_REFUSAL, true);
     }
     // The post observation is either the batch's own end read or the single
@@ -2524,32 +2988,17 @@ pub(crate) async fn execute_computer_tool_call_with_clocks(
         "computer action timing"
     );
 
-    if let Some(sink) = six_clocks {
-        let total_ms = park_started.elapsed().as_millis() as u64;
-        let flight_mode = if flight.as_ref().is_some_and(|f| f.is_dry_run()) {
-            "dry_run"
-        } else {
-            "live"
-        };
-        sink.record(&kumo_computer::clocks::SixClocksEntry {
-            timestamp: chrono::Utc::now().to_rfc3339(),
-            bot_id: bot_id.to_string(),
-            turn_id: turn_id.map(str::to_string),
-            action_id: action_id.to_string(),
-            tool_name: raw_tool.to_string(),
-            driver_wiring: kumo_computer::clocks::DriverWiring::InProcess,
-            flight_mode: flight_mode.to_string(),
-            outcome: outcome.log_label().to_string(),
-            observe_ms: post_read_ms,
-            transport_ms: None,
-            infer_ms: None,
-            dispatch_ms: Some(action_ms),
-            settle_ms: None,
-            feedback_ms: None,
-            approval_ms: None,
-            total_ms: Some(total_ms),
-        });
-    }
+    // The surviving mutation path: one clocks line and one action row, exactly
+    // the numbers this path already reported (`total_ms` from the park entry,
+    // `dispatch_ms` from the driver call, `observe_ms` from the post-read).
+    record.record_gate_outcome(
+        outcome,
+        structured_delivery_mode(&payload),
+        &reason,
+        post_read_ms,
+        Some(action_ms),
+        elapsed_ms(park_started),
+    );
 
     let mut text = format!("{capped_text}\npost-state: {} ({reason})", outcome.label());
     if outcome == ControlOutcome::Unverified {
@@ -2565,17 +3014,6 @@ pub(crate) async fn execute_computer_tool_call_with_clocks(
         }
         text.push_str("\nDo not repeat this action blindly; read the state first.");
     }
-
-    control.note_action(
-        bot_id,
-        ActionRecord {
-            action_id: action_id.to_string(),
-            tool: raw_tool.to_string(),
-            outcome,
-            delivery: structured_delivery_mode(&payload),
-            detail: Some(reason),
-        },
-    );
 
     // Faz D §4.4: only an Unverified post-state forwards the post-read
     // frame (one frame — the model's only "what happened?" answer);
@@ -3276,6 +3714,360 @@ mod tests {
         .await
     }
 
+    /// One gate call with a turn id and a clocks sink: the refusal arms write
+    /// through the same `GateRecord` as the surviving mutation path, so a test
+    /// can read both the action row and the JSONL line back.
+    async fn run_with_sink(
+        provider: &FakeProvider,
+        control: &FakeControl,
+        raw_tool: &str,
+        args: Value,
+        flight: Option<ComputerFlightConfig>,
+        sink: &kumo_computer::clocks::SixClocksSink,
+    ) -> ToolCallOutcome {
+        let exposed = format_mcp_tool_name(SERVER, raw_tool);
+        execute_computer_tool_call_with_clocks(
+            provider,
+            control,
+            &CancelToken::default(),
+            BOT,
+            Some("turn_gate"),
+            "call_1",
+            SERVER,
+            raw_tool,
+            &exposed,
+            args,
+            ComputerMode::Computer,
+            flight,
+            VisualPolicy::default(),
+            Duration::from_secs(5),
+            None,
+            Some(sink),
+        )
+        .await
+    }
+
+    /// The clocks lines one sink accumulated (newest last).
+    fn clocks_entries(sink: &kumo_computer::clocks::SixClocksSink) -> Vec<kumo_computer::clocks::SixClocksEntry> {
+        let filename = format!("clocks-{}.jsonl", chrono::Utc::now().format("%Y-%m-%d"));
+        let Ok(content) = std::fs::read_to_string(sink.dir().join(filename)) else {
+            return Vec::new();
+        };
+        content
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn early_refusal_writes_the_action_row_and_a_clocks_line() {
+        // §7 UWP refusal: the call never dispatches, and that used to leave the
+        // ledger silent — indistinguishable from "the driver was never asked".
+        let clock_dir =
+            std::env::temp_dir().join(format!("kumo-gate-refusal-clocks-{}", uuid::Uuid::new_v4()));
+        let sink = kumo_computer::clocks::SixClocksSink::new(&clock_dir);
+        let control = FakeControl::new();
+        control.inner.lock().unwrap().app_kind = ComputerAppKind::Uwp;
+        let provider = FakeProvider::new(vec![("click", payload("clicked", None))]);
+
+        let outcome = run_with_sink(
+            &provider,
+            &control,
+            "click",
+            serde_json::json!({ "element_token": "s1:0" }),
+            None,
+            &sink,
+        )
+        .await;
+        assert!(outcome.is_error, "the UWP refusal is an honest error");
+        assert!(outcome.text.contains(UWP_REFUSAL), "{}", outcome.text);
+        assert!(
+            provider.calls().is_empty(),
+            "the driver must never see a refused call: {:?}",
+            provider.calls()
+        );
+
+        let actions = control.actions();
+        assert_eq!(actions.len(), 1, "exactly one row for one call");
+        assert_eq!(actions[0].outcome, ControlOutcome::Unverified);
+        assert_eq!(actions[0].tool, "click");
+        assert!(
+            actions[0]
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("UWP")),
+            "the row names the real reason: {:?}",
+            actions[0].detail
+        );
+
+        let entries = clocks_entries(&sink);
+        assert_eq!(entries.len(), 1, "one clocks line per call");
+        let entry = &entries[0];
+        assert_eq!(entry.tool_name, "click");
+        assert_eq!(entry.turn_id.as_deref(), Some("turn_gate"));
+        assert_eq!(entry.outcome, "unverified");
+        assert_eq!(entry.flight_mode, "drive");
+        assert_eq!(
+            entry.driver_wiring,
+            kumo_computer::clocks::DriverWiring::InProcess
+        );
+        assert!(entry.total_ms.is_some(), "the call really took time");
+        assert!(
+            entry.dispatch_ms.is_none(),
+            "no driver round trip happened, so no dispatch may be reported: {entry:?}"
+        );
+        let _ = std::fs::remove_dir_all(&clock_dir);
+    }
+
+    #[tokio::test]
+    async fn driver_error_writes_an_unverified_row_and_a_clocks_line() {
+        // The driver answered with `isError`: that used to record Unverified
+        // with no timing line. Both now land, with the measured dispatch span.
+        let clock_dir = std::env::temp_dir().join(format!(
+            "kumo-gate-driver-error-clocks-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let sink = kumo_computer::clocks::SixClocksSink::new(&clock_dir);
+        let control = FakeControl::new();
+        let provider = FakeProvider::new(vec![(
+            "click",
+            ToolCallPayload {
+                text: "background_unavailable: the target window is not foreground".to_string(),
+                is_error: true,
+                images: Vec::new(),
+                structured: Some(serde_json::json!({
+                    "delivery": { "mode": "background" }
+                })),
+            },
+        )]);
+
+        let outcome = run_with_sink(
+            &provider,
+            &control,
+            "click",
+            serde_json::json!({ "element_token": "s1:0" }),
+            None,
+            &sink,
+        )
+        .await;
+        assert!(outcome.is_error, "a driver refusal stays an error");
+        assert!(outcome.text.contains("background_unavailable"));
+
+        let actions = control.actions();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].outcome, ControlOutcome::Unverified);
+        assert_eq!(actions[0].delivery.as_deref(), Some("background"));
+
+        let entries = clocks_entries(&sink);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].outcome, "unverified");
+        assert!(
+            entries[0].dispatch_ms.is_some(),
+            "the driver call really elapsed: {:?}",
+            entries[0]
+        );
+        assert!(entries[0].observe_ms.is_none(), "no post-read was taken");
+        let _ = std::fs::remove_dir_all(&clock_dir);
+    }
+
+    #[test]
+    fn semantic_tools_classify_into_the_gate_partitions() {
+        // The four names the model sees now, in the gate's own partitions.
+        assert!(is_mutation_tool("computer_act"));
+        assert!(
+            is_mutation_tool("mcp__computer-b1__computer_act"),
+            "the exposed name resolves to the same segment"
+        );
+        for read in ["computer_find", "computer_check"] {
+            assert!(!is_mutation_tool(read), "{read} is a read");
+            assert!(is_fresh_read_tool(read), "{read} returns a fresh observation");
+        }
+        // Narration is read-class (it never changes the desktop) but carries
+        // no observation, so it can never clear the taze-okuma flag.
+        assert!(!is_mutation_tool("computer_say"));
+        assert!(!is_fresh_read_tool("computer_say"));
+        assert!(!is_form_write_tool("computer_say"));
+        // The click family is unchanged: the batch itself is not a click.
+        assert!(!is_click_tool("computer_act"));
+        assert!(is_click_tool("click"));
+    }
+
+    #[tokio::test]
+    async fn guide_withholds_the_semantic_batch_and_the_driver_verb() {
+        let guide = ComputerFlightConfig {
+            mode: ComputerFlightMode::Guide,
+            ..Default::default()
+        };
+        let control = FakeControl::new();
+        let provider = FakeProvider::new(vec![
+            ("computer_act", payload("acted", None)),
+            ("click", payload("clicked", None)),
+        ]);
+        for (raw, args) in [
+            (
+                "computer_act",
+                serde_json::json!({ "steps": [{ "verb": "click", "target": "s1:0" }] }),
+            ),
+            ("click", serde_json::json!({ "element_token": "s1:0" })),
+        ] {
+            let outcome = run_flight(&provider, &control, raw, args, Some(guide)).await;
+            assert!(outcome.is_error, "{raw} is withheld under Guide");
+            assert!(
+                outcome.text.contains("guide_mutation_withheld"),
+                "{raw}: the stable code must be present: {}",
+                outcome.text
+            );
+            assert!(
+                outcome.text.contains(&format!("tool '{raw}'"))
+                    || outcome.text.contains("computer_act"),
+                "{raw}: the refusal names the refused tool: {}",
+                outcome.text
+            );
+        }
+        assert!(
+            provider.calls().is_empty(),
+            "Guide never reaches the driver: {:?}",
+            provider.calls()
+        );
+    }
+
+    #[test]
+    fn flight_classifies_the_semantic_batch_by_its_steps() {
+        let click_args = serde_json::json!({ "steps": [{ "verb": "click", "target": "s1:0" }] });
+        let scroll_args = serde_json::json!({ "steps": [{ "verb": "scroll", "direction": "down" }] });
+        let type_args = serde_json::json!({
+            "steps": [{ "verb": "type_text", "target": "s1:0", "text": "hello" }]
+        });
+        let guide = ComputerFlightConfig {
+            mode: ComputerFlightMode::Guide,
+            ..Default::default()
+        };
+        let background = ComputerFlightConfig {
+            mode: ComputerFlightMode::Background,
+            ..Default::default()
+        };
+        let dry = ComputerFlightConfig {
+            mode: ComputerFlightMode::DryRun,
+            ..Default::default()
+        };
+
+        // Guide withholds every mutation, whatever the steps are.
+        for args in [&click_args, &scroll_args, &type_args] {
+            let denial = computer_flight_denial(Some(&guide), "computer_act", args)
+                .expect("Guide denies computer_act");
+            assert!(denial.contains("guide_mutation_withheld"), "{denial}");
+            assert!(denial.contains("tool 'computer_act'"), "{denial}");
+        }
+
+        // Background refuses a foreground step and names the fix; a batch
+        // that only scrolls stays available.
+        let denial = computer_flight_denial(Some(&background), "computer_act", &click_args)
+            .expect("a click step needs the foreground");
+        assert!(
+            denial.contains("background_foreground_unavailable"),
+            "{denial}"
+        );
+        assert!(denial.contains("Drive"), "the fix is named: {denial}");
+        assert_eq!(
+            computer_flight_denial(Some(&background), "computer_act", &scroll_args),
+            None,
+            "a background-able batch is allowed"
+        );
+        // A batch the parser cannot read is foreground-classed (fail-closed).
+        let denial = computer_flight_denial(
+            Some(&background),
+            "computer_act",
+            &serde_json::json!({}),
+        )
+        .expect("an unreadable batch is refused, not guessed");
+        assert!(denial.contains("background_foreground_unavailable"), "{denial}");
+
+        // DryRun refuses every mutation and keeps the pinned model line.
+        let denial = computer_flight_denial(Some(&dry), "computer_act", &scroll_args)
+            .expect("DryRun denies computer_act");
+        assert!(denial.contains(DRY_RUN_REFUSAL), "{denial}");
+        assert!(denial.contains("dry_run_refused"), "{denial}");
+        assert!(!denial.contains('\n'), "one model-visible line: {denial}");
+
+        // None/Drive: no behaviour change at all.
+        assert_eq!(
+            computer_flight_denial(None, "computer_act", &click_args),
+            None
+        );
+        assert_eq!(
+            computer_flight_denial(
+                Some(&ComputerFlightConfig::default()),
+                "computer_act",
+                &click_args
+            ),
+            None
+        );
+        // Read-class semantic tools stay free under every mode.
+        for flight in [&guide, &background, &dry] {
+            assert_eq!(
+                computer_flight_denial(Some(flight), "computer_find", &click_args),
+                None
+            );
+            assert_eq!(
+                computer_flight_denial(Some(flight), "computer_say", &click_args),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn semantic_batch_target_names_resolve_like_a_click() {
+        // Two buttons: "Apply" is harmless, "Delete" is the sert-sınıf target.
+        let control = FakeControl::new();
+        control.seed(window_observation_from(
+            10,
+            "s1",
+            vec![
+                element("s1:0", "Button", Some("Apply"), false, Some((10, 10, 80, 30))),
+                element("s1:1", "Button", Some("Delete"), false, Some((10, 50, 80, 30))),
+            ],
+        ));
+        let apply = serde_json::json!({ "steps": [{ "verb": "click", "target": "s1:0" }] });
+        let delete = serde_json::json!({ "steps": [{ "verb": "click", "target": "s1:1" }] });
+        let mixed = serde_json::json!({
+            "steps": [
+                { "verb": "click", "target": "s1:0" },
+                { "verb": "click", "target": "s1:1" }
+            ]
+        });
+        let port: &dyn ComputerControlPort = &control;
+
+        assert_eq!(
+            mutation_target_element_name(SERVER, "computer_act", &apply, Some(port), BOT)
+                .as_deref(),
+            Some("Apply")
+        );
+        assert_eq!(
+            mutation_target_element_name(SERVER, "computer_act", &delete, Some(port), BOT)
+                .as_deref(),
+            Some("Delete"),
+            "a later Delete must not hide behind the first harmless step"
+        );
+        assert_eq!(
+            mutation_target_element_name(SERVER, "computer_act", &mixed, Some(port), BOT)
+                .as_deref(),
+            Some("Apply Delete")
+        );
+        // An unreadable batch proves nothing (the policy side then asks under
+        // Otomatik instead of waving it through).
+        assert_eq!(
+            mutation_target_element_name(SERVER, "computer_act", &serde_json::json!({}), Some(port), BOT),
+            None
+        );
+        // A coordinate target resolves through the hit test, like a click.
+        let by_point = serde_json::json!({ "steps": [{ "verb": "click", "target": "50,60" }] });
+        assert_eq!(
+            mutation_target_element_name(SERVER, "computer_act", &by_point, Some(port), BOT)
+                .as_deref(),
+            Some("Delete")
+        );
+    }
+
     #[tokio::test]
     async fn paused_dispatch_waits_until_hand_back() {
         // §10.3: take sonrası çağrı park eder; hand_back sonrası read devam eder.
@@ -3820,7 +4612,10 @@ mod tests {
         ] {
             let (out, is_error) = run(&provider, &control, raw, serde_json::json!({})).await;
             assert!(is_error, "{raw} must be refused: {out}");
-            assert!(out.contains("not exposed for computer use"), "{raw}: {out}");
+            assert!(
+                out.contains("computer driver partition"),
+                "{raw}: the refusal names the partition: {out}"
+            );
         }
         assert!(provider.calls().is_empty(), "denied tools never dispatch");
     }
@@ -3888,7 +4683,12 @@ mod tests {
 
     #[tokio::test]
     async fn batch_actions_is_gated_as_mutation() {
+        // `computer_act` is the batch the model can still call; the driver's
+        // old `batch_actions` synthetic is gone from the surface, so the
+        // mutation-class rule is pinned on the semantic tool (and the driver
+        // name stays classified for the partition/probe paths).
         assert!(is_mutation_tool("batch_actions"));
+        assert!(is_mutation_tool("computer_act"));
         let control = FakeControl::new();
         control.seed(window_observation(10, "s1", ""));
         control.take();
@@ -3897,19 +4697,19 @@ mod tests {
         let (out, is_error) = run(
             &provider,
             &control,
-            "batch_actions",
-            serde_json::json!({ "steps": [{ "tool": "scroll", "args": { "direction": "down" } }] }),
+            "computer_act",
+            serde_json::json!({ "steps": [{ "verb": "scroll", "direction": "down" }] }),
         )
         .await;
         assert!(
             is_error,
-            "batch_actions must require fresh read after hand-back: {out}"
+            "the semantic batch must require a fresh read after hand-back: {out}"
         );
         assert!(out.contains("read the current state first"), "{out}");
         assert!(provider.calls().is_empty());
     }
 
-    /// A `batch_actions` payload carrying the batch's own end observation
+    /// A `computer_act` payload carrying the batch's own end observation
     /// (`observe_after`): revision 11 on snapshot `s2`.
     fn batch_payload_with_observation(image: Option<&str>, revision: u64) -> ToolCallPayload {
         ToolCallPayload {
@@ -3941,11 +4741,11 @@ mod tests {
         // one batch = one walk.
         let control = FakeControl::new();
         control.seed(window_observation(10, "s1", ""));
-        let provider = FakeProvider::new(vec![("batch_actions", batch_payload_with_observation(None, 11))]);
+        let provider = FakeProvider::new(vec![("computer_act", batch_payload_with_observation(None, 11))]);
         let (out, is_error) = run(
             &provider,
             &control,
-            "batch_actions",
+            "computer_act",
             serde_json::json!({
                 "observe_after": true,
                 "steps": [{ "tool": "click", "args": {} }],
@@ -3964,7 +4764,7 @@ mod tests {
             1,
             "only the batch call: no second post-read walk: {calls:?}"
         );
-        assert!(calls[0].ends_with("__batch_actions"), "{calls:?}");
+        assert!(calls[0].ends_with("__computer_act"), "{calls:?}");
         // The consumed observation became the baseline (fresh tokens).
         let observation = control.observation(BOT).expect("baseline observation");
         assert_eq!(observation.snapshot_id.as_deref(), Some("s2"));
@@ -3981,13 +4781,13 @@ mod tests {
         let control = FakeControl::new();
         control.seed(window_observation(10, "s1", ""));
         let provider = FakeProvider::new(vec![(
-            "batch_actions",
+            "computer_act",
             batch_payload_with_observation(None, 11),
         )]);
         let (out, is_error) = run(
             &provider,
             &control,
-            "batch_actions",
+            "computer_act",
             serde_json::json!({ "steps": [{ "tool": "click", "args": {} }] }),
         )
         .await;
@@ -4002,7 +4802,7 @@ mod tests {
             1,
             "one batch = one tree walk, no second post-read: {calls:?}"
         );
-        assert!(calls[0].ends_with("__batch_actions"), "{calls:?}");
+        assert!(calls[0].ends_with("__computer_act"), "{calls:?}");
     }
 
     #[tokio::test]
@@ -4016,13 +4816,13 @@ mod tests {
         control.take();
         control.hand_back();
         let provider = FakeProvider::new(vec![(
-            "batch_actions",
+            "computer_act",
             batch_payload_with_observation(None, 11),
         )]);
         let (out, is_error) = run(
             &provider,
             &control,
-            "batch_actions",
+            "computer_act",
             serde_json::json!({ "steps": [{ "tool": "click", "args": {} }] }),
         )
         .await;
@@ -4042,7 +4842,7 @@ mod tests {
         control.seed(window_observation(10, "s1", ""));
         let provider = FakeProvider::new(vec![
             (
-                "batch_actions",
+                "computer_act",
                 payload(
                     "batch_actions: 1/1 action(s) executed.",
                     Some(serde_json::json!({ "executed": 1, "planned": 1 })),
@@ -4056,7 +4856,7 @@ mod tests {
         let (out, is_error) = run(
             &provider,
             &control,
-            "batch_actions",
+            "computer_act",
             serde_json::json!({ "steps": [{ "tool": "click", "args": {} }] }),
         )
         .await;
@@ -4079,7 +4879,7 @@ mod tests {
         control.seed(window_observation(10, "s1", ""));
         let provider = FakeProvider::new(vec![
             (
-                "batch_actions",
+                "computer_act",
                 payload(
                     "batch_actions: 1/1 action(s) executed.",
                     Some(serde_json::json!({
@@ -4097,7 +4897,7 @@ mod tests {
         let (out, is_error) = run(
             &provider,
             &control,
-            "batch_actions",
+            "computer_act",
             serde_json::json!({ "observe_after": true, "steps": [{ "tool": "click", "args": {} }] }),
         )
         .await;
@@ -4118,13 +4918,13 @@ mod tests {
         let control = FakeControl::new();
         control.seed(window_observation(10, "s1", ""));
         let provider = FakeProvider::new(vec![(
-            "batch_actions",
+            "computer_act",
             batch_payload_with_observation(Some("aW1nLWJhdGNo"), 10),
         )]);
         let outcome = run_outcome(
             &provider,
             &control,
-            "batch_actions",
+            "computer_act",
             serde_json::json!({ "observe_after": true, "observe_screenshot": true, "steps": [{ "tool": "click", "args": {} }] }),
             enabled_policy(),
         )
@@ -4279,29 +5079,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn model_hidden_tool_is_refused_at_the_dispatch_gate() {
-        // The last gate keeps the model surface closed even when a path
-        // reaches the driver branch with a name the model never saw. The
-        // refusal is one line and says why.
+    async fn executor_floor_admits_driver_verbs_and_refuses_forbidden_names() {
+        // v2 withholds every driver verb from the **model** surface
+        // (`kumo_proto::MODEL_HIDDEN_COMPUTER_TOOLS`); "withheld" is not
+        // "forbidden". The gate is the executor's floor for every dispatch
+        // path (the middleware, the relay, the health probe), so it asks the
+        // driver-partition question: an allowlisted driver verb runs for an
+        // internal caller, while a code-exec name is never dispatched.
+        //
+        // The model's own door is `mcp_surface::computer_surface_denial`
+        // (pinned by its own tests: advertise and dispatch share one verdict).
         let control = FakeControl::new();
-        let provider = FakeProvider::new(vec![(
-            "get_screen_size",
-            payload("1920x1080", None),
-        )]);
-        for raw in [
-            "get_screen_size",
-            "health_report",
-            "check_permissions",
-            "get_guide",
-            "start_session",
-            "set_window_frame",
-            "get_cursor_position",
-            "set_agent_cursor_enabled",
-        ] {
+        let provider = FakeProvider::new(vec![]);
+        for raw in ["get_screen_size", "health_report", "check_permissions", "get_guide"] {
+            let (out, is_error) = run(&provider, &control, raw, serde_json::json!({})).await;
+            assert!(
+                !is_error,
+                "{raw} is allowlisted on the driver partition and must run: {out}"
+            );
+            assert!(
+                provider.calls().iter().any(|call| call.ends_with(raw)),
+                "{raw} really dispatched: {:?}",
+                provider.calls()
+            );
+        }
+        for raw in ["run_script", "run_script_js", "execute_script"] {
             let (out, is_error) = run(&provider, &control, raw, serde_json::json!({})).await;
             assert!(is_error, "{raw} must be refused: {out}");
             assert!(
-                out.contains("is not exposed for computer use"),
+                out.contains("computer driver partition"),
                 "{raw}: the refusal names the reason: {out}"
             );
             assert!(
@@ -4310,8 +5116,11 @@ mod tests {
             );
         }
         assert!(
-            provider.calls().is_empty(),
-            "hidden tools never dispatch: {:?}",
+            !provider
+                .calls()
+                .iter()
+                .any(|call| call.contains("run_script") || call.contains("execute_script")),
+            "forbidden names never dispatch: {:?}",
             provider.calls()
         );
     }
@@ -4322,7 +5131,10 @@ mod tests {
         // pre-approval copy lives in `tool_exec`, covered by the loop test).
         // A read must still dispatch (the plan needs the observation), a
         // mutation must not, and the refusal is one model-visible line.
-        let dry = Some(ComputerFlightConfig { dry_run: true });
+        let dry = Some(ComputerFlightConfig {
+            dry_run: true,
+            ..Default::default()
+        });
         let control = FakeControl::new();
 
         let reads = FakeProvider::new(vec![("list_windows", payload("window list", None))]);
@@ -4410,7 +5222,11 @@ mod tests {
         };
 
         let (absent, absent_calls) = run_one(None).await;
-        let (explicit_off, off_calls) = run_one(Some(ComputerFlightConfig { dry_run: false })).await;
+        let (explicit_off, off_calls) = run_one(Some(ComputerFlightConfig {
+            dry_run: false,
+            ..Default::default()
+        }))
+        .await;
 
         assert!(!absent.is_error, "no flight config: {}", absent.text);
         assert!(

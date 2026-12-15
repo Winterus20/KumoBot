@@ -49,6 +49,7 @@ impl AgentLoop {
                 computer_control: RwLock::new(None),
                 computer_lifecycle: RwLock::new(None),
                 six_clocks: RwLock::new(None),
+                decider: RwLock::new(None),
                 on_instant_action: RwLock::new(None),
                 external_agents: RwLock::new(None),
                 custom_providers: RwLock::new(HashMap::new()),
@@ -113,6 +114,29 @@ impl AgentLoop {
     pub(crate) fn six_clocks(&self) -> Option<Arc<kumo_computer::clocks::SixClocksSink>> {
         self.inner
             .six_clocks
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Wires the cheap closed-set decision backend the engine may consult
+    /// (the sequential `step_done` pre-check). `None` — the default — means
+    /// every such question falls back to the main model, exactly as before
+    /// this layer existed.
+    ///
+    /// A backend is a *convenience*, never an authority: it only answers
+    /// narrow yes/no or single-select questions the loop already knows how to
+    /// consume, and any failure (unavailable, timeout, below threshold)
+    /// hands the decision back to the planner.
+    pub fn set_decider(&self, decider: Option<Arc<dyn kumo_computer::decider::DeciderBackend>>) {
+        if let Ok(mut guard) = self.inner.decider.write() {
+            *guard = decider;
+        }
+    }
+
+    pub(crate) fn decider(&self) -> Option<Arc<dyn kumo_computer::decider::DeciderBackend>> {
+        self.inner
+            .decider
             .read()
             .ok()
             .and_then(|guard| guard.clone())

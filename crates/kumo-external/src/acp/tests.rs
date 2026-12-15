@@ -353,6 +353,7 @@ rl.on("line", (line) => {
             approval_gate: gate.clone(),
             bot_id: "bot_acp_1".into(),
             permission_level: kumo_proto::ComputerPermissionLevel::AskAll,
+            flight: None,
             db: db.clone(),
             timeout: Duration::from_secs(10),
             workspace_root: temp_dir.clone(),

@@ -619,6 +619,41 @@ CREATE INDEX IF NOT EXISTS idx_computer_action_audit_bot_created_at_order
             "TEXT NOT NULL DEFAULT ''",
         )],
     },
+    Migration {
+        version: 23,
+        name: "computer_action_replay",
+        // Verified action-replay cache: one row per identical
+        // `(bot, app, normalized intent, tree signature)` tuple, holding the
+        // step list that a human already approved for that exact screen state.
+        // A hit is a *reuse* of a verified plan, never a new approval, so the
+        // row stores what ran plus a hit counter instead of any policy state.
+        //
+        // No foreign key on purpose, same reason as the v21 audit trail: a
+        // cached plan outlives a deleted bot, and the unique key already
+        // prevents a duplicate entry per tuple.
+        //
+        // `hits` defaults to 0 so a freshly stored plan starts unused, and
+        // `last_hit_at` stays NULL until the first reuse (`touch`) stamps it.
+        sql: r#"
+CREATE TABLE IF NOT EXISTS computer_action_replay (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    app_id TEXT NOT NULL,
+    intent_norm TEXT NOT NULL,
+    tree_sig TEXT NOT NULL,
+    steps_json TEXT NOT NULL,
+    hits INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    last_hit_at TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_computer_action_replay_key
+    ON computer_action_replay (bot_id, app_id, intent_norm, tree_sig);
+CREATE INDEX IF NOT EXISTS idx_computer_action_replay_bot
+    ON computer_action_replay (bot_id, created_at);
+"#,
+        add_columns: &[],
+    },
 ];
 
 #[cfg(test)]
@@ -645,7 +680,7 @@ mod tests {
             migration.add_columns,
             &[("bots", "computer_json", "TEXT NOT NULL DEFAULT '{}'")]
         );
-        assert_eq!(MIGRATIONS.last().unwrap().version, 22);
+        assert_eq!(MIGRATIONS.last().unwrap().version, 23);
         let mut versions: Vec<i64> = MIGRATIONS.iter().map(|m| m.version).collect();
         versions.sort_unstable();
         versions.dedup();
@@ -667,7 +702,7 @@ mod tests {
                 ("approvals", "always", "INTEGER NOT NULL DEFAULT 0"),
             ]
         );
-        assert_eq!(MIGRATIONS.last().unwrap().version, 22);
+        assert_eq!(MIGRATIONS.last().unwrap().version, 23);
     }
 
     #[test]
@@ -717,7 +752,7 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(latest, 22);
+        assert_eq!(latest, 23);
     }
 
     #[test]
@@ -762,7 +797,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(name, "approval_policy_identity");
-        assert_eq!(latest, 22);
+        assert_eq!(latest, 23);
         // The pre-v19 row keeps NULL policy columns; migration v20 expires it
         // and the removed kind-native fallback never reads it again.
         let (policy_tool, policy_candidate, always): (Option<String>, Option<String>, i64) = conn

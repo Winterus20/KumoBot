@@ -361,7 +361,9 @@ impl ExternalToolProvider for SurfaceExternalTools {
         };
         vec![
             def("mcp__browser-b1__navigate"),
-            def("mcp__computer-b1__click"),
+            // v2's model-facing computer tool: driver verbs are hidden now.
+            def("mcp__computer-b1__computer_act"),
+            def("mcp__computer-b1__computer_find"),
             def("mcp__github__create_issue"),
             // The code-executing tools of Playwright MCP 0.0.87, advertised
             // by the very server a bot may allowlist: they must never be
@@ -1907,7 +1909,7 @@ async fn computer_surface_mcp_tools_are_advertised_only_when_on_and_allowlisted(
     );
     assert!(!names
         .iter()
-        .any(|n| n.as_str() == "mcp__computer-b1__click"));
+        .any(|n| n.as_str() == "mcp__computer-b1__computer_act"));
     assert!(names
         .iter()
         .any(|n| n.as_str() == "mcp__github__create_issue"));
@@ -2144,7 +2146,9 @@ async fn surface_tool_without_control_is_fail_closed() {
         ..Default::default()
     };
 
-    // İlan korunur: allowlist'li sürücü aracı model yüzeyinde görünür.
+    // İlan korunur: v2'de model yüzeyindeki bilgisayar aracı semantik
+    // toplu çağrıdır; sürücü adları modelden gizlenir ama kontrol bağlı
+    // değilken bile ilanda kalır (gizlenmez).
     let names: Vec<String> = env
         .agent
         .collect_tools_for_bot(&bot)
@@ -2153,8 +2157,8 @@ async fn surface_tool_without_control_is_fail_closed() {
         .map(|tool| tool.name.clone())
         .collect();
     assert!(
-        names.iter().any(|n| n == "mcp__computer-b1__click"),
-        "tool stays advertised while control is unwired: {names:?}"
+        names.iter().any(|n| n == "mcp__computer-b1__computer_act"),
+        "the semantic tool stays advertised while control is unwired: {names:?}"
     );
 
     let ctx = TurnContext {
@@ -2171,8 +2175,8 @@ async fn surface_tool_without_control_is_fail_closed() {
             &ctx,
             &kumo_proto::ToolCallDto {
                 id: "c1".into(),
-                name: "mcp__computer-b1__click".into(),
-                arguments: json!({}),
+                name: "mcp__computer-b1__computer_act".into(),
+                arguments: json!({ "steps": [{ "verb": "click", "target": "s1:0" }] }),
             },
         )
         .await
@@ -2204,7 +2208,7 @@ async fn surface_tool_without_control_is_fail_closed() {
     let (output, is_error) = (outcome.text, outcome.is_error);
     assert!(is_error, "run_script must be refused: {output}");
     assert!(
-        output.contains("forbidden") || output.contains("not exposed for computer use"),
+        output.contains("forbidden") || output.contains("not exposed to the model surface"),
         "{output}"
     );
     assert!(calls.lock().unwrap().is_empty(), "still no provider call");
@@ -2236,8 +2240,8 @@ async fn unwired_and_browser_mode_refusals_precede_any_approval_prompt() {
                 &ctx,
                 &kumo_proto::ToolCallDto {
                     id: "c1".into(),
-                    name: "mcp__computer-b1__click".into(),
-                    arguments: json!({}),
+                    name: "mcp__computer-b1__computer_act".into(),
+                    arguments: json!({ "steps": [{ "verb": "click", "target": "s1:0" }] }),
                 },
             )
             .await
@@ -2306,12 +2310,20 @@ async fn dry_run_refuses_a_mutation_without_asking_the_user() {
             mode: ComputerMode::Computer,
             permission_level: ComputerPermissionLevel::AskAll,
             mcp_servers: vec!["computer-b1".to_string()],
-            flight: Some(kumo_proto::ComputerFlightConfig { dry_run }),
+            flight: Some(kumo_proto::ComputerFlightConfig {
+                dry_run,
+                ..Default::default()
+            }),
             ..Default::default()
         };
         bot
     };
-    async fn call(agent: AgentLoop, bot: BotProfile, tool: &str) -> (String, bool) {
+    async fn call(
+        agent: AgentLoop,
+        bot: BotProfile,
+        tool: &str,
+        args: serde_json::Value,
+    ) -> (String, bool) {
         let ctx = TurnContext {
             bot_id: bot.id.clone(),
             bot,
@@ -2326,7 +2338,7 @@ async fn dry_run_refuses_a_mutation_without_asking_the_user() {
                 &kumo_proto::ToolCallDto {
                     id: "c1".into(),
                     name: format!("mcp__computer-b1__{tool}"),
-                    arguments: json!({}),
+                    arguments: args,
                 },
             )
             .await
@@ -2335,13 +2347,18 @@ async fn dry_run_refuses_a_mutation_without_asking_the_user() {
     }
 
     // (a) The mutation is refused before any prompt: the user is never asked.
+    // v2's mutating call is the semantic batch (`computer_act`); a driver
+    // verb would be refused earlier, at the model-surface gate, and would
+    // prove nothing about the flight axis.
+    let click = json!({ "steps": [{ "verb": "click", "target": "s1:0" }] });
     let (output, is_error) = call(
         env.agent.clone(),
         bot(true),
-        "click",
+        "computer_act",
+        click.clone(),
     )
     .await;
-    assert!(is_error, "a dry-run click is refused: {output}");
+    assert!(is_error, "a dry-run mutation is refused: {output}");
     assert!(
         output.contains(super::computer_gate::DRY_RUN_REFUSAL),
         "the model reads the plan-only reason: {output}"
@@ -2360,7 +2377,8 @@ async fn dry_run_refuses_a_mutation_without_asking_the_user() {
     let (output, is_error) = call(
         env.agent.clone(),
         bot(true),
-        "list_windows",
+        "computer_find",
+        json!({ "target": "Ara" }),
     )
     .await;
     assert!(
@@ -2369,7 +2387,7 @@ async fn dry_run_refuses_a_mutation_without_asking_the_user() {
     );
     assert_eq!(
         calls.lock().unwrap().as_slice(),
-        ["mcp__computer-b1__list_windows".to_string()],
+        ["mcp__computer-b1__computer_find".to_string()],
         "the read reached the driver exactly once"
     );
     assert!(
@@ -2378,12 +2396,12 @@ async fn dry_run_refuses_a_mutation_without_asking_the_user() {
     );
 
     // (c) dry-run off: the same mutation goes back to the ordinary path —
-    // `Open` asks nobody, so the click reaches the driver exactly as before
+    // `Open` asks nobody, so the batch reaches the driver exactly as before
     // this field existed, and the dry-run text is gone.
     let mut open_bot = bot(false);
     open_bot.computer.permission_level = ComputerPermissionLevel::Open;
     calls.lock().unwrap().clear();
-    let (output, _is_error) = call(env.agent.clone(), open_bot, "click").await;
+    let (output, _is_error) = call(env.agent.clone(), open_bot, "computer_act", click).await;
     assert!(
         !output.contains(super::computer_gate::DRY_RUN_REFUSAL),
         "flight dry_run=false must not refuse: {output}"
@@ -2393,8 +2411,8 @@ async fn dry_run_refuses_a_mutation_without_asking_the_user() {
             .lock()
             .unwrap()
             .iter()
-            .any(|name| name == "mcp__computer-b1__click"),
-        "dry-run off: the click reaches the driver as before: {:?}",
+            .any(|name| name == "mcp__computer-b1__computer_act"),
+        "dry-run off: the batch reaches the driver as before: {:?}",
         calls.lock().unwrap()
     );
 }
@@ -4168,11 +4186,9 @@ async fn computer_lifecycle_activates_on_tool_and_finishes_after_turn_releases_a
         .register_provider(&env.bot_id, Arc::new(DoneProvider));
 
     // Native computer tool call triggers activate_computer_session. The
-    // name must be one the model surface really exposes: a withheld
-    // driver-internal tool (`get_screen_size`) is refused by the
-    // surface gate before this arm ever runs, so it cannot prove
-    // activation (pinned by
-    // `withheld_driver_tool_is_refused_and_never_activates_the_computer_session`).
+    // name must be one the model surface really exposes: v2 hands the model
+    // the four semantic tools and withholds every driver verb, so `computer_find`
+    // (a read synthetic) is the call that proves activation.
     let ctx = TurnContext {
         bot_id: updated.id.clone(),
         bot: updated,
@@ -4181,7 +4197,7 @@ async fn computer_lifecycle_activates_on_tool_and_finishes_after_turn_releases_a
         cancel: CancelToken::default(),
         route_switches: Arc::new(Mutex::new(0)),
     };
-    let visible_tool = "mcp__computer-b1__get_window_state";
+    let visible_tool = "mcp__computer-b1__computer_find";
     let _ = env
         .agent
         .execute_single_tool(

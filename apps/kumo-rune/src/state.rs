@@ -89,6 +89,12 @@ pub struct RunePrefs {
     pub avatar_gaze_enabled: bool,      // default true
     pub chat_stick_bottom: bool,        // default true
     pub send_shortcut_ctrl_enter: bool, // default false (Enter sends)
+    /// Which version of the computer privacy sheet the user has already
+    /// been shown once (`privacy::SHEET_VERSION`). 0 = never shown, so
+    /// every prefs file written before this field existed parses and
+    /// still counts as "not shown yet". This is a device-local UI fact,
+    /// not a contract: no proto type carries it.
+    pub privacy_ack_version: u8, // default 0
 }
 
 impl Default for RunePrefs {
@@ -99,6 +105,7 @@ impl Default for RunePrefs {
             avatar_gaze_enabled: true,
             chat_stick_bottom: true,
             send_shortcut_ctrl_enter: false,
+            privacy_ack_version: 0,
         }
     }
 }
@@ -417,6 +424,10 @@ pub struct AppState {
     pub rune_prefs_loaded: bool,
     rune_prefs_path: Option<PathBuf>,
     rune_prefs_saved: Option<RunePrefsSnapshot>,
+    /// Computer privacy/egress sheet (privacy.rs), opened from the chat
+    /// header pill and shown once per `privacy::SHEET_VERSION`; the ack
+    /// itself rides `RunePrefs::privacy_ack_version` in rune-prefs.json.
+    pub privacy_sheet_open: bool,
     /// Left-nav section of the Settings screen (default Görünüm).
     pub settings_section: SettingsSection,
     /// Narrow (<600pt) nav drawer: the section list collapses behind

@@ -395,12 +395,17 @@ fn header(s: &AppState, theme: &UiTheme, narrow: bool, safe_top: f32) -> El {
     }
     if narrow {
         // <600pt: the model pill leaves the bar; the bot pill
-        // (truncate), spacer and panel toggle keep the 48pt strip usable
-        // at 356pt. The toggle opens the panel as a drawer overlay.
-        bar = bar.child(el().grow(1.0)).child(panel_toggle);
+        // (truncate), the privacy pill, spacer and panel toggle keep the
+        // 48pt strip usable at 356pt. The toggle opens the panel as a
+        // drawer overlay.
+        bar = bar
+            .child(crate::privacy::header_pill(s, theme, narrow))
+            .child(el().grow(1.0))
+            .child(panel_toggle);
     } else {
         bar = bar
             .child(el().grow(1.0))
+            .child(crate::privacy::header_pill(s, theme, narrow))
             .child(model_pill)
             .child(panel_toggle);
     }

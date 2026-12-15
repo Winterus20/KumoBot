@@ -5,10 +5,11 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use kumo_proto::{
     computer_surface_allowed, computer_surface_forbidden_tool, is_model_hidden_computer_tool,
-    is_model_visible_computer_tool, ComputerConfig, McpServerConfig, McpServerStatus,
-    McpServerSummary, McpToolInfo, MCP_NONASCII_SEGMENT_MARKER,
+    is_model_visible_computer_tool, is_model_visible_computer_tool_for_flight, ComputerConfig,
+    ComputerFlightConfig, McpServerConfig, McpServerStatus, McpServerSummary, McpToolInfo,
+    MCP_NONASCII_SEGMENT_MARKER,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
@@ -21,12 +22,15 @@ pub use kumo_proto::{format_mcp_tool_name, is_computer_surface_server};
 
 use kumo_provider::{ChatToolDef, ExternalToolProvider};
 
+use kumo_computer::{route_target, RouteTarget};
+
 use super::client::{call_output_from_result, McpClient};
 use super::computer_middleware::{
-    augment_browser_tool_schema, augment_computer_tool_schema, execute_computer_tool,
-    synthetic_batch_actions_mcp_info, synthetic_list_screens_mcp_info,
-    synthetic_scroll_into_view_mcp_info, synthetic_wait_for_change_mcp_info,
-    synthetic_wait_for_window_mcp_info, ComputerMiddlewareState, RawDriverInvoker,
+    augment_browser_tool_schema, augment_computer_tool_schema,
+    execute_computer_tool_with_route, filter_list_windows_result, is_error_result,
+    synthetic_computer_act_mcp_info, synthetic_computer_check_mcp_info,
+    synthetic_computer_find_mcp_info, synthetic_computer_say_mcp_info, window_class_and_title,
+    ComputerMiddlewareState, RawDriverInvoker, SemanticRoute,
 };
 use super::{McpError, McpResult};
 
@@ -120,13 +124,11 @@ impl McpRegistry {
                     .insert(fqn, (server_id.clone(), tool.name.clone()));
             }
             if server_id.starts_with("computer-") {
-                for synthetic in [
-                    "batch_actions",
-                    "wait_for_change",
-                    "scroll_into_view",
-                    "wait_for_window",
-                    "list_screens",
-                ] {
+                // KumoBot-synthesized semantic tools only: the model surface
+                // is the four proto names (the pre-v2 synthetics such as
+                // `batch_actions` are engine-internal now and route through
+                // the dispatch arms, never through the index).
+                for synthetic in kumo_proto::COMPUTER_SYNTHETIC_TOOLS {
                     let fqn = format_mcp_tool_name(server_id, synthetic);
                     self.tool_index
                         .insert(fqn, (server_id.clone(), synthetic.to_string()));
@@ -145,6 +147,12 @@ pub struct McpManager {
         Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<ComputerMiddlewareState>>>>>,
     computer_holder_guard: Arc<std::sync::RwLock<Option<ComputerHolderGuard>>>,
     computer_caption_sink: Arc<std::sync::RwLock<Option<ComputerCaptionSink>>>,
+    // Per-bot flight config (`kumod` writes it whenever a bot's computer
+    // config is read or updated): the advertise path needs it to withhold
+    // `computer_act` under Guide flight. A bot without an entry keeps the
+    // flight-less verdict (`is_model_visible_computer_tool`), which is exactly
+    // the pre-flight behaviour.
+    computer_flight: Arc<std::sync::RwLock<HashMap<String, ComputerFlightConfig>>>,
     // Idle-clone lifecycle state (see `manager/idle.rs`): a setter override
     // for the eviction timeout, one spawn lock per server id, the lazily
     // started reaper handle aborted by `shutdown_all`, a counter of calls
@@ -184,6 +192,7 @@ impl McpManager {
             computer_middleware: Arc::new(std::sync::Mutex::new(HashMap::new())),
             computer_holder_guard: Arc::new(std::sync::RwLock::new(None)),
             computer_caption_sink: Arc::new(std::sync::RwLock::new(None)),
+            computer_flight: Arc::new(std::sync::RwLock::new(HashMap::new())),
             clone_idle_timeout_override: Arc::new(std::sync::RwLock::new(None)),
             clone_spawn_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             clone_idle_reaper: Arc::new(std::sync::Mutex::new(None)),
@@ -207,6 +216,41 @@ impl McpManager {
         if let Ok(mut slot) = self.computer_caption_sink.write() {
             *slot = Some(sink);
         }
+    }
+
+    /// Publish one bot's flight config so the advertise path can apply the
+    /// Guide rule (`computer_act` withheld) to that bot's `computer-` server.
+    ///
+    /// `kumod` calls this whenever it reads or updates the bot's computer
+    /// config; `None` clears the entry and returns the advertise verdict to
+    /// the flight-less `is_model_visible_computer_tool` rule. Callers key by
+    /// the bot id the driver's isolated home already carries
+    /// (`CUA_DRIVER_RS_HOME`), so no extra wiring is needed on the call path.
+    pub fn set_bot_computer_flight(&self, bot_id: &str, flight: Option<ComputerFlightConfig>) {
+        if let Ok(mut map) = self.computer_flight.write() {
+            let bot_id = bot_id.trim();
+            if bot_id.is_empty() {
+                return;
+            }
+            match flight {
+                Some(flight) => {
+                    map.insert(bot_id.to_string(), flight);
+                }
+                None => {
+                    map.remove(bot_id);
+                }
+            }
+        }
+    }
+
+    /// The flight config known for the bot behind this `computer-` server, if
+    /// any (`None` = not known, not "Drive").
+    fn flight_for_driver_config(&self, config: &McpServerConfig) -> Option<ComputerFlightConfig> {
+        let bot_id = bot_id_from_driver_config(config)?;
+        self.computer_flight
+            .read()
+            .ok()
+            .and_then(|map| map.get(&bot_id).copied())
     }
 
     fn clear_computer_middleware(&self, server_id: &str) {
@@ -517,6 +561,20 @@ impl McpManager {
     }
 
     /// Return all connected MCP tools formatted as provider `ChatToolDef` schemas.
+    ///
+    /// A `computer-` server advertises **only the model-visible surface**:
+    /// the four proto semantic tools
+    /// ([`kumo_proto::COMPUTER_SEMANTIC_TOOLS`]) as synthetics, and no driver
+    /// verb (every one of them is withheld by
+    /// [`kumo_proto::MODEL_HIDDEN_COMPUTER_TOOLS`]). The verdict is the
+    /// flight-aware one ([`is_model_visible_computer_tool_for_flight`]) when
+    /// the bot's flight config is known ([`Self::set_bot_computer_flight`]),
+    /// otherwise the flight-less [`is_model_visible_computer_tool`] — so a
+    /// Guide flight never advertises `computer_act`.
+    ///
+    /// `browser-` (Playwright clone) and general servers are unchanged: every
+    /// connected tool is advertised, with the approval claim added on a
+    /// browser action.
     pub async fn list_tool_defs(&self) -> Vec<ChatToolDef> {
         let reg = self.inner.read().await;
         let mut defs = Vec::new();
@@ -531,7 +589,24 @@ impl McpManager {
             // the model using this path could never learn the argument.
             let is_computer_surface = is_computer_surface_server(server_id);
             let is_computer_driver = server_id.starts_with("computer-");
+            let flight = if is_computer_driver {
+                self.flight_for_driver_config(&server.config)
+            } else {
+                None
+            };
             for tool in &server.tools {
+                if is_computer_driver
+                    && !is_model_visible_computer_tool_for_flight(
+                        server_id,
+                        &tool.name,
+                        flight.as_ref(),
+                    )
+                {
+                    // Withheld from the model surface: the driver still
+                    // advertises it and KumoBot's internal door still calls
+                    // it, but the model never sees it.
+                    continue;
+                }
                 let fqn = format_mcp_tool_name(server_id, &tool.name);
                 let mut input_schema = tool.input_schema.clone();
                 let desc_opt = if !is_computer_surface {
@@ -566,12 +641,19 @@ impl McpManager {
             }
             if is_computer_driver {
                 for info in [
-                    synthetic_batch_actions_mcp_info(server_id),
-                    synthetic_wait_for_change_mcp_info(server_id),
-                    synthetic_scroll_into_view_mcp_info(server_id),
-                    synthetic_wait_for_window_mcp_info(server_id),
-                    synthetic_list_screens_mcp_info(server_id),
+                    synthetic_computer_act_mcp_info(server_id),
+                    synthetic_computer_find_mcp_info(server_id),
+                    synthetic_computer_check_mcp_info(server_id),
+                    synthetic_computer_say_mcp_info(server_id),
                 ] {
+                    if !is_model_visible_computer_tool_for_flight(
+                        server_id,
+                        &info.name,
+                        flight.as_ref(),
+                    ) {
+                        // Guide flight withholds the mutating semantic tool.
+                        continue;
+                    }
                     let fqn = format_mcp_tool_name(server_id, &info.name);
                     let description = match &info.description {
                         Some(desc) if !desc.trim().is_empty() => {
@@ -725,16 +807,40 @@ impl McpManager {
     }
 
     /// Direct raw driver call for passive UI frame capture (`capture_frame`).
-    /// Enforces `computer_surface_gate`, but bypasses `ComputerMiddlewareState`
+    /// Enforces the **safety floor** ([`Self::computer_safety_refusal`]: no
+    /// code-exec name, no unverifiable name) but bypasses `ComputerMiddlewareState`
     /// so periodic preview frames never mutate agent snapshots or revisions.
+    ///
+    /// Deliberately *not* the model-visibility gate: this is KumoBot's own
+    /// passive capture (it calls `get_desktop_state`/`get_window_state`, both
+    /// withheld from the model surface), exactly like
+    /// [`Self::call_computer_internal_tool`]. The model cannot reach this
+    /// function: it takes a raw driver name plus a server id, never an exposed
+    /// tool name.
     pub async fn call_computer_frame_raw(
         &self,
         server_id: &str,
         tool_name: &str,
         args: Value,
     ) -> McpResult<crate::client::McpCallOutput> {
+        if !is_computer_surface_server(server_id) {
+            return Err(McpError::ToolExecution {
+                server_id: server_id.to_string(),
+                tool_name: tool_name.to_string(),
+                message: format!(
+                    "passive frame capture is only available on a computer-surface server \
+                     (got '{server_id}')"
+                ),
+            });
+        }
         let fqn = format_mcp_tool_name(server_id, tool_name);
-        Self::computer_surface_gate(server_id, tool_name, &fqn)?;
+        if let Some(message) = Self::computer_safety_refusal(tool_name, &fqn) {
+            return Err(McpError::ToolExecution {
+                server_id: server_id.to_string(),
+                tool_name: tool_name.to_string(),
+                message,
+            });
+        }
         let (client, _in_flight_guard) = {
             let reg = self.inner.read().await;
             let server = reg
@@ -788,6 +894,60 @@ impl McpManager {
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// The bot's reachable `browser-` (Playwright clone) server, if any.
+    ///
+    /// "Reachable" = enabled in the registry, connected and not dormant: a
+    /// routed call that cannot be answered would only pay a failed attempt
+    /// before falling back. When the bot id of the `computer-` server is
+    /// known, only that bot's own browser clone (id = `browser-<suffix of the
+    /// same bot id>`) may be selected — never another bot's browser.
+    async fn enabled_browser_server_for(&self, bot_id: Option<&str>) -> Option<String> {
+        let reg = self.inner.read().await;
+        let mut candidates: Vec<String> = reg
+            .servers
+            .values()
+            .filter(|server| {
+                server.config.enabled
+                    && server.status == McpServerStatus::Connected
+                    && !server.dormant
+                    && server.config.id.starts_with("browser-")
+            })
+            .filter(|server| match bot_id {
+                Some(bot_id) => {
+                    server.config.id == crate::browser_registration::browser_server_id(bot_id)
+                }
+                None => true,
+            })
+            .map(|server| server.config.id.clone())
+            .collect();
+        candidates.sort();
+        candidates.into_iter().next()
+    }
+
+    /// One sibling-server call for browser routing: `browser-` tools only, the
+    /// same safety floor as every other dispatch, and the in-flight guard of
+    /// an evictable clone held for the whole call.
+    async fn call_sibling_server_tool(
+        &self,
+        server_id: &str,
+        tool_name: &str,
+        args: Value,
+    ) -> McpResult<Value> {
+        if !server_id.starts_with("browser-") {
+            return Err(McpError::ToolExecution {
+                server_id: server_id.to_string(),
+                tool_name: tool_name.to_string(),
+                message: format!(
+                    "browser routing may only reach a `browser-` server (got '{server_id}')"
+                ),
+            });
+        }
+        let fqn = format_mcp_tool_name(server_id, tool_name);
+        Self::computer_surface_gate(server_id, tool_name, &fqn)?;
+        let (_, _, client, _, _in_flight_guard) = self.resolve_tool_client(&fqn).await?;
+        client.call_tool_raw(tool_name, args).await
     }
 
     /// Internal (non-model) driver call for KumoBot's own diagnostics — the
@@ -936,12 +1096,59 @@ impl McpManager {
                 .and_then(|s| s.clone());
             let mut invoker = McpClientInvoker {
                 client: &client,
+                manager: self,
                 bot_id: bot_id.as_deref(),
                 holder_guard: holder_guard.as_ref(),
                 caption_sink: caption_sink.as_ref(),
                 last_error: None,
             };
-            match execute_computer_tool(&mut mw, &mut invoker, &raw_name, args, false).await {
+            // Browser priority, decided BEFORE the desktop dispatch: only the
+            // two tools that act on one identified window are routable, and
+            // only when the bot really has a reachable `browser-` server and
+            // the target window is a browser.
+            let route = if is_browser_routable_semantic_tool(&raw_name) {
+                let browser_id = self.enabled_browser_server_for(bot_id.as_deref()).await;
+                match browser_id {
+                    Some(browser_id) => {
+                        let window = window_for_route(&mw, &args);                        match window {
+                            Some((pid, window_id)) => {
+                                let listed = invoker.invoke_raw("list_windows", json!({})).await;
+                                // One light enumeration: the class/title the
+                                // routing decision needs are not cached.
+                                mw.note_light_poll();
+                                listed.ok().and_then(|mut listed| {
+                                    filter_list_windows_result(&mut listed);
+                                    if is_error_result(&listed) {
+                                        return None;
+                                    }
+                                    window_class_and_title(&listed, pid, window_id)
+                                })
+                                .and_then(|(class_name, title)| {
+                                    match route_target(
+                                        class_name.as_deref(),
+                                        title.as_deref(),
+                                        Some(&browser_id),
+                                    ) {
+                                        RouteTarget::Browser { server_id } => {
+                                            Some(SemanticRoute::Browser { server_id })
+                                        }
+                                        RouteTarget::Desktop => None,
+                                    }
+                                })
+                            }
+                            None => None,
+                        }
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            match execute_computer_tool_with_route(
+                &mut mw, &mut invoker, &raw_name, args, false, route,
+            )
+            .await
+            {
                 Ok(result) => {
                     let is_error = result
                         .get("isError")
@@ -1071,8 +1278,25 @@ fn bot_id_from_driver_config(config: &McpServerConfig) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Whether `raw_tool` is one of the two semantic tools that can be routed to
+/// the bot's `browser-` server (both act on one identified window).
+fn is_browser_routable_semantic_tool(raw_tool: &str) -> bool {
+    raw_tool == "computer_find" || raw_tool == "computer_act"
+}
+
+/// The window one semantic call acts on, for the routing decision
+/// (`ComputerMiddlewareState::semantic_window`: the same rule the executors
+/// use).
+fn window_for_route(state: &ComputerMiddlewareState, args: &Value) -> Option<(u32, i64)> {
+    state.semantic_window(args)
+}
+
 struct McpClientInvoker<'a> {
     client: &'a McpClient,
+    /// The manager itself, for the browser-routing channel
+    /// ([`RawDriverInvoker::invoke_browser`]). `None` on paths that must not
+    /// reach a sibling server.
+    manager: &'a McpManager,
     bot_id: Option<&'a str>,
     holder_guard: Option<&'a ComputerHolderGuard>,
     caption_sink: Option<&'a ComputerCaptionSink>,
@@ -1090,6 +1314,22 @@ impl RawDriverInvoker for McpClientInvoker<'_> {
                 Err(msg)
             }
         }
+    }
+
+    /// Browser routing channel: the target `browser-` server answers
+    /// Playwright's own tool, and any failure comes back as a plain `Err`
+    /// string so the semantic executor falls back to the desktop path with a
+    /// note (a step is never silently dropped).
+    async fn invoke_browser(
+        &mut self,
+        server_id: &str,
+        tool_name: &str,
+        args: Value,
+    ) -> Result<Value, String> {
+        self.manager
+            .call_sibling_server_tool(server_id, tool_name, args)
+            .await
+            .map_err(|err| err.to_string())
     }
 
     fn check_takeover(&self, tool_name: &str) -> Option<String> {
@@ -1571,11 +1811,23 @@ rl.on("line", (line) => {
             "the refusal happens before the server is ever called"
         );
 
-        let clicked = manager
+        // A driver verb is withheld from the model surface now: the gate
+        // names the visibility cause instead of forwarding it.
+        let hidden = manager
             .call_tool("mcp__computer-ccddeeff__click", serde_json::json!({}))
             .await
-            .expect("allowlisted click passes the gate");
-        assert_eq!(clicked, "clicked");
+            .expect_err("a driver verb is withheld from the model surface");
+        assert!(hidden.to_string().contains("withheld"), "{hidden}");
+
+        // The semantic narration tool is on the model surface and answers.
+        let said = manager
+            .call_tool(
+                "mcp__computer-ccddeeff__computer_say",
+                serde_json::json!({ "text": "Kaydet düğmesine basıyorum" }),
+            )
+            .await
+            .expect("computer_say is model-visible");
+        assert!(said.contains("Kaydet düğmesine basıyorum"), "{said}");
         manager.shutdown_all().await;
     }
 
@@ -1629,12 +1881,16 @@ rl.on("line", (line) => {
         assert!(!output.is_error);
 
         // A model-visible tool keeps working on the model path (no regression
-        // from the mask).
-        let clicked = manager
-            .call_tool("mcp__computer-ccddeeff__click", serde_json::json!({}))
+        // from the mask): the semantic narration tool answers without any
+        // driver call.
+        let said = manager
+            .call_tool(
+                "mcp__computer-ccddeeff__computer_say",
+                serde_json::json!({ "text": "durum: hazır" }),
+            )
             .await
-            .expect("allowlisted click passes the gate");
-        assert!(clicked.contains("called:click"), "{clicked}");
+            .expect("computer_say passes the gate");
+        assert!(said.contains("durum: hazır"), "{said}");
         manager.shutdown_all().await;
     }
 
@@ -1679,53 +1935,55 @@ rl.on("line", (line) => {
     }
 
     #[tokio::test]
-    async fn native_tools_list_advertises_content_only_controls() {
+    async fn native_tools_list_advertises_only_the_four_semantic_tools() {
         // The native turn path hands the model `McpManager::list_tool_defs`
-        // (through `ExternalToolProvider::list_tools` → the bot tool
-        // collector). The driver stub advertises a bare
-        // `{"type": "object"}`, so every read-shaping param below proves the
-        // augmentation ran on THIS surface, not just on the relay payload.
+        // (through `ExternalToolProvider::list_tools` -> the bot tool
+        // collector). A `computer-` server exposes the four semantic tools and
+        // nothing else: the driver stub advertises `get_window_state` + `click`
+        // and both are withheld.
         let manager = McpManager::with_timeout(std::time::Duration::from_secs(5));
         manager
             .add_or_update_server(node_mock_with("computer-ccddeeff", GWS_MOCK_JS))
             .await;
 
         let defs = manager.list_tool_defs().await;
-        let fqn = format_mcp_tool_name("computer-ccddeeff", "get_window_state");
-        let def = defs
+        let names: Vec<String> = defs.iter().map(|def| def.name.clone()).collect();
+        let mut expected: Vec<String> = kumo_proto::COMPUTER_SEMANTIC_TOOLS
             .iter()
-            .find(|def| def.name == fqn)
-            .unwrap_or_else(|| panic!("{fqn} must be advertised"));
-
-        for key in ["content_only", "exclude_offscreen", "compact"] {
-            let prop = &def.input_schema["properties"][key];
-            assert_eq!(prop["type"], "boolean", "{key}: {prop}");
-            assert_eq!(prop["default"], false, "{key}: {prop}");
+            .map(|name| format_mcp_tool_name("computer-ccddeeff", name))
+            .collect();
+        expected.sort();
+        assert_eq!(
+            names, expected,
+            "exactly the four semantic tools are advertised"
+        );
+        assert_eq!(defs.len(), 4);
+        // No leaked driver tool: not the stub's own two, and not a withheld
+        // diagnostic name.
+        for leaked in ["get_window_state", "click", "get_screen_size", "health_report"] {
+            let fqn = format_mcp_tool_name("computer-ccddeeff", leaked);
             assert!(
-                prop["description"]
-                    .as_str()
-                    .is_some_and(|d| !d.trim().is_empty()),
-                "{key} must document itself: {prop}"
+                !defs.iter().any(|def| def.name == fqn),
+                "{fqn} must never reach the model surface"
             );
         }
 
-        let cap = &def.input_schema["properties"]["max_elements"];
-        assert_eq!(cap["type"], "integer", "{cap}");
-        assert_eq!(cap["minimum"], 1, "{cap}");
+        let act_fqn = format_mcp_tool_name("computer-ccddeeff", "computer_act");
+        let act = defs
+            .iter()
+            .find(|def| def.name == act_fqn)
+            .expect("computer_act advertised");
         assert_eq!(
-            cap["maximum"],
-            crate::computer_middleware::MAX_DRIVER_ELEMENTS,
-            "{cap}"
+            act.input_schema["properties"]["risk"]["enum"],
+            serde_json::json!(["low", "high"]),
+            "the mutating semantic tool carries the approval claim"
         );
-        assert_eq!(cap["default"], 250, "{cap}");
-
-        let desc = def.description.as_str();
+        assert_eq!(act.input_schema["properties"]["steps"]["maxItems"], 20);
         assert!(
-            desc.contains("bookmarks") && desc.contains("Chromium-family"),
-            "the advertised description must say content_only skips browser chrome: {desc}"
+            act.description.contains("[MCP:computer-ccddeeff]"),
+            "the description keeps the server attribution: {}",
+            act.description
         );
-        assert!(desc.contains("max_elements"), "{desc}");
-        assert!(desc.contains("compact"), "{desc}");
         manager.shutdown_all().await;
     }
 
@@ -1789,80 +2047,31 @@ rl.on("line", (line) => {
         manager.shutdown_all().await;
     }
 
-    #[tokio::test]
-    async fn computer_driver_claim_and_driver_params_survive_the_wider_gate() {
-        // Regression for the widened gate: a `computer-` server keeps its
-        // driver parameters AND now advertises the claim on its action tool
-        // (the read `get_window_state` takes none).
-        let manager = McpManager::with_timeout(std::time::Duration::from_secs(5));
-        manager
-            .add_or_update_server(node_mock_with("computer-eeff0011", GWS_MOCK_JS))
-            .await;
-
-        let defs = manager.list_tool_defs().await;
-        let click_fqn = format_mcp_tool_name("computer-eeff0011", "click");
-        let click = defs
-            .iter()
-            .find(|def| def.name == click_fqn)
-            .unwrap_or_else(|| panic!("{click_fqn} must be advertised"));
-        assert_eq!(
-            click.input_schema["properties"]["risk"]["enum"],
-            serde_json::json!(["low", "high"]),
-            "the driver action keeps its claim: {click:?}"
-        );
-        assert_eq!(
-            click.input_schema["properties"]["auto_scroll"]["type"],
-            "boolean",
-            "the widened gate must not lose the driver params: {click:?}"
-        );
-
-        let gws_fqn = format_mcp_tool_name("computer-eeff0011", "get_window_state");
-        let gws = defs
-            .iter()
-            .find(|def| def.name == gws_fqn)
-            .unwrap_or_else(|| panic!("{gws_fqn} must be advertised"));
-        assert_eq!(gws.input_schema["properties"]["content_only"]["type"], "boolean");
-        assert!(
-            gws.input_schema["properties"].get("risk").is_none(),
-            "a driver read must not advertise the claim: {gws:?}"
-        );
-        // The five synthetics still land on a `computer-` server only.
-        for synthetic in [
-            "batch_actions",
-            "wait_for_change",
-            "scroll_into_view",
-            "wait_for_window",
-            "list_screens",
-        ] {
-            let fqn = format_mcp_tool_name("computer-eeff0011", synthetic);
-            assert!(
-                defs.iter().any(|def| def.name == fqn),
-                "{synthetic} must stay advertised on a computer- server"
-            );
+    /// A `computer-` mock whose isolated-home env names `bot_ccddeeff`, so the
+    /// middleware/manager can attribute it to a bot (and therefore to a flight
+    /// config).
+    fn node_mock_for_bot(script: &str) -> McpServerConfig {
+        let mut config = node_mock_with("computer-ccddeeff", script);
+        let home = r"C:\home\computer\bot_ccddeeff\cua-driver-home";
+        for key in ["HOME", "USERPROFILE", "CUA_DRIVER_RS_HOME"] {
+            config.env.insert(key.to_string(), home.to_string());
         }
-        manager.shutdown_all().await;
+        config
     }
 
     #[tokio::test]
-    async fn computer_server_advertises_all_five_synthetics() {
-        // The mock driver advertises 4 raw tools; a `computer-` server adds
-        // the five KumoBot synthetics to both the advertised defs and the
-        // routing index (4 raw + batch_actions + wait_for_change +
-        // scroll_into_view + wait_for_window + list_screens = 9 defs).
+    async fn computer_server_advertises_and_routes_the_four_semantic_tools() {
+        // The mock driver advertises 4 raw tools; a `computer-` server adds the
+        // four semantic tools to both the advertised defs and the routing index
+        // (no driver verb is advertised, so 4 + 0 = 4 defs).
         let manager = McpManager::with_timeout(std::time::Duration::from_secs(5));
         manager
             .add_or_update_server(node_mock("computer-ccddeeff"))
             .await;
 
         let defs = manager.list_tool_defs().await;
-        assert_eq!(defs.len(), 9);
-        for synthetic in [
-            "batch_actions",
-            "wait_for_change",
-            "scroll_into_view",
-            "wait_for_window",
-            "list_screens",
-        ] {
+        assert_eq!(defs.len(), 4);
+        for synthetic in kumo_proto::COMPUTER_SYNTHETIC_TOOLS {
             let fqn = format_mcp_tool_name("computer-ccddeeff", synthetic);
             assert!(
                 defs.iter().any(|def| def.name == fqn),
@@ -1870,21 +2079,69 @@ rl.on("line", (line) => {
             );
         }
         let reg = manager.inner.read().await;
-        for synthetic in [
-            "batch_actions",
-            "wait_for_change",
-            "scroll_into_view",
-            "wait_for_window",
-            "list_screens",
-        ] {
+        for synthetic in kumo_proto::COMPUTER_SYNTHETIC_TOOLS {
             let fqn = format_mcp_tool_name("computer-ccddeeff", synthetic);
             assert_eq!(
                 reg.tool_index.get(&fqn),
                 Some(&("computer-ccddeeff".to_string(), synthetic.to_string())),
-                "{fqn} must route to the synthetic"
+                "{fqn} must route to the semantic tool"
             );
         }
+        // The pre-v2 synthetics are gone from both surfaces.
+        for retired in ["batch_actions", "wait_for_change", "list_screens"] {
+            let fqn = format_mcp_tool_name("computer-ccddeeff", retired);
+            assert!(!reg.tool_index.contains_key(&fqn), "{fqn} must not route");
+        }
         drop(reg);
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn guide_flight_withholds_computer_act_from_the_advertised_surface() {
+        // The advertise verdict is flight-aware: a Guide flight never shows the
+        // mutating semantic tool, while an unknown flight keeps the flight-less
+        // rule (all four).
+        let manager = McpManager::with_timeout(std::time::Duration::from_secs(5));
+        manager
+            .add_or_update_server(node_mock_for_bot(GWS_MOCK_JS))
+            .await;
+
+        let defs = manager.list_tool_defs().await;
+        assert_eq!(defs.len(), 4, "no flight known: the four tools");
+
+        manager.set_bot_computer_flight(
+            "bot_ccddeeff",
+            Some(kumo_proto::ComputerFlightConfig {
+                dry_run: false,
+                mode: kumo_proto::ComputerFlightMode::Guide,
+            }),
+        );
+        let defs = manager.list_tool_defs().await;
+        let act_fqn = format_mcp_tool_name("computer-ccddeeff", "computer_act");
+        assert_eq!(defs.len(), 3, "Guide withholds the mutating tool");
+        assert!(
+            !defs.iter().any(|def| def.name == act_fqn),
+            "computer_act must not be advertised under Guide: {:?}",
+            defs.iter().map(|def| &def.name).collect::<Vec<_>>()
+        );
+        for keep in ["computer_find", "computer_check", "computer_say"] {
+            let fqn = format_mcp_tool_name("computer-ccddeeff", keep);
+            assert!(defs.iter().any(|def| def.name == fqn), "{keep} stays");
+        }
+
+        // Clearing the flight restores the full surface.
+        manager.set_bot_computer_flight("bot_ccddeeff", None);
+        assert_eq!(manager.list_tool_defs().await.len(), 4);
+
+        // A Drive flight keeps the tool.
+        manager.set_bot_computer_flight(
+            "bot_ccddeeff",
+            Some(kumo_proto::ComputerFlightConfig {
+                dry_run: false,
+                mode: kumo_proto::ComputerFlightMode::Drive,
+            }),
+        );
+        assert_eq!(manager.list_tool_defs().await.len(), 4);
         manager.shutdown_all().await;
     }
 
@@ -1927,11 +2184,11 @@ rl.on("line", (line) => {
         assert!(
             McpManager::computer_surface_gate(
                 "computer-x",
-                "click",
-                &format_mcp_tool_name("computer-x", "click"),
+                "computer_act",
+                &format_mcp_tool_name("computer-x", "computer_act"),
             )
             .is_ok(),
-            "allowlisted ASCII driver tool passes"
+            "the mutating semantic tool passes the ASCII gate"
         );
 
         // General-purpose servers are untouched: unicode names stay legal

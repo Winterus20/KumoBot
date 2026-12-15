@@ -648,10 +648,14 @@ mod computer_tests {
                 threshold_pct: 90,
                 vault_key: "gemini_decision".to_string(),
             }),
-            // The flight (dry-run) axis is not surfaced in the UI yet; it
-            // must ride along untouched for the same reason the decision
-            // block does: a mode pick must never clear a safety opt-in.
-            flight: Some(kumo_proto::ComputerFlightConfig { dry_run: true }),
+            // The flight axis rides along untouched for the same reason the
+            // decision block does: a mode pick must never clear a safety
+            // opt-in. A legacy plan-only row (`dry_run: true`, no written
+            // mode) still reads as Deneme through `effective_mode`.
+            flight: Some(kumo_proto::ComputerFlightConfig {
+                dry_run: true,
+                ..Default::default()
+            }),
         }
     }
 

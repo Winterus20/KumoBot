@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use kumo_proto::{
-    AcpPreset, BotProfile, ComputerConfig, ComputerMode, ComputerPermissionLevel, McpServerConfig,
-    ProviderConfig, ProviderKind, ProviderModelInfo, ProviderTestResponse,
+    AcpPreset, BotProfile, ComputerConfig, ComputerFlightConfig, ComputerMode,
+    ComputerPermissionLevel, McpServerConfig, ProviderConfig, ProviderKind, ProviderModelInfo,
+    ProviderTestResponse,
 };
 use kumo_store::{Db, ExternalSessionRecord};
 use tokio::sync::{mpsc, Mutex as AsyncMutex, Semaphore};
@@ -245,6 +246,14 @@ struct PersistentAcp {
     /// that, because any signature mismatch routes to resume when the
     /// agent advertises it.
     permission_level: ComputerPermissionLevel,
+    /// Computer flight config captured in the same spawn-time
+    /// `AcpPermissionContext`. Like the level it cannot be refreshed
+    /// in-process (a `session/resume` carries only the new `mcpServers`),
+    /// so a flight change evicts this process instead of resuming it: a bot
+    /// switched to `Guide` must not keep passing `computer_act` through on
+    /// a process spawned under `Drive`, and a bot switched back must not
+    /// keep refusing it until the process happens to die.
+    flight: Option<ComputerFlightConfig>,
     /// Advertised agent capabilities from this process's `initialize`
     /// response. The manager (not the transport) keeps them so that
     /// `session/load`, `session/resume` and `session/close` are only
@@ -836,6 +845,10 @@ impl ExternalAgentManager {
             // equal level) during this turn, whose perm context was built
             // from this same profile.
             permission_level: bot.computer.permission_level,
+            // The flight config this client was spawned with, for the same
+            // reason as the level above: the guide refusal reads it from
+            // the spawn-time permission context.
+            flight: bot.computer.flight,
             initialize: initialize.clone(),
         };
         // A poisoned lock (a panic while a cache entry was held) must not
@@ -1124,6 +1137,11 @@ impl ExternalAgentManager {
                     // therefore gated on the cached level still matching
                     // (SEC-FIX-A); a change evicts to a fresh spawn.
                     permission_level: bot.computer.permission_level,
+                    // The flight config captured at spawn the same way (a
+                    // change evicts, see `PersistentAcp::flight`): the
+                    // guide refusal of a `computer_act` relay call reads
+                    // it from this context.
+                    flight: bot.computer.flight,
                     // The open-level auto-allow writes its durable audit row
                     // here; an unwritable row denies the action.
                     db: self.db.clone(),
@@ -1263,9 +1281,17 @@ impl ExternalAgentManager {
                     // the stale permission context in-process.
                     let same_permission_level = !needs_level_eviction
                         || cached.permission_level == bot.computer.permission_level;
+                    // The flight config is baked into the same spawn-time
+                    // context, so the same rule applies to it: a `Guide`
+                    // switch must evict (its `computer_act` refusal is
+                    // decided there) and so must a switch back to
+                    // `Drive`/`Background`/`DryRun`, or the process would
+                    // keep refusing after the user loosened the flight.
+                    let same_flight = cached.flight == bot.computer.flight;
                     if cached.computer_mcp_signature == computer_sig
                         && same_process_context
                         && same_permission_level
+                        && same_flight
                     {
                         resolved = Some((
                             cached.client.clone(),
@@ -1274,6 +1300,7 @@ impl ExternalAgentManager {
                         ));
                     } else if same_process_context
                         && same_permission_level
+                        && same_flight
                         && cached.initialize.supports_session_resume()
                     {
                         // Same process, new MCP surface: session/resume

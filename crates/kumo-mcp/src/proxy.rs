@@ -59,7 +59,7 @@ use async_trait::async_trait;
 use kumo_computer::engine::{ComputerEngineHandler, ComputerToolCall, ComputerToolResult};
 use kumo_computer::ipc::{read_nonce_file, IpcClient};
 use kumo_proto::{
-    computer_surface_forbidden_tool, is_computer_synthetic_read_tool, is_computer_synthetic_tool,
+    computer_surface_forbidden_tool, is_computer_semantic_mutation_tool, is_computer_synthetic_tool,
     is_model_hidden_computer_tool, is_model_surface_tool_allowed, is_model_visible_computer_tool,
     single_line_echo, McpServerConfig, COMPUTER_TOOL_ALLOWLIST, MCP_NONASCII_SEGMENT_MARKER,
 };
@@ -630,12 +630,12 @@ pub fn proxy_is_mutation_tool(server_id: &str, name: &str) -> bool {
     if !is_model_surface_tool_allowed(server_id, name) {
         return false;
     }
-    // Synthetics split by class (proto `COMPUTER_SYNTHETIC_READ_TOOLS`):
-    // a read synthetic (`wait_for_change`) is not a mutation and passes the
-    // holder gate like every other read; acting synthetics
-    // (`batch_actions`, `scroll_into_view`) are mutations.
+    // Synthetics: the proto class split is the single source
+    // (`is_computer_semantic_mutation_tool`). Only `computer_act` mutates the
+    // desktop; `computer_find`/`computer_check` read and `computer_say`
+    // narrates without touching it.
     if is_computer_synthetic_tool(name) {
-        return !is_computer_synthetic_read_tool(name);
+        return is_computer_semantic_mutation_tool(name);
     }
     let key = normalized_tool_key(name);
     COMPUTER_TOOL_ALLOWLIST[COMPUTER_READING_SECTION_LEN..]
@@ -1501,6 +1501,9 @@ mod tests {
 
     #[test]
     fn tools_list_filter_keeps_allowlist_and_removes_forbidden() {
+        // Driver verbs are all withheld from the model surface now, so the
+        // relay's filter drops every one of them (the semantic tools are
+        // appended by the augmentation, never by the filter).
         let filtered = filter_tools_list_response(&tools_list_fixture(), &server_id());
         let names: Vec<&str> = filtered["result"]["tools"]
             .as_array()
@@ -1508,11 +1511,14 @@ mod tests {
             .iter()
             .filter_map(|tool| tool.get("name").and_then(|n| n.as_str()))
             .collect();
-        // `get_screen_size` is a withheld operating tool: the driver still
-        // advertises it, the relay drops it from the model surface.
-        assert_eq!(names, vec!["click", "list_windows"]);
-        // Kept entries are verbatim (description/schema untouched).
-        assert_eq!(filtered["result"]["tools"][0]["description"], "click");
+        assert!(
+            names.is_empty(),
+            "every driver verb is masked: {names:?}"
+        );
+        // The forbidden code-exec names never survive either.
+        for forbidden in ["run_script", "evaluate_script", "browser_run_code_unsafe"] {
+            assert!(!names.contains(&forbidden), "{forbidden}");
+        }
     }
 
     #[test]
@@ -1564,63 +1570,42 @@ mod tests {
             .iter()
             .filter_map(|tool| tool.get("name").and_then(Value::as_str))
             .collect();
+        // A relayed `computer-` surface is exactly the four semantic tools:
+        // the driver verbs are masked and the pre-v2 synthetics are gone.
         assert_eq!(
             names,
-            vec![
-                "get_window_state",
-                "batch_actions",
-                "wait_for_change",
-                "scroll_into_view",
-                "wait_for_window",
-                "list_screens",
-            ]
+            kumo_proto::COMPUTER_SEMANTIC_TOOLS.to_vec(),
+            "the relay advertises the model surface only"
         );
-        let gws = tools
-            .iter()
-            .find(|tool| tool["name"] == "get_window_state")
-            .expect("get_window_state survives the relay pipeline");
-        assert!(gws["inputSchema"]["properties"]["content_only"].is_object());
-        assert_eq!(
-            gws["inputSchema"]["properties"]["content_only"]["type"],
-            "boolean"
-        );
-        assert_eq!(
-            gws["inputSchema"]["properties"]["content_only"]["default"],
-            false
-        );
-        // The other three read-shaping controls must ride the relayed
-        // payload too, with documented defaults, or an external agent plans
-        // the same overflowing read the native surface is told to avoid.
-        for key in ["exclude_offscreen", "compact"] {
-            let prop = &gws["inputSchema"]["properties"][key];
-            assert_eq!(prop["type"], "boolean", "{key}: {prop}");
-            assert_eq!(prop["default"], false, "{key}: {prop}");
-            assert!(
-                prop["description"]
-                    .as_str()
-                    .is_some_and(|d| !d.trim().is_empty()),
-                "{key} must document itself: {prop}"
-            );
+        for withheld in ["get_window_state", "run_script", "click"] {
+            assert!(!names.contains(&withheld), "{withheld} must be masked");
         }
-        let cap = &gws["inputSchema"]["properties"]["max_elements"];
-        assert_eq!(cap["type"], "integer", "{cap}");
-        assert_eq!(cap["minimum"], 1, "{cap}");
-        assert_eq!(cap["maximum"], 5000, "{cap}");
-        assert_eq!(cap["default"], 250, "{cap}");
-        assert!(
-            gws["description"]
-                .as_str()
-                .is_some_and(|d| d.contains("bookmarks") && d.contains("max_elements")),
-            "the relayed description must name chrome/bookmarks and the budget: {gws}"
-        );
-        // The synthetic batch tool carries the observe_screenshot option.
-        let batch = tools
+        let act = tools
             .iter()
-            .find(|tool| tool["name"] == "batch_actions")
-            .expect("batch_actions advertised");
-        let prop = &batch["inputSchema"]["properties"]["observe_screenshot"];
-        assert_eq!(prop["type"], "boolean");
-        assert_eq!(prop["default"], false);
+            .find(|tool| tool["name"] == "computer_act")
+            .expect("computer_act advertised");
+        let steps = &act["inputSchema"]["properties"]["steps"];
+        assert_eq!(steps["maxItems"], 20);
+        assert_eq!(
+            act["inputSchema"]["properties"]["risk"]["enum"],
+            json!(["low", "high"]),
+            "the relayed batch carries the approval claim the gate reads"
+        );
+        let find = tools
+            .iter()
+            .find(|tool| tool["name"] == "computer_find")
+            .expect("computer_find advertised");
+        assert_eq!(find["inputSchema"]["required"], json!(["target"]));
+        let say = tools
+            .iter()
+            .find(|tool| tool["name"] == "computer_say")
+            .expect("computer_say advertised");
+        assert!(
+            say["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("NEVER mutates")),
+            "{say}"
+        );
     }
 
     #[test]
@@ -1660,17 +1645,18 @@ mod tests {
             assert!(!refusal.contains('\n'), "one line: {refusal}");
             assert!(!proxy_tool_allowed(&id, hidden));
         }
-        // Allowlisted, model-visible ordinary tools pass.
-        for allowed in [
-            "click",
-            "get_window_state",
-            "type_text",
-            "list_windows",
-            "batch_actions",
-            "list_screens",
-        ] {
+        // Allowlisted, model-visible tools pass: the four semantic tools
+        // (driver verbs are withheld, see the mask loop above).
+        for allowed in kumo_proto::COMPUTER_SEMANTIC_TOOLS {
             assert_eq!(proxy_call_refusal(&id, allowed), None, "{allowed}");
             assert!(proxy_tool_allowed(&id, allowed));
+        }
+        // Pre-v2 synthetics are no longer part of the surface.
+        for retired in ["batch_actions", "scroll_into_view", "list_screens"] {
+            assert!(
+                proxy_call_refusal(&id, retired).is_some(),
+                "{retired} must be refused"
+            );
         }
         // The mask never touches `browser-` or general servers.
         assert_eq!(
@@ -1871,8 +1857,8 @@ mod tests {
             "kill_app",
             "set_window_frame",
             "clipboard_write",
-            // Synthetic Actions tool (proxy synthetic shortcut).
-            "scroll_into_view",
+            // The one mutating semantic tool.
+            "computer_act",
         ] {
             assert!(proxy_is_mutation_tool(&id, mutation), "{mutation}");
         }
@@ -1880,15 +1866,26 @@ mod tests {
         for read in &COMPUTER_TOOL_ALLOWLIST[..COMPUTER_READING_SECTION_LEN] {
             assert!(!proxy_is_mutation_tool(&id, read), "{read} must read-pass");
         }
-        // All computer- tools (including reads and synthetics) are blocked
-        // while the user holds control.
+        // The semantic reads/narration are not mutations either.
+        for non_mutation in ["computer_find", "computer_check", "computer_say"] {
+            assert!(
+                !proxy_is_mutation_tool(&id, non_mutation),
+                "{non_mutation} must not be classed as a mutation"
+            );
+        }
+        // All computer- tools (including reads and the semantic tools) are
+        // blocked while the user holds control.
         assert!(
-            holder_gate_refusal(&id, "wait_for_change", TakeoverHolderProbe::User).is_some(),
-            "wait_for_change is also blocked while the user holds control"
+            holder_gate_refusal(&id, "computer_find", TakeoverHolderProbe::User).is_some(),
+            "computer_find is also blocked while the user holds control"
         );
         assert!(
-            holder_gate_refusal(&id, "scroll_into_view", TakeoverHolderProbe::User).is_some(),
-            "scroll_into_view is refused while the user holds control"
+            holder_gate_refusal(&id, "computer_act", TakeoverHolderProbe::User).is_some(),
+            "computer_act is refused while the user holds control"
+        );
+        assert!(
+            holder_gate_refusal(&id, "computer_say", TakeoverHolderProbe::User).is_some(),
+            "computer_say is refused while the user holds control"
         );
         assert!(
             holder_gate_refusal(&id, "bring_to_front", TakeoverHolderProbe::User).is_some(),
@@ -1997,6 +1994,24 @@ mod tests {
         })
     }
 
+    /// A `computer_act` call carrying one coordinate click: enough for the
+    /// planner to reach the driver, so a holder/park verdict is what decides
+    /// the answer (an empty step list would be refused by the parser first).
+    fn act_call(id: u64) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "computer_act",
+                "arguments": {
+                    "window": { "pid": 7700, "window_id": 132144 },
+                    "steps": [{ "verb": "wait", "wait_ms": 0 }]
+                }
+            },
+        })
+    }
+
     fn result_text(response: &Value) -> &str {
         response["result"]["content"][0]["text"]
             .as_str()
@@ -2012,12 +2027,7 @@ mod tests {
             .with_takeover_park_timeout(Duration::from_millis(50));
 
         // Mutation, bring_to_front, and reads while the user holds: all refused, driver never started.
-        for tool in [
-            "click",
-            "bring_to_front",
-            "list_windows",
-            "get_window_state",
-        ] {
+        for tool in ["computer_act", "computer_find", "computer_check"] {
             let refused = handler.handle(&call_params(tool)).await.expect("answers");
             assert_eq!(refused["result"]["isError"], true, "{tool}");
             let text = result_text(&refused);
@@ -2038,10 +2048,7 @@ mod tests {
         let mut unpark_handler = ComputerProxyHandler::new(server_id(), None)
             .with_takeover_flag_source(home.clone(), HOLDER_BOT)
             .with_takeover_park_timeout(Duration::from_secs(2));
-        let after_clear = unpark_handler
-            .handle(&call_params("list_windows"))
-            .await
-            .expect("answers");
+        let after_clear = unpark_handler.handle(&act_call(12)).await.expect("answers");
         let text = result_text(&after_clear);
         assert!(text.contains("computer driver unavailable"), "{text}");
 
@@ -2068,10 +2075,7 @@ mod tests {
             .with_takeover_flag_source(home.clone(), HOLDER_BOT);
         // No flag file: bot holds, the mutation passes the holder gate and
         // fails only at the (unconfigured) driver.
-        let response = handler
-            .handle(&call_params("click"))
-            .await
-            .expect("answers");
+        let response = handler.handle(&act_call(13)).await.expect("answers");
         let text = result_text(&response);
         assert!(text.contains("computer driver unavailable"), "{text}");
         assert!(!text.contains("not executed"), "{text}");
@@ -2089,7 +2093,7 @@ mod tests {
             .with_takeover_flag_source(home.clone(), HOLDER_BOT)
             .with_takeover_park_timeout(Duration::from_millis(50));
 
-        for tool in ["type_text", "list_windows", "get_window_state"] {
+        for tool in ["computer_act", "computer_find", "computer_check"] {
             let refused = handler.handle(&call_params(tool)).await.expect("answers");
             assert_eq!(refused["result"]["isError"], true, "{tool}");
             let text = result_text(&refused);
@@ -2104,7 +2108,7 @@ mod tests {
         // No holder source wired at all is also Unknown, never a guess.
         let mut unwired = ComputerProxyHandler::new(server_id(), None);
         let refused = unwired
-            .handle(&call_params("click"))
+            .handle(&call_params("computer_act"))
             .await
             .expect("answers");
         let text = result_text(&refused);
@@ -2129,13 +2133,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn batch_actions_is_holder_gated_and_refuses_forbidden_steps_without_spawning() {
-        let home = holder_temp_home("batch");
+    async fn computer_act_is_holder_gated_and_refuses_non_verbs_without_spawning() {
+        let home = holder_temp_home("act");
         let id = server_id();
-        assert!(proxy_is_mutation_tool(&id, "batch_actions"));
-        assert_eq!(proxy_call_refusal(&id, "batch_actions"), None);
+        assert!(proxy_is_mutation_tool(&id, "computer_act"));
+        assert_eq!(proxy_call_refusal(&id, "computer_act"), None);
 
-        // User holding control refuses batch_actions before spawning
+        // User holding control refuses computer_act before spawning.
         write_takeover_flag_at(&home, HOLDER_BOT, now_unix_secs()).expect("flag");
         let mut held = ComputerProxyHandler::new(id.clone(), None)
             .with_takeover_flag_source(home.clone(), HOLDER_BOT);
@@ -2145,8 +2149,8 @@ mod tests {
                 "id": 10,
                 "method": "tools/call",
                 "params": {
-                    "name": "batch_actions",
-                    "arguments": { "steps": [{ "tool": "scroll", "args": { "direction": "down" } }] }
+                    "name": "computer_act",
+                    "arguments": { "steps": [{ "verb": "scroll", "direction": "down" }] }
                 }
             }))
             .await
@@ -2155,7 +2159,8 @@ mod tests {
         assert!(result_text(&refused).contains("user took control"));
         assert!(!held.driver_started());
 
-        // Even when Bot holds control, a forbidden step inside batch_actions is rejected without spawning
+        // Even when Bot holds control, a step that names a driver verb the
+        // typed planner does not know is refused before any spawn.
         clear_takeover_flag(&home, HOLDER_BOT).expect("clear");
         let mut handler =
             ComputerProxyHandler::new(id, None).with_takeover_flag_source(home.clone(), HOLDER_BOT);
@@ -2165,14 +2170,18 @@ mod tests {
                 "id": 11,
                 "method": "tools/call",
                 "params": {
-                    "name": "batch_actions",
+                    "name": "computer_act",
                     "arguments": { "steps": [{ "tool": "run_script", "args": {} }] }
                 }
             }))
             .await
             .unwrap();
         assert_eq!(bad["result"]["isError"], true);
-        assert!(result_text(&bad).contains("not allowed in batch_actions"));
+        assert!(
+            result_text(&bad).contains("unknown_verb"),
+            "{}",
+            result_text(&bad)
+        );
         assert!(!handler.driver_started());
 
         let _ = std::fs::remove_dir_all(&home);

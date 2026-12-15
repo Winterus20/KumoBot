@@ -115,6 +115,16 @@ fn fold_label(s: &str) -> String {
         .to_lowercase()
 }
 
+/// The window an instant command may act on: the `(pid, window_id)` the last
+/// observation bound. A zero id is not a window, so it is refused here the same
+/// way the driver would.
+fn bound_window_target(observation: &ObservationRecord) -> Option<(u32, i64)> {
+    match (observation.pid, observation.window_id) {
+        (Some(pid), Some(window_id)) if pid != 0 && window_id != 0 => Some((pid, window_id)),
+        _ => None,
+    }
+}
+
 fn token_is_current(observation: &ObservationRecord, token: &str) -> bool {
     let Some((snapshot, _)) = token.rsplit_once(':') else {
         return true;
@@ -287,40 +297,90 @@ impl AgentLoop {
             other => (other, false, Instant::now()),
         };
 
+        // Every instant command targets the window the last observation bound,
+        // exactly like a `computer_act` step: a scroll, hotkey or click without
+        // `pid`/`window_id` could land in whatever window happened to have
+        // focus (the Phase-0 `scroll` gap). With no bound window there is no
+        // honest target, so the command fails with the stable
+        // `need_target_window` code instead of letting the driver answer
+        // "Missing required integer field pid".
+        let observation = control.observation(&ctx.bot_id);
+        let window = observation.as_ref().and_then(bound_window_target);
+        let Some((pid, window_id)) = window else {
+            let reply = build_reply(
+                &resolved_cmd,
+                repeated,
+                true,
+                "need_target_window: no target window is bound yet; read the screen first \
+                 (a window read or computer_find) so the command knows which window it acts on",
+            );
+            let kind = command_kind(&resolved_cmd);
+            tracing::debug!(
+                bot_id = %ctx.bot_id,
+                turn_id = %ctx.turn_id,
+                kind,
+                "instant command needs a bound target window"
+            );
+            return Ok(FastStep::Acted {
+                reply,
+                is_error: true,
+                kind,
+            });
+        };
+
         let call_id = format!("{FAST_CALL_PREFIX}{}", uuid::Uuid::new_v4().simple());
+        // The instant command executes the model-facing semantic tool, not a
+        // driver verb: v2 withholds every driver name from the model surface,
+        // and the surface gate refuses one before it can dispatch. One typed
+        // step plus the observed window target is exactly what `computer_act`
+        // carries, so the fast path keeps using the same gate, policy, audit
+        // and post-read as the model's own batch.
         let tool_call = match &resolved_cmd {
             InstantCommand::Scroll { direction, repeat } => ToolCallDto {
                 id: call_id,
-                name: format_mcp_tool_name(&server, "scroll"),
+                name: format_mcp_tool_name(&server, "computer_act"),
                 arguments: json!({
-                    "direction": match direction {
-                        ScrollDir::Up => "up",
-                        ScrollDir::Down => "down",
-                    },
-                    "repeat": repeat,
+                    "steps": [{
+                        "verb": "scroll",
+                        "direction": match direction {
+                            ScrollDir::Up => "up",
+                            ScrollDir::Down => "down",
+                        },
+                        "repeat": repeat,
+                    }],
+                    "pid": pid,
+                    "window_id": window_id,
                 }),
             },
             InstantCommand::TabSwitch { next } => ToolCallDto {
                 id: call_id,
-                name: format_mcp_tool_name(&server, "hotkey"),
+                name: format_mcp_tool_name(&server, "computer_act"),
                 arguments: json!({
-                    "keys": if *next {
-                        vec!["ctrl", "tab"]
-                    } else {
-                        vec!["ctrl", "shift", "tab"]
-                    }
+                    "steps": [{
+                        "verb": "hotkey",
+                        "keys": if *next { "ctrl+tab" } else { "ctrl+shift+tab" },
+                    }],
+                    "pid": pid,
+                    "window_id": window_id,
                 }),
             },
             InstantCommand::PressKey { key } => ToolCallDto {
                 id: call_id,
-                name: format_mcp_tool_name(&server, "press_key"),
-                arguments: json!({ "key": key }),
+                name: format_mcp_tool_name(&server, "computer_act"),
+                arguments: json!({
+                    "steps": [{ "verb": "press_key", "keys": key }],
+                    "pid": pid,
+                    "window_id": window_id,
+                }),
             },
             InstantCommand::ClickExact { label } => {
                 if control.needs_fresh_read(&ctx.bot_id) {
                     return Ok(FastStep::NotApplicable);
                 }
-                let Some(obs) = control.observation(&ctx.bot_id) else {
+                // Unreachable by the window check above (a window triple
+                // implies an observation), kept so the function has no panic
+                // path if that invariant ever changes.
+                let Some(obs) = observation else {
                     return Ok(FastStep::NotApplicable);
                 };
                 let Some(meta) = resolve_click_exact(&obs, label) else {
@@ -328,8 +388,12 @@ impl AgentLoop {
                 };
                 ToolCallDto {
                     id: call_id,
-                    name: format_mcp_tool_name(&server, "click"),
-                    arguments: json!({ "element_token": meta.element_token }),
+                    name: format_mcp_tool_name(&server, "computer_act"),
+                    arguments: json!({
+                        "steps": [{ "verb": "click", "target": meta.element_token }],
+                        "pid": pid,
+                        "window_id": window_id,
+                    }),
                 }
             }
             InstantCommand::Again => return Ok(FastStep::NotApplicable),
@@ -613,6 +677,8 @@ mod tests {
         let tools = Arc::new(FakeTools::new());
         agent.set_external_tools(tools.clone());
         agent.set_computer_control(Arc::new(FakeControl::new(Some(ObservationRecord {
+            pid: Some(42),
+            window_id: Some(1001),
             snapshot_id: Some("snap1".to_string()),
             elements: vec![
                 ElementMeta {
@@ -682,10 +748,13 @@ mod tests {
         assert_eq!(
             recorded_calls.len(),
             2,
-            "scroll mutation + automatic computer_gate post-read"
+            "semantic batch + automatic computer_gate post-read"
         );
-        assert_eq!(recorded_calls[0].0, "mcp__computer-win__scroll");
-        assert_eq!(recorded_calls[1].0, "mcp__computer-win__get_desktop_state");
+        assert_eq!(
+            recorded_calls[0].0, "mcp__computer-win__computer_act",
+            "the instant command rides the model-facing semantic tool"
+        );
+        assert_eq!(recorded_calls[1].0, "mcp__computer-win__get_window_state");
         let hooks = captured.lock().unwrap();
         assert_eq!(hooks.len(), 1);
         assert_eq!(hooks[0].0, bot.id);
@@ -696,11 +765,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn instant_scroll_carries_the_observed_window_target() {
+        // The instant path binds the window the last observation recorded:
+        // without `pid`/`window_id` the driver could scroll any focused
+        // window, which is the Phase-0 `scroll` gap.
+        let (agent, bot, tools, dir) =
+            build_test_loop(ProviderKind::Anthropic, ComputerMode::Computer, None).await;
+        let step = agent
+            .fast_step(&make_ctx(bot), "scroll down 2")
+            .await
+            .unwrap();
+        assert!(
+            matches!(step, FastStep::Acted { is_error: false, kind: "scroll", .. }),
+            "the scroll must act: {step:?}"
+        );
+
+        let calls = tools.calls.lock().unwrap();
+        let (name, args) = calls.first().expect("the driver must be called").clone();
+        assert_eq!(name, "mcp__computer-win__computer_act");
+        assert_eq!(
+            args.get("pid").and_then(serde_json::Value::as_u64),
+            Some(42),
+            "the observed pid rides along: {args}"
+        );
+        assert_eq!(
+            args.get("window_id").and_then(serde_json::Value::as_i64),
+            Some(1001),
+            "the observed window id rides along: {args}"
+        );
+        assert_eq!(
+            args.pointer("/steps/0/verb").and_then(serde_json::Value::as_str),
+            Some("scroll"),
+            "the command is one typed step: {args}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn instant_command_without_a_bound_window_fails_with_need_target_window() {
+        // No observation means no honest target. The fast step refuses with a
+        // stable code instead of letting the driver answer "Missing required
+        // integer field pid" — and the driver is never consulted.
+        let (agent, bot, tools, dir) =
+            build_test_loop(ProviderKind::Anthropic, ComputerMode::Computer, None).await;
+        agent.set_computer_control(Arc::new(FakeControl::new(None)));
+
+        let step = agent
+            .fast_step(&make_ctx(bot), "scroll down 2")
+            .await
+            .unwrap();
+        match step {
+            FastStep::Acted {
+                reply,
+                is_error,
+                kind,
+            } => {
+                assert!(is_error, "an unbound target is an honest failure: {reply}");
+                assert_eq!(kind, "scroll");
+                assert!(
+                    reply.contains("need_target_window"),
+                    "the stable code must be in the reply: {reply}"
+                );
+            }
+            FastStep::NotApplicable => panic!("the command must not fall through to the model"),
+        }
+        assert!(
+            tools.calls.lock().unwrap().is_empty(),
+            "no driver call may be attempted without a target window"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn fast_step_skips_on_dry_run_and_vm() {
         let (agent_dry, bot_dry, _, dir_dry) = build_test_loop(
             ProviderKind::Anthropic,
             ComputerMode::Computer,
-            Some(ComputerFlightConfig { dry_run: true }),
+            Some(ComputerFlightConfig {
+                dry_run: true,
+                ..Default::default()
+            }),
         )
         .await;
         assert_eq!(
@@ -775,7 +919,7 @@ mod tests {
                 .expect("line should deserialize as SixClocksEntry");
         assert_eq!(entry.bot_id, bot.id);
         assert_eq!(entry.turn_id.as_deref(), Some("turn_1"));
-        assert_eq!(entry.tool_name, "scroll");
+        assert_eq!(entry.tool_name, "computer_act");
         assert_eq!(
             entry.driver_wiring,
             kumo_computer::clocks::DriverWiring::InProcess

@@ -128,6 +128,12 @@ pub(super) fn rune_prefs_value(
         "approval_mode_auto".to_string(),
         Value::Bool(approval_mode_auto),
     );
+    // Which privacy sheet version the user was already shown once; a
+    // pre-field file simply lacks the key and parses to 0 ("never shown").
+    map.insert(
+        "privacy_ack_version".to_string(),
+        Value::from(prefs.privacy_ack_version),
+    );
     Value::Object(map)
 }
 
@@ -159,6 +165,13 @@ pub(super) fn parse_rune_prefs(raw: &str) -> Option<ParsedRunePrefs> {
                 "send_shortcut_ctrl_enter",
                 defaults.send_shortcut_ctrl_enter,
             ),
+            // A missing/mistyped key keeps the default (never shown): the
+            // ack can only come from a file this writer produced.
+            privacy_ack_version: map
+                .get("privacy_ack_version")
+                .and_then(|v| v.as_u64())
+                .map(|v| v.min(u64::from(u8::MAX)) as u8)
+                .unwrap_or(defaults.privacy_ack_version),
         },
         theme_pref: map
             .get("theme_pref")
@@ -297,6 +310,7 @@ impl AppState {
             rune_prefs_loaded: false,
             rune_prefs_path: None,
             rune_prefs_saved: None,
+            privacy_sheet_open: false,
             settings_section: SettingsSection::Appearance,
             settings_nav_open: false,
             settings_search_edit: TextEdit::default(),
@@ -813,6 +827,30 @@ impl AppState {
         self.persist_rune_prefs();
     }
 
+    /// Open the computer privacy/egress sheet. Opening it is also the
+    /// "shown once" fact: the ack version is written through the same
+    /// rune-prefs writer, so a later launch does not show it again. The
+    /// sheet is still reachable from the header pill at any time.
+    pub fn open_privacy_sheet(&mut self) {
+        self.privacy_sheet_open = true;
+        if self.rune_prefs.privacy_ack_version != crate::privacy::SHEET_VERSION {
+            self.rune_prefs.privacy_ack_version = crate::privacy::SHEET_VERSION;
+            self.persist_rune_prefs();
+        }
+    }
+
+    pub fn close_privacy_sheet(&mut self) {
+        self.privacy_sheet_open = false;
+    }
+
+    /// Whether this install was never shown the current privacy sheet.
+    /// The Bilgisayar section reads it on its first open (never at
+    /// startup): a live daemon in a headless scene would otherwise put
+    /// an overlay over the first measured frame.
+    pub fn privacy_ack_pending(&self) -> bool {
+        self.rune_prefs.privacy_ack_version < crate::privacy::SHEET_VERSION
+    }
+
     /// Rebuild the per-bot preview/time cache when the message tail
     /// fingerprint moved. Called from the poll tick (never from view):
     /// renders read O(1) entries instead of rescanning per bot.
@@ -985,6 +1023,7 @@ mod tests {
             avatar_gaze_enabled: false,
             chat_stick_bottom: false,
             send_shortcut_ctrl_enter: true,
+            privacy_ack_version: crate::privacy::SHEET_VERSION,
         }
     }
 
@@ -1006,6 +1045,57 @@ mod tests {
         assert_eq!(parsed.right_panel_width, Some(400.0));
         assert_eq!(parsed.sidebar_width, Some(300.0));
         assert_eq!(parsed.approval_mode_auto, Some(true));
+    }
+
+    #[test]
+    fn privacy_ack_rides_the_prefs_round_trip_and_old_files_still_parse() {
+        // The ack is written and read back: once per sheet version, and
+        // only from a file this writer produced.
+        let raw = rune_prefs_value(
+            &RunePrefs {
+                privacy_ack_version: crate::privacy::SHEET_VERSION,
+                ..RunePrefs::default()
+            },
+            ThemePref::System,
+            "",
+            344.0,
+            80.0,
+            false,
+        )
+        .to_string();
+        assert!(raw.contains("\"privacy_ack_version\":1"), "{raw}");
+        let parsed = parse_rune_prefs(&raw).expect("ack body parses");
+        assert_eq!(
+            parsed.prefs.privacy_ack_version,
+            crate::privacy::SHEET_VERSION
+        );
+        // A pre-field file (no key at all) parses to "never shown".
+        let old = parse_rune_prefs(r#"{"version":1,"chat_stick_bottom":true}"#)
+            .expect("pre-field body parses");
+        assert_eq!(old.prefs.privacy_ack_version, 0);
+        // A mistyped value keeps the default instead of inventing an ack.
+        let mistyped = parse_rune_prefs(r#"{"privacy_ack_version":"evet"}"#)
+            .expect("mistyped body parses");
+        assert_eq!(mistyped.prefs.privacy_ack_version, 0);
+    }
+
+    #[test]
+    fn opening_the_privacy_sheet_acks_it_once() {
+        let mut s = AppState::new();
+        assert!(s.privacy_ack_pending(), "a fresh install was shown nothing");
+        s.open_privacy_sheet();
+        assert!(s.privacy_sheet_open);
+        assert!(!s.privacy_ack_pending(), "opening is the shown-once fact");
+        s.close_privacy_sheet();
+        assert!(!s.privacy_sheet_open);
+        // Re-opening on demand does not disturb the ack.
+        s.open_privacy_sheet();
+        assert!(!s.privacy_ack_pending());
+        assert_eq!(
+            s.rune_prefs.privacy_ack_version,
+            crate::privacy::SHEET_VERSION,
+            "the ack names the sheet version that was shown"
+        );
     }
 
     #[test]

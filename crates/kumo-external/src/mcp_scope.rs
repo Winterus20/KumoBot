@@ -894,6 +894,71 @@ mod tests {
     }
 
     #[test]
+    fn relay_scoped_config_carries_the_driver_and_the_four_semantic_names() {
+        // The model surface on a `computer-` server is exactly the four
+        // semantic tools (`COMPUTER_SEMANTIC_TOOLS`); the proxy filters its
+        // `tools/list` to them. Scoping must keep the driver server (the relay
+        // is its only handover shape) and no semantic name may trip the
+        // forbidden/code-exec rule, which would drop the whole server the four
+        // live on.
+        for (index, name) in [
+            "computer_act",
+            "computer_find",
+            "computer_check",
+            "computer_say",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(
+                kumo_proto::COMPUTER_SEMANTIC_TOOLS.get(index),
+                Some(name),
+                "the semantic model surface changed"
+            );
+        }
+        assert_eq!(kumo_proto::COMPUTER_SEMANTIC_TOOLS.len(), 4);
+
+        let candidates = vec![config("alpha", true), driver_candidate()];
+        let discovered = [summary("computer-y", kumo_proto::COMPUTER_SEMANTIC_TOOLS)];
+        let cfg = computer(ComputerMode::Computer, &["computer-y"]);
+        let selected = scope_mcp_configs_for_external(
+            &cfg,
+            &candidates,
+            &discovered,
+            Some(&relay_target()),
+        );
+        assert_eq!(ids(&selected), vec!["alpha", "computer-y"]);
+        // The driver id is what the external pass-through attributes a relay
+        // call to, so the relay must carry it unchanged.
+        assert_eq!(selected[1].id, "computer-y");
+        assert!(is_computer_proxy_config(&selected[1]));
+
+        for tool in kumo_proto::COMPUTER_SEMANTIC_TOOLS {
+            assert!(
+                computer_surface_forbidden_tool(tool).is_none(),
+                "{tool} must not be a forbidden name"
+            );
+            assert!(
+                kumo_proto::is_model_visible_computer_tool("computer-y", tool),
+                "{tool} must stay model-visible"
+            );
+        }
+        assert_eq!(forbidden_tool_for_server(&discovered, "computer-y"), None);
+        assert_eq!(external_scope_drop(&discovered, "computer-y"), None);
+
+        // The relay-free scope hands the same four-tool server over when the
+        // candidate already is proxy-shaped (the Copilot arm's path).
+        let relayed =
+            kumo_mcp::proxy::proxy_config_for_driver(&relay_target(), &driver_candidate());
+        let selected = scope_mcp_configs_with_forbidden_tools(
+            &cfg,
+            &[config("alpha", true), relayed],
+            &discovered,
+        );
+        assert_eq!(ids(&selected), vec!["alpha", "computer-y"]);
+    }
+
+    #[test]
     fn relay_still_drops_an_unverified_driver() {
         // The unverified drop is unchanged by the relay: no observable
         // Connected tools/list at scope time means no handover at all.

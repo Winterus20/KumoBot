@@ -69,6 +69,18 @@ impl kumo_agent::ComputerSessionLifecycle for ServerComputerLifecycle {
                 warn!(bot_id = %bot_id, error = %err, "auto-start computer session failed");
                 return Err(err);
             }
+            // The decision layer is per bot and default-off: resolve the live
+            // row's own config here, at the point a computer turn starts, so
+            // enabling it takes effect on the next turn. A bot whose config is
+            // unusable keeps the network-free heuristic (see
+            // `computer_decider::backend_for`).
+            crate::computer_decider::install_for_bot(
+                &self.state.agent_loop,
+                &self.state.db,
+                &self.state.vault,
+                bot_id,
+            )
+            .await;
             Ok(())
         })
     }
@@ -262,6 +274,13 @@ pub async fn bootstrap_state(
     ));
     agent_loop.set_computer_control(shared_computer_control);
     agent_loop.set_six_clocks(Arc::clone(&clocks_sink));
+    // Decision-layer default (Computer Engine v2): the daemon starts with the
+    // network-free heuristic. Only a bot whose own `computer.decision` config
+    // is usable and whose Vault key exists swaps in the Decisions API backend,
+    // resolved when that bot's computer turn starts
+    // (`ServerComputerLifecycle::activate_computer_session`). This is the
+    // default-off rule in code: no usable config, no decision-model call.
+    agent_loop.set_decider(Some(Arc::new(kumo_computer::decider::LocalHeuristic)));
     {
         let external_for_instant = external_agents.clone();
         agent_loop.set_on_instant_action(Arc::new(move |bot_id, xml| {

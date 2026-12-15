@@ -440,6 +440,7 @@ impl AgentLoop {
                         super::computer_gate::computer_flight_denial(
                             ctx.bot.computer.flight.as_ref(),
                             raw_tool,
+                            &effective_args,
                         )
                     });
                     if let Some(denial) = flight_denial.or(preflight_denial) {

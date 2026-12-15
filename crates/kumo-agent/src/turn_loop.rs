@@ -2,7 +2,9 @@
 //! thought flushing.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use super::control::apply_route_overlay;
 use super::fast_intent::FastStep;
@@ -10,7 +12,8 @@ use super::support::{estimate_tokens, journal_step_index, tool_batch_signature, 
 use super::usage_meter::{MeterSource, TurnUsage};
 use super::{AgentError, AgentLoop, AgentResult, InterruptCause, TurnContext};
 use kumo_proto::{
-    frame_fingerprint, EventKind, HookDecision, HookPoint, MessageRole, ToolCallDto, TurnUsageDto,
+    frame_fingerprint, is_computer_semantic_mutation_tool, mcp_tool_segment_from_tool_name,
+    EventKind, HookDecision, HookPoint, MessageRole, ToolCallDto, TurnUsageDto,
 };
 use kumo_provider::{
     estimate_cost, is_external_provider, resolve_context_window, ChatMessage, ProviderRequest,
@@ -367,12 +370,82 @@ fn restore_hook_images(messages: &mut [ChatMessage], table: &HashMap<String, Too
     }
 }
 
-/// Character budget for the goal text handed to the shadow measurement arm.
+/// Hard budget for the sequential `step_done` pre-check.
+///
+/// It runs between a mutating batch and the next planner call, so it is pure
+/// added latency when it is slow: 200 ms is the ceiling after which the
+/// answer is treated as "not done" and the planner starts. The pre-check and
+/// the planner never overlap, so the prompt prefill is charged once.
+const STEP_DONE_BUDGET: Duration = Duration::from_millis(200);
+
+/// Character budget for the goal text handed to the pre-check.
 ///
 /// The goal is one datum for a cheap closed-set decision, not a second
 /// prompt: a pasted log or a long spec would inflate the request without
-/// making the choice easier. The cut is plain (no ellipsis marker), and the
-/// text itself is never logged — callers may report its length only.
+/// making the question easier. The cut is plain (no ellipsis marker), and
+/// the text itself is never logged — callers may report its length only.
+const STEP_DONE_GOAL_CHARS: usize = 400;
+
+/// Character budget for the screen digest the pre-check sees.
+const STEP_DONE_SCREEN_CHARS: usize = 1200;
+
+/// The one question the pre-check asks.
+const STEP_DONE_INSTRUCTIONS: &str =
+    "Has the user's goal been reached? Answer yes only when the screen state below proves \
+     it; answer no when anything the goal needs is still missing.";
+
+/// The reading tools a batch may run before its mutations.
+///
+/// A closed list on purpose: builtin readers plus the computer-surface read
+/// verdict. Anything else — an unknown MCP tool, a shell, a plugin, a
+/// write — counts as a mutation, so an unknowable call can never jump ahead
+/// of a write when the batch order is rearranged.
+fn is_read_only_tool(tool_call: &ToolCallDto) -> bool {
+    match kumo_proto::mcp_server_id_from_tool_name(&tool_call.name) {
+        Some(server) => {
+            (server.starts_with("computer-") || server.starts_with("browser-"))
+                && super::policy::is_computer_read_tool(server, &tool_call.name)
+        }
+        None => matches!(
+            tool_call.name.as_str(),
+            "fs_read" | "fs_glob" | "fs_grep" | "recall_history"
+        ),
+    }
+}
+
+/// Whether this call is the one mutating semantic tool (`computer_act`).
+fn is_semantic_mutation(tool_call: &ToolCallDto) -> bool {
+    mcp_tool_segment_from_tool_name(&tool_call.name)
+        .is_some_and(is_computer_semantic_mutation_tool)
+}
+
+/// A text digest of one observation for the `step_done` pre-check: element
+/// roles and names only.
+///
+/// Values never enter it — a field's value can be a secret as easily as a
+/// label — and the digest is bounded, so a deep tree cannot turn the cheap
+/// question into a second prompt.
+fn observation_digest(observation: &super::computer_gate::ObservationRecord) -> String {
+    let mut out = String::new();
+    if let (Some(pid), Some(window_id)) = (observation.pid, observation.window_id) {
+        out.push_str(&format!("window pid={pid} id={window_id}\n"));
+    }
+    if observation.elements.is_empty() {
+        out.push_str("(no elements in the last read)");
+    }
+    let mut written = out.chars().count();
+    for element in &observation.elements {
+        if written >= STEP_DONE_SCREEN_CHARS {
+            break;
+        }
+        let name = element.name.as_deref().unwrap_or("");
+        let line = format!("- {} {}\n", element.role, name);
+        written += line.chars().count();
+        out.push_str(&line);
+    }
+    out.chars().take(STEP_DONE_SCREEN_CHARS).collect()
+}
+
 impl AgentLoop {
     pub(crate) async fn execute_turn_loop(
         &self,
@@ -474,6 +547,10 @@ impl AgentLoop {
         // empty-completion guard below distinguishes a silent empty answer
         // from a legitimate tool-only turn.
         let mut turn_had_tool_call = false;
+        // Streaming retry lock: set immediately before the first tool execution
+        // of this turn and never cleared inside it. A retried request after a
+        // tool ran could duplicate side effects that are already in the world.
+        let any_tool_executed = Arc::new(AtomicBool::new(false));
         // Faz D §4.2 ephemeral side table: `tool_call_id -> image` for
         // this turn only. Dropped with the turn — never persisted, so
         // a later turn sees the text (and the post-state line) only.
@@ -543,6 +620,12 @@ impl AgentLoop {
                 if let FastStep::Acted { reply, kind, .. } =
                     self.fast_step(&ctx, initial_user_text).await?
                 {
+                    // The instant command really executed a tool: arm the
+                    // streaming retry lock even though this path closes the
+                    // turn immediately. `NotApplicable` (the ordinary model
+                    // turn) must never arm it, or a 429 on the first planner
+                    // call would lose its only retry.
+                    any_tool_executed.store(true, Ordering::SeqCst);
                     timing.add_tool_call(elapsed_ms(fast_started));
                     let assistant_msg = self
                         .inner
@@ -744,7 +827,9 @@ impl AgentLoop {
             // The timer wraps the provider round-trip (retries included) and stops
             // before the response is post-processed, so `model_ms` is model time.
             let model_started = Instant::now();
-            let streamed = self.stream_with_retry(&ctx, &provider, &req).await;
+            let streamed = self
+                .stream_with_retry(&ctx, &provider, &req, &any_tool_executed)
+                .await;
             timing.add_model_ms(elapsed_ms(model_started));
             let mut acc = streamed?;
 
@@ -973,51 +1058,9 @@ impl AgentLoop {
                     .await;
                     return Err(AgentError::LoopBroken(err_msg));
                 }
-                let assistant_msg = self.inner.db.append_message(assistant_new).await?;
-                let quota = self
-                    .inner
-                    .db
-                    .latest_quota_observation(&ctx.bot_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|obs| QuotaView::from(&obs));
-                let turn_end_payload = serde_json::json!({
-                    "bot_id": ctx.bot_id,
-                    "bot_id": ctx.bot.id,
-                    "turn_id": ctx.turn_id,
-                    "response_text": assistant_text,
-                    "assistant_message": assistant_msg,
-                    "usage": turn_usage_json(&turn_usage),
-                    "quota": quota.as_ref().map(|q| json!({
-                        "remaining_percentage": q.remaining_pct,
-                        "used": q.used,
-                        "size": q.size,
-                        "reset_at": q.reset_at,
-                        "is_unlimited": q.unlimited,
-                    })),
-                });
-                let _ = self
-                    .inner
-                    .plugin_manager
-                    .invoke_hook_pipeline(HookPoint::OnTurnEnd, turn_end_payload, |_p| async {
-                        Ok(HookDecision::Continue)
-                    })
+                return self
+                    .close_turn_with_text(&ctx, assistant_text, &turn_usage)
                     .await;
-
-                let _ = self.inner.memory.maybe_compact(&ctx.bot_id).await;
-
-                self.emit_persisted_event(
-                    Some(&ctx.bot_id),
-                    &EventKind::TurnCompleted {
-                        turn_id: ctx.turn_id.clone(),
-                        message: assistant_msg,
-                        usage: turn_completed_usage(&turn_usage),
-                    },
-                )
-                .await;
-
-                return Ok(assistant_text);
             }
 
             // A closing turn forbids tools. If the provider ignored that, the tool calls
@@ -1093,12 +1136,28 @@ impl AgentLoop {
                 return Err(AgentError::LoopBroken(err_msg));
             }
 
-            // Execute each tool call sequentially in this turn step.
-            let mut tool_results: Vec<NewMessage> = Vec::with_capacity(tool_calls.len());
+            // Execute the batch: reads first, then mutations, each call still
+            // strictly sequential.
+            //
+            // This is an ORDER change, not parallelism: one turn's mutable
+            // state (events, timing, the non-progress tracker, the image
+            // table) is not clone-safe for concurrent dispatch, so no two
+            // calls run at the same time and the results are stored back at
+            // their declared index. Reads simply go first: a read cannot
+            // depend on a write that has not run yet (the model issued the
+            // batch without seeing either result), so moving it earlier can
+            // only make the batch's observation fresher. Unknown tools count
+            // as mutations, so an unknowable call never jumps the queue.
+            let mut order: Vec<usize> = (0..tool_calls.len()).collect();
+            order.sort_by_key(|&index| u8::from(!is_read_only_tool(&tool_calls[index])));
+            let mut slots: Vec<Option<NewMessage>> =
+                (0..tool_calls.len()).map(|_| None).collect();
             let mut interrupted: Option<InterruptCause> = None;
-            // A computer-surface call is what makes this turn a computer turn,
-            // which is the condition the decision drive attempts on after its
-            for tc in &tool_calls {
+            // Set when a mutating semantic call actually ran (not refused):
+            // only that arms the `step_done` pre-check below.
+            let mut semantic_mutation_executed = false;
+            for &index in &order {
+                let tc = &tool_calls[index];
                 if ctx.cancel.is_cancelled() {
                     interrupted = Some(InterruptCause::Cancelled);
                     break;
@@ -1112,6 +1171,11 @@ impl AgentLoop {
                     },
                 )
                 .await;
+
+                // Arm the streaming retry lock immediately before this call
+                // executes: from here on a retried provider request could
+                // duplicate a side effect that is already in the world.
+                any_tool_executed.store(true, Ordering::SeqCst);
 
                 // Timed per dispatch: the approval gate runs inside this call,
                 // so approval waiting is included in `tool_ms` (the bench
@@ -1138,7 +1202,10 @@ impl AgentLoop {
                         // Only real outcomes count: a failure here is the
                         // tool's own report, and a success is progress.
                         non_progress.record(tc, is_error);
-                        tool_results.push(message);
+                        if !is_error && is_semantic_mutation(tc) {
+                            semantic_mutation_executed = true;
+                        }
+                        slots[index] = Some(message);
 
                         let preview: String = output.chars().take(280).collect();
                         self.emit_persisted_event(
@@ -1163,6 +1230,23 @@ impl AgentLoop {
                     }
                 }
             }
+
+            // Back into declaration order, with a stub for every call that
+            // never produced a real result. The stub text is the one
+            // `complete_tool_results` writes, so a reordered batch still
+            // yields exactly one row per declared `tool_call_id`.
+            let tool_results: Vec<NewMessage> = match &interrupted {
+                None => slots.into_iter().flatten().collect(),
+                Some(cause) => {
+                    let stubs =
+                        self.complete_tool_results(&ctx, &tool_calls, Vec::new(), Some(cause));
+                    slots
+                        .into_iter()
+                        .zip(stubs)
+                        .map(|(slot, stub)| slot.unwrap_or(stub))
+                        .collect()
+                }
+            };
 
             // One transaction: the assistant turn and every tool result (real or stub).
             // Any early exit above this point that skipped the write would leave an
@@ -1234,6 +1318,24 @@ impl AgentLoop {
                 return Err(AgentError::LoopBroken(err_msg));
             }
 
+            // Sequential `step_done` pre-check: after a batch that really
+            // executed the mutating semantic tool, and BEFORE the next
+            // planner call starts, one cheap predicate asks whether the user's
+            // goal has been reached. A confident "yes" closes the turn with a
+            // single persisted assistant message (no extra tool rows, no
+            // planner call); anything else — no decider, no goal, a timeout,
+            // an unavailable backend, a "no" — falls through to the normal
+            // loop. The two never run concurrently, so the planner's prefill
+            // is never paid twice.
+            if semantic_mutation_executed && !closing_turn {
+                if let Some(reply) = self
+                    .step_done_precheck(&ctx, initial_user_text, &turn_usage)
+                    .await?
+                {
+                    return Ok(reply);
+                }
+            }
+
             let _ = assistant_msg;
         }
 
@@ -1250,6 +1352,153 @@ impl AgentLoop {
         )
         .await;
         Err(AgentError::LoopBroken(err_msg))
+    }
+
+    /// One cheap "has the goal been reached?" predicate, asked **after** a
+    /// batch that executed the mutating semantic tool and **before** the next
+    /// planner call.
+    ///
+    /// Sequential on purpose: the planner and the pre-check never overlap, so
+    /// the prompt prefill is charged once. Three gates decide whether it runs
+    /// at all — a wired decider, a known goal (the turn's own request text),
+    /// and a live turn. A hard [`STEP_DONE_BUDGET`] bounds the question, and
+    /// every other outcome (timeout, unavailable backend, transport failure,
+    /// an answer below the backend's own threshold, or a plain "no") returns
+    /// `None`, which means "continue the normal loop". The arm can therefore
+    /// shorten a turn and never steer one: no plan, no tool call and no
+    /// approval decision is ever taken from it.
+    ///
+    /// On a confident "yes" the turn closes through
+    /// [`Self::close_turn_with_text`] — one persisted assistant message, no
+    /// extra tool rows — so the history stays structurally valid for the next
+    /// request.
+    async fn step_done_precheck(
+        &self,
+        ctx: &TurnContext,
+        goal: &str,
+        turn_usage: &TurnUsage,
+    ) -> AgentResult<Option<String>> {
+        let Some(decider) = self.decider() else {
+            return Ok(None);
+        };
+        let goal = goal.trim();
+        if goal.is_empty() || ctx.cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let screen = self
+            .computer_control()
+            .and_then(|control| control.observation(&ctx.bot_id))
+            .as_ref()
+            .map(observation_digest)
+            .unwrap_or_else(|| "(no observation recorded)".to_string());
+        let input = format!(
+            "goal: {}\ncurrent screen:\n{screen}",
+            clip_chars(goal, STEP_DONE_GOAL_CHARS)
+        );
+        let question = kumo_computer::decider::PredicateQuestion {
+            id: "step_done".to_string(),
+            instructions: STEP_DONE_INSTRUCTIONS.to_string(),
+            input,
+        };
+        // The confidence gate belongs to the backend (`DeciderBackend::threshold`):
+        // an answer below it comes back as `BelowThreshold`, never as `true`.
+        // Only a clean `Ok(true)` inside the budget closes the turn.
+        let reached =
+            match tokio::time::timeout(STEP_DONE_BUDGET, decider.predicate(&question)).await {
+                Ok(Ok(true)) => true,
+                Ok(Ok(false)) | Ok(Err(_)) | Err(_) => false,
+            };
+        if !reached {
+            return Ok(None);
+        }
+        tracing::debug!(
+            bot_id = %ctx.bot_id,
+            turn_id = %ctx.turn_id,
+            decider = decider.name(),
+            "step_done pre-check closed the turn"
+        );
+        // The reply names its own evidence — a decider said "yes" from the
+        // current screen, not the model — and echoes no screen text.
+        let reply = format!(
+            "Goal reached: the step_done pre-check answered yes from the current screen \
+             (decider: {}). No further action was taken.",
+            decider.name()
+        );
+        Ok(Some(
+            self.close_turn_with_text(ctx, reply, turn_usage).await?,
+        ))
+    }
+
+    /// Closes a turn with one persisted assistant message: store row, quota
+    /// snapshot, `on_turn_end` hook and the `TurnCompleted` event, exactly as a
+    /// model-authored final answer produces them — minus the model call.
+    ///
+    /// Shared by the no-tool-call path and the `step_done` pre-check so both
+    /// close a turn the same way (one assistant row, no extra tool rows).
+    async fn close_turn_with_text(
+        &self,
+        ctx: &TurnContext,
+        text: String,
+        turn_usage: &TurnUsage,
+    ) -> AgentResult<String> {
+        let assistant_msg = self
+            .inner
+            .db
+            .append_message(NewMessage {
+                id: None,
+                bot_id: ctx.bot_id.clone(),
+                role: MessageRole::Assistant,
+                content_text: text.clone(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                token_count: estimate_tokens(&text),
+                raw_artifact_path: None,
+            })
+            .await?;
+        let quota = self
+            .inner
+            .db
+            .latest_quota_observation(&ctx.bot_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|obs| QuotaView::from(&obs));
+        let turn_end_payload = serde_json::json!({
+            "bot_id": ctx.bot_id,
+            "bot_id": ctx.bot.id,
+            "turn_id": ctx.turn_id,
+            "response_text": text,
+            "assistant_message": assistant_msg,
+            "usage": turn_usage_json(turn_usage),
+            "quota": quota.as_ref().map(|q| json!({
+                "remaining_percentage": q.remaining_pct,
+                "used": q.used,
+                "size": q.size,
+                "reset_at": q.reset_at,
+                "is_unlimited": q.unlimited,
+            })),
+        });
+        let _ = self
+            .inner
+            .plugin_manager
+            .invoke_hook_pipeline(HookPoint::OnTurnEnd, turn_end_payload, |_p| async {
+                Ok(HookDecision::Continue)
+            })
+            .await;
+
+        let _ = self.inner.memory.maybe_compact(&ctx.bot_id).await;
+
+        self.emit_persisted_event(
+            Some(&ctx.bot_id),
+            &EventKind::TurnCompleted {
+                turn_id: ctx.turn_id.clone(),
+                message: assistant_msg,
+                usage: turn_completed_usage(turn_usage),
+            },
+        )
+        .await;
+
+        Ok(text)
     }
 
     /// Terminal errors the turn loop has already reported before returning:
@@ -1888,6 +2137,272 @@ pub(crate) mod tests {
                 .iter()
                 .any(|update| update.contains("type=\"loop_breaker\"")),
             "no loop break may be claimed: {queued:?}"
+        );
+    }
+
+    /// Answers the semantic batch and the gate's post-read with a plain text
+    /// payload: the gate's own classification stays `Unverified`, which is
+    /// enough for "the batch really executed".
+    struct SemanticTools;
+
+    #[async_trait::async_trait]
+    impl kumo_provider::ExternalToolProvider for SemanticTools {
+        async fn list_tools(&self) -> Vec<kumo_provider::ChatToolDef> {
+            Vec::new()
+        }
+
+        async fn call_tool(
+            &self,
+            _name: &str,
+            _arguments: serde_json::Value,
+        ) -> anyhow::Result<String> {
+            Ok("action executed".to_string())
+        }
+    }
+
+    /// A decider that always answers "the goal is reached".
+    struct AlwaysDone;
+
+    #[async_trait::async_trait]
+    impl kumo_computer::decider::DeciderBackend for AlwaysDone {
+        fn name(&self) -> &'static str {
+            "always_done"
+        }
+
+        async fn predicate(
+            &self,
+            _question: &kumo_computer::decider::PredicateQuestion,
+        ) -> Result<bool, kumo_computer::decider::DecisionFailure> {
+            Ok(true)
+        }
+
+        async fn choose(
+            &self,
+            _question: &kumo_computer::decider::ChoiceQuestion,
+        ) -> Result<String, kumo_computer::decider::DecisionFailure> {
+            Err(kumo_computer::decider::DecisionFailure::Unavailable)
+        }
+
+        async fn score(
+            &self,
+            _question: &kumo_computer::decider::ScoreQuestion,
+        ) -> Result<f32, kumo_computer::decider::DecisionFailure> {
+            Err(kumo_computer::decider::DecisionFailure::Unavailable)
+        }
+    }
+
+    /// First request: one `computer_act` call. Every later request: a
+    /// transient (retryable) 429.
+    struct ToolThenRateLimited {
+        calls: Arc<std::sync::Mutex<usize>>,
+    }
+
+    #[async_trait::async_trait]
+    impl kumo_provider::ModelProvider for ToolThenRateLimited {
+        fn kind(&self) -> kumo_proto::ProviderKind {
+            kumo_proto::ProviderKind::OpenAiCompat
+        }
+
+        fn name(&self) -> &str {
+            "tool_then_429"
+        }
+
+        async fn stream_chat(
+            &self,
+            _req: kumo_provider::ProviderRequest,
+            tx: tokio::sync::mpsc::Sender<kumo_provider::ProviderStreamChunk>,
+        ) -> kumo_provider::ProviderResult<()> {
+            let attempt = {
+                let mut calls = self.calls.lock().unwrap();
+                *calls += 1;
+                *calls
+            };
+            if attempt > 1 {
+                return Err(kumo_provider::ProviderError::RateLimited {
+                    status: 429,
+                    message: "slow down".into(),
+                    retry_after: None,
+                });
+            }
+            for chunk in kumo_provider::MockTurn::tool_call(
+                "c1",
+                "mcp__computer-p1__computer_act",
+                serde_json::json!({ "steps": [{ "verb": "click", "target": "snap:0" }] }),
+            )
+            .chunks
+            {
+                if tx.send(chunk).await.is_err() {
+                    return Err(kumo_provider::ProviderError::ChannelClosed);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// A turn context whose bot may drive the computer surface.
+    async fn computer_ctx(env: &LoopEnv, turn_id: &str) -> TurnContext {
+        let mut bot = env
+            .agent
+            .inner
+            .db
+            .get_bot(&env.bot_id)
+            .await
+            .expect("bot readable")
+            .expect("bot exists");
+        bot.computer = kumo_proto::ComputerConfig {
+            mode: kumo_proto::ComputerMode::Computer,
+            permission_level: kumo_proto::ComputerPermissionLevel::Open,
+            mcp_servers: vec!["computer-p1".to_string()],
+            ..Default::default()
+        };
+        TurnContext {
+            bot_id: env.bot_id.clone(),
+            bot,
+            turn_id: turn_id.to_string(),
+            delegation_depth: 0,
+            cancel: crate::CancelToken::default(),
+            route_switches: Arc::new(std::sync::Mutex::new(0)),
+        }
+    }
+
+    /// Wires the semantic surface: an answering provider plus the one shared
+    /// computer-control lock the gate consumes.
+    fn wire_semantic_surface(agent: &AgentLoop) {
+        agent.set_external_tools(Arc::new(SemanticTools));
+        agent.set_computer_control(Arc::new(crate::computer_gate::SharedComputerControl::new(
+            Arc::new(kumo_security::ComputerControl::new()),
+        )));
+    }
+
+    #[tokio::test]
+    async fn step_done_precheck_closes_the_turn_with_a_confident_decider() {
+        // One mutating semantic batch, then a decider that answers "reached":
+        // the turn must close with a persisted assistant message and never
+        // pay for a second planner call.
+        let env = LoopEnv::new("precheck_done", AgentConfig::default()).await;
+        wire_semantic_surface(&env.agent);
+        env.agent.set_decider(Some(Arc::new(AlwaysDone)));
+        let mock = Arc::new(kumo_provider::MockProvider::from_turns([
+            kumo_provider::MockTurn::tool_call(
+                "c1",
+                "mcp__computer-p1__computer_act",
+                serde_json::json!({ "steps": [{ "verb": "click", "target": "snap:0" }] }),
+            ),
+            kumo_provider::MockTurn::text("planner ran"),
+        ]));
+        env.agent.register_provider(&env.bot_id, mock.clone());
+
+        let ctx = computer_ctx(&env, "turn_precheck").await;
+        let reply = env
+            .agent
+            .execute_turn_loop(ctx, "add 2+2 in the calculator")
+            .await
+            .expect("the turn must close cleanly");
+        assert!(
+            reply.contains("step_done") && reply.contains("always_done"),
+            "the reply names its own evidence: {reply}"
+        );
+        assert_eq!(
+            mock.recorded_requests().len(),
+            1,
+            "only the tool-call request was paid for: the planner never ran again"
+        );
+
+        let messages = env.agent.inner.db.list_messages(&env.bot_id).await.unwrap();
+        let closing = messages
+            .iter()
+            .filter(|message| {
+                message.role == MessageRole::Assistant && message.tool_calls.is_empty()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            closing.len(),
+            1,
+            "exactly one plain assistant row: the pre-check's closing message"
+        );
+        assert!(closing[0].content_text.contains("step_done"));
+        let tool_declaring = messages
+            .iter()
+            .filter(|message| {
+                message.role == MessageRole::Assistant && !message.tool_calls.is_empty()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            tool_declaring.len(),
+            1,
+            "only the executed batch's own assistant row declares tool calls"
+        );
+    }
+
+    #[tokio::test]
+    async fn step_done_precheck_falls_through_without_a_decider() {
+        // Same turn, no decider wired: the pre-check must not run at all and
+        // the planner continues normally (the second scripted turn answers).
+        let env = LoopEnv::new("precheck_absent", AgentConfig::default()).await;
+        wire_semantic_surface(&env.agent);
+        let mock = Arc::new(kumo_provider::MockProvider::from_turns([
+            kumo_provider::MockTurn::tool_call(
+                "c1",
+                "mcp__computer-p1__computer_act",
+                serde_json::json!({ "steps": [{ "verb": "click", "target": "snap:0" }] }),
+            ),
+            kumo_provider::MockTurn::text("planner ran"),
+        ]));
+        env.agent.register_provider(&env.bot_id, mock.clone());
+
+        let ctx = computer_ctx(&env, "turn_precheck_absent").await;
+        let reply = env
+            .agent
+            .execute_turn_loop(ctx, "add 2+2 in the calculator")
+            .await
+            .expect("the turn must close cleanly");
+        assert_eq!(
+            reply, "planner ran",
+            "without a decider the ordinary loop answers the turn"
+        );
+        assert_eq!(
+            mock.recorded_requests().len(),
+            2,
+            "the planner really ran again (one tool call, one answer)"
+        );
+        let messages = env.agent.inner.db.list_messages(&env.bot_id).await.unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.role == MessageRole::Tool),
+            "the batch's result row is persisted: {messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retryable_failure_after_a_tool_executed_is_not_retried() {
+        // The first request runs a tool; the second hits a 429. Retrying that
+        // request could duplicate side effects already in the world, so the
+        // failure is surfaced instead. (The no-tool case — where the retry is
+        // still spent — is pinned by
+        // `tests::rate_limited_request_is_retried_and_the_turn_succeeds`.)
+        let env = LoopEnv::new("retry_lock", AgentConfig::default()).await;
+        wire_semantic_surface(&env.agent);
+        let calls = Arc::new(std::sync::Mutex::new(0usize));
+        let provider = Arc::new(ToolThenRateLimited {
+            calls: calls.clone(),
+        });
+        env.agent.register_provider(&env.bot_id, provider);
+
+        let ctx = computer_ctx(&env, "turn_retry_lock").await;
+        let err = env
+            .agent
+            .execute_turn_loop(ctx, "open the calculator")
+            .await
+            .expect_err("the 429 after a tool ran must surface");
+        assert!(
+            matches!(err, AgentError::Provider(_)),
+            "the provider error travels unchanged: {err:?}"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            2,
+            "exactly one tool turn and one refused-retry attempt"
         );
     }
 }

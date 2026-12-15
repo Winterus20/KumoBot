@@ -33,6 +33,7 @@ mod mot;
 mod plugins;
 #[path = "lib/poll.rs"]
 mod poll;
+mod privacy;
 mod providers;
 mod rail;
 #[path = "lib/root_view.rs"]

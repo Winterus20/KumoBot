@@ -140,6 +140,9 @@ mod tests {
         ComputerStopRequest::export_all(&cfg).unwrap();
         ComputerTargetRequest::export_all(&cfg).unwrap();
         ComputerStopResponse::export_all(&cfg).unwrap();
+        ComputerFlightMode::export_all(&cfg).unwrap();
+        ComputerEgressRow::export_all(&cfg).unwrap();
+        ComputerEgressSummary::export_all(&cfg).unwrap();
 
         McpServerStatus::export_all(&cfg).unwrap();
         McpServerConfig::export_all(&cfg).unwrap();

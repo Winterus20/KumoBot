@@ -58,10 +58,11 @@ pub(crate) use kumo_proto::{
     computer_surface_allowed, mcp_server_id_from_tool_name, MCP_TOOL_PREFIX,
 };
 use kumo_proto::{
-    computer_surface_is_on, forbidden_mcp_tool, is_computer_surface_server,
-    is_model_hidden_computer_tool, is_model_visible_computer_tool,
-    mcp_surface_claim_from_tool_name, mcp_tool_segment_from_tool_name, ComputerConfig,
-    ForbiddenMcpTool, FORBIDDEN_TOOL_UNVERIFIABLE_NAME, MCP_NONASCII_SEGMENT_MARKER,
+    computer_surface_is_on, flight_hides_mutation_tools, forbidden_mcp_tool,
+    is_computer_semantic_mutation_tool, is_computer_surface_server, is_model_hidden_computer_tool,
+    is_model_visible_computer_tool_for_flight, mcp_surface_claim_from_tool_name,
+    mcp_tool_segment_from_tool_name, ComputerConfig, ForbiddenMcpTool,
+    FORBIDDEN_TOOL_UNVERIFIABLE_NAME, MCP_NONASCII_SEGMENT_MARKER,
 };
 
 /// Echo a hostile name into a rejection message as **one printable line**.
@@ -165,12 +166,32 @@ pub(crate) fn forbidden_tool_denial(tool_name: &str) -> Option<String> {
 /// not reach it; general-purpose servers are outside the surface entirely.
 ///
 /// The server identity is therefore checked here, at the call site, before the
-/// mask is consulted: [`kumo_proto::is_model_visible_computer_tool`] carries the
-/// same prefix guard internally, and this local predicate keeps the rule visible
+/// mask is consulted: [`kumo_proto::is_model_visible_computer_tool_for_flight`]
+/// (through [`kumo_proto::is_model_visible_computer_tool`]) carries the same
+/// prefix guard internally, and this local predicate keeps the rule visible
 /// to the gate that renders the denial instead of letting a future edit move the
 /// mask check above the `computer-` branch and leak it onto `browser-`.
 fn model_hidden_on_server(server_id: &str, raw_tool: &str) -> bool {
     server_id.starts_with("computer-") && is_model_hidden_computer_tool(raw_tool)
+}
+
+/// Whether the Guide flight withholds exactly `raw_tool` from the **model
+/// surface** (`computer_act`, the one mutating semantic tool).
+///
+/// Single-sourced with [`kumo_proto::is_model_visible_computer_tool_for_flight`]:
+/// its verdict is "visible" minus ("the flight hides mutations" **and** "this
+/// name is the mutating semantic tool"), and
+/// [`kumo_proto::flight_hides_mutation_tools`] is the Guide predicate
+/// ([`kumo_proto::ComputerFlightConfig::is_guide`] on the *effective* mode, so a
+/// stored legacy `dry_run: true` reads as `DryRun`, never as Guide).
+///
+/// Local only so the denial can name its own cause: the flight verdict's false
+/// branch would otherwise report `computer_act` as "not in the computer tool
+/// allowlist", which is untrue — it is a partition member and stays reachable
+/// from KumoBot's own paths ([`kumo_proto::is_model_surface_tool_allowed`]).
+fn guide_withholds_mutation(computer: &ComputerConfig, raw_tool: &str) -> bool {
+    flight_hides_mutation_tools(computer.flight.as_ref())
+        && is_computer_semantic_mutation_tool(raw_tool)
 }
 
 /// The advertise-side decision, single-sourced from the dispatch gate:
@@ -237,8 +258,8 @@ pub(crate) fn computer_surface_denial(
         if computer_surface_allowed(computer, server_id) {
             // Faz C §1.7 + the model-visibility mask: a `computer-` driver
             // server only ever shows the allowlisted tools the model may
-            // actually call. `is_model_visible_computer_tool` is the single
-            // proto verdict (prefix-guarded: `browser-` servers return
+            // actually call. `is_model_visible_computer_tool_for_flight` is the
+            // single proto verdict (prefix-guarded: `browser-` servers return
             // `true` here and keep their B1-wire rules), and
             // `mcp_tool_advertised` delegates to this fn — so advertise and
             // dispatch share one verdict.
@@ -259,7 +280,30 @@ pub(crate) fn computer_surface_denial(
                             name = single_line_echo(tool_name),
                         ));
                     }
-                    if !is_model_visible_computer_tool(server_id, raw_tool) {
+                    // Guide flight (Rehber) is the one flight axis that moves
+                    // the *model surface*: the mutating semantic tool never
+                    // reaches the advertised list, so advertising and
+                    // dispatching agree and the guide agent cannot enter a
+                    // refusal loop it has no tool to escape. The reads and
+                    // the narration stay available, and the text names the
+                    // cause instead of blaming the allowlist.
+                    if guide_withholds_mutation(computer, raw_tool) {
+                        return Some(format!(
+                            "MCP tool '{tool}' on server '{server}' is not exposed to the model \
+                             surface (guide_mutation_withheld: this bot flies the Rehber (Guide) \
+                             flight, so the mutating semantic tool is withheld; computer_find, \
+                             computer_check and computer_say stay available and the user \
+                             performs the action) (tool name '{name}' rejected)",
+                            tool = single_line_echo(raw_tool),
+                            server = single_line_echo(server_id),
+                            name = single_line_echo(tool_name),
+                        ));
+                    }
+                    if !is_model_visible_computer_tool_for_flight(
+                        server_id,
+                        raw_tool,
+                        computer.flight.as_ref(),
+                    ) {
                         return Some(format!(
                             "MCP tool '{tool}' on server '{server}' is not exposed to the model \
                              surface: tool '{tool}' is not in the computer tool allowlist \
@@ -296,7 +340,10 @@ pub(crate) fn computer_surface_denial(
 
 #[cfg(test)]
 mod tests {
-    use kumo_proto::{format_mcp_tool_name, is_computer_surface_server, ComputerMode};
+    use kumo_proto::{
+        format_mcp_tool_name, is_computer_surface_server, ComputerFlightConfig, ComputerFlightMode,
+        ComputerMode,
+    };
 
     use super::*;
 
@@ -318,6 +365,21 @@ mod tests {
 
     fn callable(computer: &ComputerConfig, tool_name: &str) -> bool {
         computer_surface_denial(computer, tool_name).is_none()
+    }
+
+    /// A config that **flies** in `flight`: the flight axis is set on top of
+    /// the mode/allowlist setup, so the flight tests pin one variable at a
+    /// time.
+    fn flying(mut cfg: ComputerConfig, flight: ComputerFlightConfig) -> ComputerConfig {
+        cfg.flight = Some(flight);
+        cfg
+    }
+
+    fn flight(mode: ComputerFlightMode) -> ComputerFlightConfig {
+        ComputerFlightConfig {
+            dry_run: false,
+            mode,
+        }
     }
 
     /// The denial text for a hostile name, for assertions that read it twice.
@@ -462,7 +524,7 @@ mod tests {
         // An empty allowlist under an on mode also rejects.
         let empty = computer(ComputerMode::Computer, &[]);
         assert!(!computer_surface_allowed(&empty, "computer-y"));
-        assert!(computer_surface_denial(&empty, "mcp__computer-y__click").is_some());
+        assert!(computer_surface_denial(&empty, "mcp__computer-y__computer_act").is_some());
     }
 
     #[test]
@@ -477,7 +539,14 @@ mod tests {
                 computer_surface_allowed(&cfg, "computer-y"),
                 "mode {mode:?} must allow allowlisted server"
             );
-            assert!(computer_surface_denial(&cfg, "mcp__computer-y__click").is_none());
+            // The model-facing tool of a `computer-` server is the semantic
+            // batch: a driver verb would be refused by the visibility mask,
+            // not by this server gate.
+            assert!(computer_surface_denial(&cfg, "mcp__computer-y__computer_act").is_none());
+            assert!(
+                computer_surface_denial(&cfg, "mcp__computer-y__computer_find").is_none(),
+                "the read synthetic stays callable in every on mode"
+            );
         }
     }
 
@@ -999,14 +1068,25 @@ mod tests {
 
     #[test]
     fn computer_driver_allowlist_gates_advertise_and_dispatch_together() {
-        // Faz C §1.7/§7.2: on an allowlisted `computer-` server only the
-        // 39-tool model allowlist is shown and callable; everything else
-        // (renamed runners included) is hidden and refused — and the
-        // two sides agree by construction (one shared verdict).
+        // Faz C §1.7/§7.2 + v2 surface: on an allowlisted `computer-` server
+        // the model sees exactly the four semantic tools; every driver verb
+        // keeps its partition entry but leaves the model surface, and anything
+        // outside the partition (renamed runners included) is hidden and
+        // refused — the two sides agree by construction (one shared verdict).
         let cfg = computer(
             ComputerMode::Computer,
             &["computer-ccddeeff", "browser-ccddeeff"],
         );
+        for tool in [
+            "computer_act",
+            "computer_find",
+            "computer_check",
+            "computer_say",
+        ] {
+            let fqn = format_mcp_tool_name("computer-ccddeeff", tool);
+            assert!(advertised(&cfg, &fqn), "semantic tool shown: {fqn}");
+            assert!(callable(&cfg, &fqn), "semantic tool callable: {fqn}");
+        }
         for tool in [
             "click",
             "get_window_state",
@@ -1016,8 +1096,14 @@ mod tests {
             "clipboard_write",
         ] {
             let fqn = format_mcp_tool_name("computer-ccddeeff", tool);
-            assert!(advertised(&cfg, &fqn), "allowlisted tool shown: {fqn}");
-            assert!(callable(&cfg, &fqn), "allowlisted tool callable: {fqn}");
+            assert!(
+                !advertised(&cfg, &fqn),
+                "a driver verb is withheld from the model surface: {fqn}"
+            );
+            assert!(
+                !callable(&cfg, &fqn),
+                "a driver verb is not callable by the model: {fqn}"
+            );
         }
         for tool in ["run_script", "evaluate_script", "set_config"] {
             let fqn = format_mcp_tool_name("computer-ccddeeff", tool);
@@ -1040,7 +1126,7 @@ mod tests {
         assert!(callable(&cfg, &fqn), "browser surface untouched: {fqn}");
         // Off still hides the driver surface entirely.
         let off = computer(ComputerMode::Off, &["computer-ccddeeff"]);
-        let fqn = format_mcp_tool_name("computer-ccddeeff", "click");
+        let fqn = format_mcp_tool_name("computer-ccddeeff", "computer_act");
         assert!(!advertised(&off, &fqn));
         assert!(!callable(&off, &fqn));
     }
@@ -1071,12 +1157,18 @@ mod tests {
             assert!(denial.contains(hidden), "the refusal names the tool: {denial}");
             assert!(!denial.contains('\n'), "one line: {denial}");
         }
-        // Exactly the 27 remaining names are shown and callable.
+        // Exactly the visible names are shown and callable: v2 hands the model
+        // the four semantic tools and nothing else.
         let visible = kumo_proto::model_visible_computer_tools();
         assert_eq!(
             visible.len(),
-            27,
-            "22 driver names + 5 synthetics (17 driver-internal names withheld)"
+            4,
+            "the four semantic tools (39 driver names withheld)"
+        );
+        assert_eq!(
+            visible.as_slice(),
+            kumo_proto::COMPUTER_SEMANTIC_TOOLS,
+            "the surface is exactly the semantic tool list"
         );
         for name in visible {
             let fqn = format_mcp_tool_name("computer-ccddeeff", name);
@@ -1108,5 +1200,171 @@ mod tests {
         let general = format_mcp_tool_name("github", "get_screen_size");
         assert!(advertised(&cfg, &general), "{general} must be advertised");
         assert!(callable(&cfg, &general), "{general} must be callable");
+    }
+
+    #[test]
+    fn drive_flight_advertises_all_four_semantic_tools() {
+        // Drive is the default flight: the model surface is exactly the v2
+        // semantic batch, nothing more and nothing less.
+        let cfg = flying(
+            computer(ComputerMode::Computer, &["computer-ccddeeff"]),
+            flight(ComputerFlightMode::Drive),
+        );
+        for tool in kumo_proto::COMPUTER_SEMANTIC_TOOLS {
+            let fqn = format_mcp_tool_name("computer-ccddeeff", tool);
+            assert!(advertised(&cfg, &fqn), "Drive must advertise {fqn}");
+            assert!(callable(&cfg, &fqn), "Drive must allow {fqn}");
+        }
+    }
+
+    #[test]
+    fn guide_flight_withholds_the_mutation_tool_from_advertise_and_dispatch() {
+        // Guide flight: the mutating semantic tool must never be *advertised*
+        // (a refusal at dispatch only would leave the model a tool it can
+        // never use), while the reads and the narration stay available.
+        let cfg = flying(
+            computer(
+                ComputerMode::Computer,
+                &["computer-ccddeeff", "browser-ccddeeff"],
+            ),
+            flight(ComputerFlightMode::Guide),
+        );
+        for tool in kumo_proto::COMPUTER_SEMANTIC_TOOLS {
+            let fqn = format_mcp_tool_name("computer-ccddeeff", tool);
+            assert_eq!(
+                advertised(&cfg, &fqn),
+                callable(&cfg, &fqn),
+                "{fqn}: advertise and dispatch must agree in Guide"
+            );
+        }
+        for tool in ["computer_find", "computer_check", "computer_say"] {
+            let fqn = format_mcp_tool_name("computer-ccddeeff", tool);
+            assert!(advertised(&cfg, &fqn), "Guide keeps {fqn} advertised");
+            assert!(callable(&cfg, &fqn), "Guide keeps {fqn} callable");
+        }
+        let act = format_mcp_tool_name("computer-ccddeeff", "computer_act");
+        assert!(!advertised(&cfg, &act), "Guide must not advertise {act}");
+        assert!(!callable(&cfg, &act), "Guide must not allow {act}");
+
+        // The pinned text: `guide_mutation_withheld` names the flight and the
+        // three tools that survive — and does not blame the allowlist, which
+        // still lists `computer_act` for KumoBot's own paths.
+        let denial = denial_of(&cfg, &act);
+        assert!(denial.contains("guide_mutation_withheld"), "{denial}");
+        assert!(denial.contains("Rehber"), "names the flight: {denial}");
+        assert!(denial.contains("Guide"), "names the flight: {denial}");
+        assert!(denial.contains("computer_find"), "{denial}");
+        assert!(denial.contains("computer_check"), "{denial}");
+        assert!(denial.contains("computer_say"), "{denial}");
+        assert!(
+            denial.contains("not exposed to the model surface"),
+            "the refusal names the model surface: {denial}"
+        );
+        assert!(
+            !denial.contains("allowlist"),
+            "the Guide hide is a flight decision, not an allowlist verdict: {denial}"
+        );
+        assert!(!denial.contains('\n'), "one line: {denial}");
+
+        // The driver mask keeps its own wording: Guide does not repaint it.
+        let driver = format_mcp_tool_name("computer-ccddeeff", "click");
+        assert!(!advertised(&cfg, &driver));
+        assert!(
+            denial_of(&cfg, &driver).contains("withheld driver-internal"),
+            "the driver mask keeps its text under Guide"
+        );
+        // The flight rule never reaches `browser-` (B1-wire rules stay).
+        let browser = format_mcp_tool_name("browser-ccddeeff", "browser_navigate");
+        assert!(advertised(&cfg, &browser), "{browser} must stay advertised");
+        assert!(callable(&cfg, &browser), "{browser} must stay callable");
+    }
+
+    #[test]
+    fn guide_hides_mutation_from_the_model_surface_only() {
+        // The denial is a *visibility* decision, not a safety one:
+        // `computer_act` keeps its driver-partition membership, so the internal
+        // door (`is_model_surface_tool_allowed`) and the flight-less model
+        // verdict still answer yes — only the Guide flight-aware verdict says
+        // no.
+        assert!(
+            kumo_proto::is_model_surface_tool_allowed("computer-ccddeeff", "computer_act"),
+            "the mutation tool stays inside the driver partition"
+        );
+        assert!(
+            kumo_proto::is_model_visible_computer_tool("computer-ccddeeff", "computer_act"),
+            "the flight-less verdict is unchanged"
+        );
+        assert!(
+            !kumo_proto::is_model_visible_computer_tool_for_flight(
+                "computer-ccddeeff",
+                "computer_act",
+                Some(&flight(ComputerFlightMode::Guide)),
+            ),
+            "Guide is the one verdict that withholds it"
+        );
+        let cfg = flying(
+            computer(ComputerMode::Computer, &["computer-ccddeeff"]),
+            flight(ComputerFlightMode::Guide),
+        );
+        let act = format_mcp_tool_name("computer-ccddeeff", "computer_act");
+        assert!(!advertised(&cfg, &act), "{act} must be hidden on the surface");
+        assert!(!callable(&cfg, &act), "{act} must not be callable by the model");
+        // The non-mutating semantic names keep both doors open under Guide.
+        for tool in ["computer_find", "computer_check", "computer_say"] {
+            assert!(
+                kumo_proto::is_model_surface_tool_allowed("computer-ccddeeff", tool),
+                "{tool} keeps the internal door"
+            );
+            assert!(
+                kumo_proto::is_model_visible_computer_tool_for_flight(
+                    "computer-ccddeeff",
+                    tool,
+                    Some(&flight(ComputerFlightMode::Guide)),
+                ),
+                "{tool} stays model-visible under Guide"
+            );
+        }
+    }
+
+    #[test]
+    fn absent_and_legacy_dry_run_flights_still_advertise_the_mutation_tool() {
+        // Back-compat: a bot with no flight config flies Drive, and a stored
+        // legacy `dry_run: true` reads as DryRun through `effective_mode`.
+        // Neither may silently hide `computer_act` from the advertised list.
+        let act = format_mcp_tool_name("computer-ccddeeff", "computer_act");
+        let none = computer(ComputerMode::Computer, &["computer-ccddeeff"]);
+        assert!(none.flight.is_none(), "no flight config is the default");
+        assert!(advertised(&none, &act), "no flight must advertise {act}");
+        assert!(callable(&none, &act), "no flight must allow {act}");
+
+        let legacy = flying(
+            computer(ComputerMode::Computer, &["computer-ccddeeff"]),
+            ComputerFlightConfig {
+                dry_run: true,
+                mode: ComputerFlightMode::Drive,
+            },
+        );
+        assert_eq!(
+            legacy
+                .flight
+                .as_ref()
+                .map(ComputerFlightConfig::effective_mode),
+            Some(ComputerFlightMode::DryRun),
+            "the legacy flag wins over an unwritten mode"
+        );
+        assert!(advertised(&legacy, &act), "legacy dry-run must advertise {act}");
+        assert!(callable(&legacy, &act), "legacy dry-run must allow {act}");
+
+        // A row carrying both `dry_run: true` and `mode: guide` is still
+        // DryRun (the flag wins), so the tool is not withheld by mistake.
+        let both = flying(
+            computer(ComputerMode::Computer, &["computer-ccddeeff"]),
+            ComputerFlightConfig {
+                dry_run: true,
+                mode: ComputerFlightMode::Guide,
+            },
+        );
+        assert!(advertised(&both, &act), "dry-run wins over guide: {act}");
+        assert!(callable(&both, &act), "dry-run wins over guide: {act}");
     }
 }

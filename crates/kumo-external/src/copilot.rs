@@ -17,7 +17,8 @@ const COPILOT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub use manager::CopilotSdkManager;
 pub use permission::{
-    map_copilot_permission_kind, summarize_copilot_permission, KumoCopilotPermissionHandler,
+    is_verified_computer_relay_request, map_copilot_permission_kind, summarize_copilot_permission,
+    KumoCopilotPermissionHandler,
 };
 pub use usage::{
     parse_copilot_assistant_usage, parse_copilot_quota_snapshots, parse_copilot_session_metrics,

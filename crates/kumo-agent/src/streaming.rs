@@ -8,6 +8,7 @@ use kumo_provider::{
     ModelProvider, ProviderError, ProviderRequest, ProviderStreamChunk, StreamAccumulator,
 };
 use kumo_store::NewMessage;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -79,11 +80,18 @@ impl AgentLoop {
     /// duplicate would appear twice in the transcript. Only a failure before the first
     /// visible delta is retryable, which is also the case that matters most — a 429 on
     /// the initial request.
+    ///
+    /// `any_tool_executed` closes the other door: once this turn has actually run a
+    /// tool, a retried request could make the model re-emit (or the driver re-run)
+    /// work whose side effects are already in the world. The loop sets the flag
+    /// immediately before the first execution and never clears it within the turn,
+    /// so a retry is only ever spent on a turn that has not acted yet.
     pub(crate) async fn stream_with_retry(
         &self,
         ctx: &TurnContext,
         provider: &Arc<dyn ModelProvider>,
         req: &ProviderRequest,
+        any_tool_executed: &AtomicBool,
     ) -> AgentResult<StreamAccumulator> {
         let max_attempts = self.inner.config.max_provider_retries.max(1);
         let mut attempt = 0u32;
@@ -147,7 +155,18 @@ impl AgentLoop {
             };
 
             let class = err.class();
-            let retryable = class.is_retryable() && !emitted_visible;
+            let executed = any_tool_executed.load(Ordering::SeqCst);
+            let retryable = class.is_retryable() && !emitted_visible && !executed;
+            if !retryable && class.is_retryable() && executed {
+                // Honest, one line: this is the reason a 429 mid-turn is
+                // surfaced instead of retried.
+                tracing::warn!(
+                    bot_id = %ctx.bot_id,
+                    turn_id = %ctx.turn_id,
+                    error = %err,
+                    "not retrying a transient failure after a tool executed this turn"
+                );
+            }
             if !retryable || attempt >= max_attempts {
                 if retryable {
                     tracing::warn!(

@@ -73,6 +73,8 @@ pub(crate) fn filter_list_windows_result_with_pids(result: &mut Value, own_pids:
 mod actions;
 mod schema;
 mod screens;
+mod semantic_tools;
+mod settle_probe;
 #[cfg(test)]
 mod tests;
 mod visibility;
@@ -81,23 +83,41 @@ pub mod win_focus;
 
 pub use schema::{
     augment_browser_tool_schema, augment_computer_tool_schema, augment_tools_list_response,
-    synthetic_batch_actions_mcp_info, synthetic_batch_actions_tool_json,
-    synthetic_list_screens_mcp_info, synthetic_list_screens_tool_json,
-    synthetic_scroll_into_view_mcp_info, synthetic_scroll_into_view_tool_json,
-    synthetic_wait_for_change_mcp_info, synthetic_wait_for_change_tool_json,
-    synthetic_wait_for_window_mcp_info, synthetic_wait_for_window_tool_json,
+    synthetic_computer_act_mcp_info, synthetic_computer_act_tool_json,
+    synthetic_computer_check_mcp_info, synthetic_computer_check_tool_json,
+    synthetic_computer_find_mcp_info, synthetic_computer_find_tool_json,
+    synthetic_computer_say_mcp_info, synthetic_computer_say_tool_json,
 };
 pub use visibility::{annotate_and_project_markdown, classify_web_element_visibility};
+
+/// Re-exported for `McpManager`'s browser routing decision (the same
+/// `list_windows` readers the light probe uses).
+pub(crate) use wait_scroll::window_class_and_title;
 
 use actions::{
     check_form_write_safety, execute_batch_actions, execute_bring_to_front, execute_launch_app,
     execute_scroll, invoke_with_foreground_recovery,
+};
+use semantic_tools::{
+    execute_computer_act, execute_computer_check, execute_computer_find, execute_computer_say,
 };
 use visibility::{
     capture_id_from_result, check_click_offscreen, execute_get_window_state,
     filter_fake_expand_actions, inject_capture_id_into_header,
 };
 use wait_scroll::{execute_scroll_into_view, execute_wait_for_change, execute_wait_for_window};
+
+/// Where a semantic step is delivered when the bot has a browser surface.
+///
+/// Constructed by `McpManager` (which alone knows the bot's `browser-`
+/// server and the target window's class/title) and passed down to
+/// `computer_act`/`computer_find`; the relay never builds one, so a relayed
+/// call always takes the desktop path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SemanticRoute {
+    /// A `browser-` (Playwright clone) server owns this window.
+    Browser { server_id: String },
+}
 
 const MAX_SNAPSHOT_WINDOWS: usize = 16;
 const MAX_SNAPSHOTS_PER_WINDOW: usize = 4;
@@ -295,6 +315,25 @@ pub trait RawDriverInvoker: Send {
     /// narration. Default: no-op — surfaces without a caption sink simply
     /// never narrate.
     fn note_caption(&self, _caption: &str) {}
+
+    /// Send one call to the bot's `browser-` (Playwright clone) server for
+    /// browser-priority routing.
+    ///
+    /// Default: **no channel**. The settle/semantic paths read that as
+    /// "browser surface unavailable" and fall back to the desktop path with a
+    /// note in the returned text, so a step is never silently dropped —
+    /// the relay (`kumod computer-proxy`) has no bot config and therefore
+    /// keeps every call on the desktop path.
+    async fn invoke_browser(
+        &mut self,
+        server_id: &str,
+        _tool_name: &str,
+        _args: Value,
+    ) -> Result<Value, String> {
+        Err(format!(
+            "browser surface '{server_id}' has no channel on this dispatch path"
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -439,6 +478,12 @@ pub struct ComputerMiddlewareState {
     revision_tables: HashMap<(u32, i64), WindowRevisionMap>,
     snapshots: VecDeque<CachedSnapshot>,
     desktop_snapshot: Option<CachedSnapshot>,
+    /// Tokens whose last action was **Unverified**: the settle probe saw no
+    /// tree change, so a repeat on the same token would be a blind repeat
+    /// (UFO2 rule, `kumo_computer::semantic::unverified_repeat_denial`). A
+    /// later verified action on that token, or a fresh read that yields a
+    /// new token, clears the entry.
+    unverified_tokens: HashSet<String>,
     /// Cumulative read-cost counters (see [`ReadCostStats`]).
     read_cost: ReadCostStats,
     /// Delta of the most recent [`execute_computer_tool`] dispatch.
@@ -460,6 +505,82 @@ impl ComputerMiddlewareState {
     /// Record one light poll (revision/title comparison, no tree walk).
     pub(super) fn note_light_poll(&mut self) {
         self.read_cost.light_polls += 1;
+    }
+
+    /// Record `count` light polls at once (the adaptive settle runs a whole
+    /// probe loop before the caller regains `&mut self`).
+    pub(super) fn note_light_polls(&mut self, count: u64) {
+        if count > 0 {
+            self.read_cost.light_polls = self.read_cost.light_polls.saturating_add(count);
+        }
+    }
+
+    /// Mark a token whose last action left the tree revision unchanged.
+    pub(super) fn mark_unverified_token(&mut self, token: &str) {
+        let token = token.trim();
+        if !token.is_empty() {
+            self.unverified_tokens.insert(token.to_string());
+        }
+    }
+
+    /// Clear the Unverified mark after a verified action on the same token.
+    pub(super) fn clear_unverified_token(&mut self, token: &str) {
+        self.unverified_tokens.remove(token.trim());
+    }
+
+    /// Whether this token's last action was Unverified (see the field doc).
+    pub fn is_unverified_token(&self, token: &str) -> bool {
+        self.unverified_tokens.contains(token.trim())
+    }
+
+    /// The Unverified token set, for the tool result's own report.
+    pub fn unverified_tokens(&self) -> &HashSet<String> {
+        &self.unverified_tokens
+    }
+
+    /// The freshest cached snapshot of either kind: the newest window read
+    /// first, the desktop read when no window read exists.
+    pub(super) fn freshest_snapshot(&self) -> Option<&CachedSnapshot> {
+        self.snapshots
+            .back()
+            .or(self.desktop_snapshot.as_ref())
+    }
+
+    /// The window one semantic call is bound to: an explicit `window` object
+    /// first, then the generic explicit-window resolution
+    /// (`pid`/`window_id`/`target`/`element_token`), then the latest cached
+    /// snapshot of a named pid.
+    ///
+    /// Shared by the semantic executors (step planning + the consolidated
+    /// re-read) and by `McpManager`'s browser routing decision, so the window a
+    /// step is planned for and the window whose class/title decides the route
+    /// can never disagree.
+    pub(crate) fn semantic_window(&self, args: &Value) -> Option<(u32, i64)> {
+        if let Some(window) = args.get("window").and_then(Value::as_object) {
+            let pid = window
+                .get("pid")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            let wid = window
+                .get("window_id")
+                .or_else(|| window.get("windowId"))
+                .or_else(|| window.get("hwnd"))
+                .and_then(Value::as_i64);
+            if let (Some(pid), Some(wid)) = (pid, wid) {
+                if pid > 0 && wid != 0 {
+                    return Some((pid, wid));
+                }
+            }
+        }
+        if let Some(resolved) = self.resolve_explicit_window_for_args(args) {
+            return Some(resolved);
+        }
+        let pid = args
+            .get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        self.latest_snapshot_for_window(pid, None)
+            .and_then(|snapshot| Some((snapshot.pid?, snapshot.window_id?)))
     }
 
     /// Cumulative read cost since the state was created.
@@ -797,7 +918,7 @@ pub(super) fn result_text_joined(result: &Value) -> String {
         .unwrap_or_default()
 }
 
-pub(super) fn is_error_result(result: &Value) -> bool {
+pub(crate) fn is_error_result(result: &Value) -> bool {
     result
         .get("isError")
         .and_then(Value::as_bool)
@@ -958,7 +1079,25 @@ fn apply_desktop_text_transforms(result: &mut Value) {
     }
 }
 
-fn prepend_text_note(result: &mut Value, note: &str) {
+/// One readable desktop read: direct forward (no revision remap/recording,
+/// no projection), Lane A text transforms plus the desktop element cache so
+/// the safety guards (`is_sensitive_form_element`, offscreen checks) keep
+/// working. Shared by the `get_desktop_state` dispatch arm and
+/// `computer_act`'s consolidated re-read on desktop-scoped steps.
+pub(super) async fn read_desktop_state(
+    state: &mut ComputerMiddlewareState,
+    invoker: &mut dyn RawDriverInvoker,
+    args: Value,
+) -> Result<Value, String> {
+    let mut result = invoker.invoke_raw("get_desktop_state", args).await?;
+    cache_desktop_snapshot(state, &result);
+    apply_desktop_text_transforms(&mut result);
+    Ok(result)
+}
+
+/// Prepend `note` to the result's first text block (creating one when the
+/// driver returned none).
+pub(super) fn prepend_text_note(result: &mut Value, note: &str) {
     if let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) {
         if let Some(first_text) = content
             .iter_mut()
@@ -1328,7 +1467,8 @@ fn cache_desktop_snapshot(state: &mut ComputerMiddlewareState, result: &Value) {
 }
 
 /// Unified entry point for executing any `computer-` driver tool through the
-/// KumoBot middleware.
+/// KumoBot middleware, with no browser route (the desktop path is the only
+/// delivery).
 ///
 /// Every dispatch is measured: the read-cost delta (full tree walks vs
 /// light polls) lands in [`ComputerMiddlewareState::last_read_cost`],
@@ -1342,9 +1482,39 @@ pub async fn execute_computer_tool(
     args: Value,
     strip_injected_elements: bool,
 ) -> Result<Value, String> {
+    execute_computer_tool_with_route(
+        state,
+        invoker,
+        tool_name,
+        args,
+        strip_injected_elements,
+        None,
+    )
+    .await
+}
+
+/// [`execute_computer_tool`] with a browser route: `computer_act` and
+/// `computer_find` hand mappable steps to the bot's `browser-` server
+/// (`SemanticRoute::Browser`) and keep every unmappable or failing step on the
+/// desktop path (with a note in the returned text).
+pub async fn execute_computer_tool_with_route(
+    state: &mut ComputerMiddlewareState,
+    invoker: &mut dyn RawDriverInvoker,
+    tool_name: &str,
+    args: Value,
+    strip_injected_elements: bool,
+    route: Option<SemanticRoute>,
+) -> Result<Value, String> {
     let before = state.read_cost();
-    let outcome =
-        dispatch_computer_tool(state, invoker, tool_name, args, strip_injected_elements).await;
+    let outcome = dispatch_computer_tool(
+        state,
+        invoker,
+        tool_name,
+        args,
+        strip_injected_elements,
+        route.as_ref(),
+    )
+    .await;
     let last = state.read_cost().delta(before);
     state.last_read_cost = last;
     let cumulative = state.read_cost_snapshot();
@@ -1365,22 +1535,26 @@ async fn dispatch_computer_tool(
     tool_name: &str,
     args: Value,
     strip_injected_elements: bool,
+    route: Option<&SemanticRoute>,
 ) -> Result<Value, String> {
     match tool_name {
         "get_window_state" => {
             execute_get_window_state(state, invoker, args, strip_injected_elements).await
         }
-        "get_desktop_state" => {
-            // Direct forward (no revision remap/recording, no projection):
-            // Lane A text transforms + desktop element cache for safety guards.
-            let mut result = invoker.invoke_raw(tool_name, args).await?;
-            cache_desktop_snapshot(state, &result);
-            apply_desktop_text_transforms(&mut result);
-            Ok(result)
-        }
+        "get_desktop_state" => read_desktop_state(state, invoker, args).await,
         "launch_app" => execute_launch_app(state, invoker, args).await,
         "bring_to_front" => execute_bring_to_front(state, invoker, args).await,
         "scroll" => execute_scroll(state, invoker, args).await,
+        "computer_act" => {
+            execute_computer_act(state, invoker, args, strip_injected_elements, route).await
+        }
+        "computer_find" => {
+            execute_computer_find(state, invoker, args, strip_injected_elements, route).await
+        }
+        "computer_check" => {
+            execute_computer_check(state, invoker, args, strip_injected_elements).await
+        }
+        "computer_say" => Ok(execute_computer_say(invoker, &args)),
         "batch_actions" => {
             execute_batch_actions(state, invoker, args, strip_injected_elements).await
         }

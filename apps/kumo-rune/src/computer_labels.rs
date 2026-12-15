@@ -15,9 +15,23 @@
 //! what the server measured ("Son kare N sn önce").
 
 use kumo_proto::{
-    BrowserProfileKind, CaptchaPolicy, ComputerAppKind, ComputerMode, ComputerPermissionLevel,
-    ComputerSessionState, ComputerTakeoverAction, VmPlacement,
+    BrowserProfileKind, CaptchaPolicy, ComputerAppKind, ComputerEgressRow, ComputerFlightMode,
+    ComputerMode, ComputerPermissionLevel, ComputerSessionState, ComputerTakeoverAction,
+    VmPlacement,
 };
+
+/// Whether `server_id` names a computer-surface MCP server. Only the
+/// `browser-` / `computer-` prefixes count (the Wave 2 registration
+/// pattern `browser-<bot_id>`); ids that merely contain those words
+/// (`my-browser-1`, `browserx`) are general-purpose.
+///
+/// Before F14 moves the rule to
+/// `kumo_proto::mcp::is_computer_surface_server`, this is its single UI
+/// copy: the bot panel's allowlist section and the privacy sheet both
+/// read it here, so the two surfaces cannot disagree about what counts.
+pub(crate) fn is_computer_surface_server(server_id: &str) -> bool {
+    server_id.starts_with("browser-") || server_id.starts_with("computer-")
+}
 
 /// Mode pick text. "Bilgisayarım" is the host machine, "Sanal Makine" the
 /// isolated VM; both are nouns the user picks, not states.
@@ -312,6 +326,223 @@ pub(crate) fn vm_placement_label(placement: VmPlacement) -> &'static str {
         VmPlacement::Local => "Bu makinede",
         VmPlacement::Vps => "Kendi VPS'im",
         VmPlacement::Cloud => "Bulut",
+    }
+}
+
+// -- Uçuş (flight) -------------------------------------------------------
+//
+// Flight is a separate axis from the mode (which surface exists) and from
+// the permission level (how much it asks): it says *how* an action is
+// delivered and *whether it may mutate at all*. The four picks mirror
+// `kumo_proto::ComputerFlightMode` one for one, default first.
+
+/// The picks the Bot tab offers, in reading order (the default first).
+pub(crate) const FLIGHT_MODES: [ComputerFlightMode; 4] = [
+    ComputerFlightMode::Drive,
+    ComputerFlightMode::Background,
+    ComputerFlightMode::Guide,
+    ComputerFlightMode::DryRun,
+];
+
+/// Flight pick text. "Sürüş" is the mode every bot already had; the
+/// other three are constrained variants of it, each named by what it
+/// refuses rather than by a metaphor.
+pub(crate) fn flight_label(mode: ComputerFlightMode) -> &'static str {
+    match mode {
+        ComputerFlightMode::Drive => "Sürüş",
+        ComputerFlightMode::Background => "Arka plan",
+        ComputerFlightMode::Guide => "Rehber",
+        ComputerFlightMode::DryRun => "Deneme",
+    }
+}
+
+/// One line per flight: what it will actually do to the machine and to
+/// the user's cursor/focus. Wording mirrors the proto doc of
+/// `ComputerFlightMode`; a pick the user cannot predict is a pick they
+/// cannot make.
+pub(crate) fn flight_description(mode: ComputerFlightMode) -> &'static str {
+    match mode {
+        ComputerFlightMode::Drive => {
+            "Arka plan çağrısı destekleniyorsa onu kullanır, gerekirse gerçek girişe döner; imleç görünür ve Esc×2 ile devralma açık kalır."
+        }
+        ComputerFlightMode::Background => {
+            "İmleci ve odağı hiç ele almaz; ön plan gereken adımı sessizce çalmak yerine açık hatayla reddeder."
+        }
+        ComputerFlightMode::Guide => {
+            "Değiştiren aracı modelin elinden alır; bot yalnız bulur, bakar ve anlatır, eylemi sen yaparsın."
+        }
+        ComputerFlightMode::DryRun => {
+            "Değiştiren adım onay kapısından önce reddedilir; hiçbir şey çalışmaz ve soru sorulmaz, okumalar serbest kalır."
+        }
+    }
+}
+
+/// Field label of the flight picker.
+pub(crate) const FLIGHT_FIELD: &str = "Uçuş modu";
+
+/// Closed-header summary of the picker: the flight is a safety setting,
+/// so the closed section carries its word (DESIGN §6 "izin/mod gibi
+/// kritik bilgi kapalı başlıkta da görünür").
+pub(crate) fn flight_summary(mode: ComputerFlightMode) -> String {
+    format!("Uçuş: {}", flight_label(mode))
+}
+
+// -- Gizlilik / egress (the privacy sheet's single source) ----------------
+//
+// One row = one channel screen content or an action may take. Rows come
+// ONLY from the stored config (surface mode, computer-surface servers,
+// permission level, flight, visual input, the decision layer): nothing is
+// listed that the config does not prove, so the sheet and the collapsed
+// header line ("Ekran → n hedef") can never disagree.
+
+/// Sheet title (page-level heading inside the overlay).
+pub(crate) const EGRESS_TITLE: &str = "Ekran gizliliği";
+/// What the sheet is, in one line under its title.
+pub(crate) const EGRESS_SCOPE_NOTE: &str =
+    "Bu botun bilgisayarından çıkabilecek her yol gerçek ayardan okunur; burada listelenmeyen bir hedef yoktur.";
+/// Row names, in the fixed order the sheet draws them: the channels the
+/// config proves, never a fabricated destination.
+pub(crate) const EGRESS_SCREEN: &str = "Ekran";
+pub(crate) const EGRESS_VISUAL: &str = "Ekran görseli";
+pub(crate) const EGRESS_SERVER: &str = "Bilgisayar MCP";
+/// The decision row wears the block's own title: one thing, one name.
+pub(crate) const EGRESS_DECISION: &str = DECISION_TITLE;
+/// The action channel: what the bot may do on that surface *without being
+/// asked*. It shares the surface's destination, so it is a second channel
+/// on the same machine, and the sheet says which one it is.
+pub(crate) const EGRESS_ACTION: &str = "Sorulmadan eylem";
+/// A row that is on but names no destination yet ("nothing leaves
+/// through it" — the proto's own rule for a targetless row).
+pub(crate) const EGRESS_NO_TARGET: &str = "hedef yok";
+/// The sheet's honest empty state: the config proves no channel at all.
+pub(crate) const EGRESS_EMPTY_LINE: &str =
+    "Bu bot için açık bir ekran yolu yok: bilgisayar kapalı ve görsel girdi kapalı.";
+/// The header pill's words: how many destinations are live. Same count
+/// the sheet's summary line reports, so the two cannot disagree.
+pub(crate) fn egress_pill_text(enabled_targets: usize) -> String {
+    format!("Ekran → {enabled_targets} hedef")
+}
+/// The pill's accessible name / tooltip: the sheet it opens, by name
+/// (one thing, one name — it reuses the sheet title).
+pub(crate) const EGRESS_PILL_HELP: &str = EGRESS_TITLE;
+/// The sheet's visible way out (a scrim tap does the same).
+pub(crate) const EGRESS_CLOSE: &str = "Kapat";
+/// The screen surface words, which are also the row's target: the
+/// destination that actually receives the picture.
+pub(crate) const SURFACE_LOCAL: &str = "bu makine";
+pub(crate) const SURFACE_BROWSER: &str = "yerel tarayıcı";
+
+/// Where the selected surface sends the picture, or `""` when the mode
+/// is off (nothing leaves; the row still exists so the sheet can say
+/// "Kapalı" instead of hiding the axis).
+pub(crate) fn egress_surface_target(mode: ComputerMode, placement: VmPlacement) -> &'static str {
+    match mode {
+        ComputerMode::Off => "",
+        ComputerMode::Browser => SURFACE_BROWSER,
+        ComputerMode::Computer => SURFACE_LOCAL,
+        ComputerMode::Vm => vm_placement_label(placement),
+    }
+}
+
+/// The privacy sheet's rows, derived from the stored config only.
+///
+/// Fixed order: Ekran, Ekran görseli, one row per computer-surface MCP
+/// server (allowlist order preserved), Karar modeli, Sorulmadan eylem.
+///
+/// Every row is a *channel* with the destination it reaches: the surface
+/// rows name the real sink, the server rows the granted server id, the
+/// decision row the stored model. The flight mode and the permission
+/// level gate the action channel instead of adding rows of their own —
+/// Guide withholds the mutating tool and Deneme refuses it, and only the
+/// open level runs an action unattended. `decision_ready` is the caller's
+/// proven fact that the decision layer can actually run (switch on *and* a
+/// Vault key listing it); a disabled surface yields `enabled: false`,
+/// general MCP ids never get a row (Settings owns them), and a row that
+/// cannot name a destination stays targetless so the header count never
+/// claims a host the config does not prove.
+pub(crate) fn egress_rows(
+    config: &kumo_proto::ComputerConfig,
+    decision_ready: bool,
+) -> Vec<ComputerEgressRow> {
+    let surface_on = config.mode != ComputerMode::Off;
+    let surface_target = egress_surface_target(config.mode, config.vm_placement).to_string();
+    let flight = config.flight.unwrap_or_default().effective_mode();
+    let mut rows = vec![
+        ComputerEgressRow {
+            name: EGRESS_SCREEN.to_string(),
+            target: if surface_on {
+                surface_target.clone()
+            } else {
+                String::new()
+            },
+            enabled: surface_on,
+        },
+        ComputerEgressRow {
+            // The picture itself goes to the model endpoint, which lives
+            // on the bot profile, not in the computer config: this build
+            // cannot name that host here, so the row is on with no target
+            // (the summary counts it as nothing leaving *through it*).
+            name: EGRESS_VISUAL.to_string(),
+            target: String::new(),
+            enabled: config.visual_input && surface_on,
+        },
+    ];
+    for server_id in &config.mcp_servers {
+        if !is_computer_surface_server(server_id) {
+            continue;
+        }
+        rows.push(ComputerEgressRow {
+            name: EGRESS_SERVER.to_string(),
+            target: server_id.clone(),
+            enabled: true,
+        });
+    }
+    let decision = config.decision.clone().unwrap_or_default();
+    let decision_model = decision.model.trim();
+    rows.push(ComputerEgressRow {
+        name: EGRESS_DECISION.to_string(),
+        target: if decision_model.is_empty() {
+            String::new()
+        } else {
+            decision_model.to_string()
+        },
+        enabled: decision_ready && !decision_model.is_empty(),
+    });
+    rows.push(ComputerEgressRow {
+        name: EGRESS_ACTION.to_string(),
+        target: if surface_on {
+            surface_target
+        } else {
+            String::new()
+        },
+        enabled: surface_on
+            && !matches!(
+                flight,
+                ComputerFlightMode::Guide | ComputerFlightMode::DryRun
+            )
+            && config.permission_level == ComputerPermissionLevel::Open,
+    });
+    rows
+}
+
+/// A row's target as the sheet draws it: the stored destination, or the
+/// honest "hedef yok" word instead of a blank.
+pub(crate) fn egress_target_text(target: &str) -> String {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        EGRESS_NO_TARGET.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// A row's on/off word (the colour never carries it alone). Reuses the
+/// dictionary's own switch words instead of minting a second pair.
+pub(crate) fn egress_state_word(enabled: bool) -> &'static str {
+    if enabled {
+        DECISION_ON_WORD
+    } else {
+        DECISION_OFF_WORD
     }
 }
 
@@ -693,6 +924,10 @@ mod tests {
             .collect()
     }
 
+    fn flight_labels() -> Vec<&'static str> {
+        FLIGHT_MODES.into_iter().map(flight_label).collect()
+    }
+
     fn session_labels() -> Vec<&'static str> {
         [
             ComputerSessionState::Off,
@@ -754,6 +989,7 @@ mod tests {
         let frames = frame_labels();
         let frames_ref: Vec<&str> = frames.iter().map(String::as_str).collect();
         assert_unique("frame", &frames_ref);
+        assert_unique("flight", &flight_labels());
         assert_unique("button", &button::ALL);
         assert_eq!(mode_labels().len(), 4, "every mode has a label");
         assert_eq!(
@@ -762,6 +998,7 @@ mod tests {
             "every session state has a label"
         );
         assert_eq!(button::ALL.len(), 10, "every action has a label");
+        assert_eq!(flight_labels().len(), 4, "every flight has a label");
     }
 
     #[test]
@@ -776,6 +1013,7 @@ mod tests {
             .chain(captcha_labels())
             .chain(placement_labels())
             .chain(session_labels())
+            .chain(flight_labels())
             .map(str::to_string)
             .collect();
         all.extend(frame_labels());
@@ -1104,6 +1342,35 @@ mod tests {
         lines.push(decision_key_saved_line("sk-••••1c3f"));
         lines.push(decision_key_failed_line("transport error"));
         lines.push(decision_threshold_value_text(85));
+        // The flight picks and the privacy sheet join the same sweep: a
+        // repeated label or a banned synonym there is the same bug.
+        lines.extend(flight_labels().into_iter().map(str::to_string));
+        lines.extend(
+            [
+                FLIGHT_FIELD,
+                EGRESS_TITLE,
+                EGRESS_SCOPE_NOTE,
+                EGRESS_SCREEN,
+                EGRESS_VISUAL,
+                EGRESS_SERVER,
+                EGRESS_ACTION,
+                EGRESS_NO_TARGET,
+                EGRESS_EMPTY_LINE,
+                EGRESS_CLOSE,
+                SURFACE_LOCAL,
+                SURFACE_BROWSER,
+            ]
+            .into_iter()
+            .map(str::to_string),
+        );
+        lines.push(egress_pill_text(2));
+        lines.extend(
+            FLIGHT_MODES
+                .into_iter()
+                .map(flight_description)
+                .map(str::to_string),
+        );
+        lines.push(flight_summary(ComputerFlightMode::Drive));
         lines
     }
 
@@ -1271,5 +1538,250 @@ mod tests {
         assert!(button::ALL.contains(&button::TAKE_OVER));
         assert!(button::ALL.contains(&button::HAND_BACK));
         assert_eq!(CONTROL_UNWIRED_LINE, "Kontrol bağlı değil");
+    }
+
+    #[test]
+    fn flight_picks_are_named_in_reading_order_with_one_line_each() {
+        assert_eq!(
+            FLIGHT_MODES,
+            [
+                ComputerFlightMode::Drive,
+                ComputerFlightMode::Background,
+                ComputerFlightMode::Guide,
+                ComputerFlightMode::DryRun,
+            ],
+            "default first, then the three constraining variants"
+        );
+        assert_eq!(flight_label(ComputerFlightMode::Drive), "Sürüş");
+        assert_eq!(flight_label(ComputerFlightMode::Background), "Arka plan");
+        assert_eq!(flight_label(ComputerFlightMode::Guide), "Rehber");
+        assert_eq!(flight_label(ComputerFlightMode::DryRun), "Deneme");
+        assert_eq!(flight_summary(ComputerFlightMode::Drive), "Uçuş: Sürüş");
+        // Every pick says what it refuses, in one line, never empty.
+        for mode in FLIGHT_MODES {
+            let line = flight_description(mode);
+            assert!(!line.trim().is_empty(), "{mode:?} has no description");
+            assert!(!line.contains('\n'), "{mode:?} is more than one line");
+        }
+        assert!(
+            flight_description(ComputerFlightMode::Background).contains("İmleci ve odağı hiç ele almaz"),
+            "Arka plan promises what it will not touch"
+        );
+        assert!(
+            flight_description(ComputerFlightMode::Guide).contains("eylemi sen yaparsın"),
+            "Rehber names who acts when the tool is withheld"
+        );
+        assert!(
+            flight_description(ComputerFlightMode::DryRun).contains("hiçbir şey çalışmaz"),
+            "Deneme says plainly that nothing runs"
+        );
+        // The proto defaults read as Sürüş, so a fresh bot's header is
+        // never blank.
+        assert_eq!(
+            kumo_proto::ComputerFlightConfig::default().effective_mode(),
+            ComputerFlightMode::Drive
+        );
+    }
+
+    #[test]
+    fn egress_rows_come_only_from_the_stored_config_in_a_fixed_order() {
+        use kumo_proto::{ComputerConfig, ComputerDecisionConfig, ComputerMode};
+
+        // A fresh config: computer mode on (proto default), permission
+        // Open (proto default), visual input off, no servers, decision
+        // not configured. Exactly these rows, in this order.
+        let cfg = ComputerConfig::default();
+        let rows = egress_rows(&cfg, false);
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![EGRESS_SCREEN, EGRESS_VISUAL, EGRESS_DECISION, EGRESS_ACTION],
+            "no invented rows: only the config's own axes"
+        );
+        assert!(rows[0].enabled, "the default surface is on");
+        assert_eq!(rows[0].target, SURFACE_LOCAL);
+        assert!(
+            !rows[1].enabled,
+            "visual input is off by default and says so"
+        );
+        assert!(rows[1].target.is_empty(), "no target is invented for it");
+        assert_eq!(
+            rows[2].target, "gemini-decision-1",
+            "the decision row names the stored model"
+        );
+        assert!(
+            !rows[2].enabled,
+            "an unconfigured layer is never a live channel"
+        );
+        assert_eq!(rows[3].target, SURFACE_LOCAL, "the action channel lands on the same machine");
+        assert!(
+            rows[3].enabled,
+            "Open + Sürüş runs an action unattended (the demo default)"
+        );
+
+        // Same config twice: byte-identical rows (deterministic order).
+        assert_eq!(egress_rows(&cfg, false), rows);
+
+        // Mode off: the surface is disabled and names no destination — both
+        // channels of that surface close with it.
+        let off = ComputerConfig {
+            mode: ComputerMode::Off,
+            ..ComputerConfig::default()
+        };
+        let off_rows = egress_rows(&off, false);
+        assert!(
+            !off_rows[0].enabled,
+            "a disabled surface yields enabled: false"
+        );
+        assert!(off_rows[0].target.is_empty(), "nothing leaves through it");
+        assert!(!off_rows[1].enabled, "no picture leaves an off surface");
+        assert!(!off_rows[3].enabled, "no action lands on an off surface");
+        assert!(off_rows[3].target.is_empty());
+
+        // Browser surface, VM surface: the target is the real sink.
+        let browser = ComputerConfig {
+            mode: ComputerMode::Browser,
+            ..ComputerConfig::default()
+        };
+        assert_eq!(egress_rows(&browser, false)[0].target, SURFACE_BROWSER);
+        let vm = ComputerConfig {
+            mode: ComputerMode::Vm,
+            vm_placement: kumo_proto::VmPlacement::Vps,
+            ..ComputerConfig::default()
+        };
+        assert_eq!(
+            egress_rows(&vm, false)[0].target,
+            "Kendi VPS'im",
+            "the VM row names the placement the config stores"
+        );
+
+        // Visual input on: the row turns on but still names no host
+        // (that endpoint lives on the bot profile, not this config).
+        let visual = ComputerConfig {
+            visual_input: true,
+            ..ComputerConfig::default()
+        };
+        assert!(egress_rows(&visual, false)[1].enabled);
+        assert!(egress_rows(&visual, false)[1].target.is_empty());
+
+        // Surface servers: one row per granted server, allowlist order
+        // preserved; a general id never gets a row.
+        let servers = ComputerConfig {
+            mcp_servers: vec![
+                "browser-a".to_string(),
+                "github".to_string(),
+                "computer-b".to_string(),
+            ],
+            ..ComputerConfig::default()
+        };
+        let server_rows = egress_rows(&servers, false);
+        let server_targets: Vec<&str> = server_rows
+            .iter()
+            .filter(|r| r.name == EGRESS_SERVER)
+            .map(|r| r.target.as_str())
+            .collect();
+        assert_eq!(
+            server_targets,
+            vec!["browser-a", "computer-b"],
+            "only surface servers, in the stored order"
+        );
+        assert!(
+            !server_rows.iter().any(|r| r.target == "github"),
+            "a general MCP id is Settings -> MCP's, not this sheet's"
+        );
+        assert_eq!(
+            server_rows.len(),
+            4 + 2,
+            "two surface rows join the four axis rows"
+        );
+
+        // The decision row: on only when the caller proved it can run,
+        // and its target is the stored model id.
+        let decision = ComputerConfig {
+            decision: Some(ComputerDecisionConfig {
+                enabled: true,
+                model: "gemini-decision-1".to_string(),
+                threshold_pct: 85,
+                vault_key: "gemini_decision".to_string(),
+            }),
+            ..ComputerConfig::default()
+        };
+        let not_ready = egress_rows(&decision, false);
+        let ready = egress_rows(&decision, true);
+        assert_eq!(not_ready[2].target, "gemini-decision-1");
+        assert!(
+            !not_ready[2].enabled,
+            "switch on but no proven key: the row stays off"
+        );
+        assert!(ready[2].enabled, "a ready layer is on");
+        // No model stored: the row exists but claims nothing.
+        let no_model = ComputerConfig {
+            decision: Some(ComputerDecisionConfig {
+                model: "   ".to_string(),
+                ..ComputerDecisionConfig::default()
+            }),
+            ..ComputerConfig::default()
+        };
+        let no_model_rows = egress_rows(&no_model, true);
+        assert!(no_model_rows[2].target.is_empty());
+        assert!(
+            !no_model_rows[2].enabled,
+            "an empty model cannot be a live decision destination"
+        );
+    }
+
+    #[test]
+    fn the_unattended_action_channel_is_gated_by_flight_and_the_approval_gate() {
+        use kumo_proto::{ComputerConfig, ComputerFlightConfig, ComputerFlightMode};
+
+        // Only the flights that may mutate, on the level that never asks,
+        // leave the action channel open.
+        for (mode, flight_on) in [
+            (ComputerFlightMode::Drive, true),
+            (ComputerFlightMode::Background, true),
+            (ComputerFlightMode::Guide, false),
+            (ComputerFlightMode::DryRun, false),
+        ] {
+            for (level, asks) in [
+                (ComputerPermissionLevel::AskAll, true),
+                (ComputerPermissionLevel::Automatic, true),
+                (ComputerPermissionLevel::Open, false),
+            ] {
+                let cfg = ComputerConfig {
+                    permission_level: level,
+                    flight: Some(ComputerFlightConfig {
+                        dry_run: false,
+                        mode,
+                    }),
+                    ..ComputerConfig::default()
+                };
+                let rows = egress_rows(&cfg, false);
+                let action = rows.iter().find(|r| r.name == EGRESS_ACTION).unwrap();
+                assert_eq!(
+                    action.enabled,
+                    flight_on && !asks,
+                    "{mode:?} + {level:?}: only an unattended mutating flight is open"
+                );
+                assert_eq!(
+                    action.target, SURFACE_LOCAL,
+                    "the action channel names where it lands"
+                );
+            }
+        }
+
+        // A legacy dry_run row (no written mode) reads Deneme: the sheet
+        // must not show an open action channel for a plan-only bot.
+        let legacy = ComputerConfig {
+            flight: Some(ComputerFlightConfig {
+                dry_run: true,
+                ..Default::default()
+            }),
+            ..ComputerConfig::default()
+        };
+        let legacy_rows = egress_rows(&legacy, false);
+        assert!(
+            !legacy_rows[3].enabled,
+            "a plan-only row cannot act, so the channel is off"
+        );
     }
 }

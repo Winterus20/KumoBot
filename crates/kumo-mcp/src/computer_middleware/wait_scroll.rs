@@ -193,14 +193,20 @@ fn elapsed_ms(started: Instant) -> u64 {
 }
 
 /// Outcome of one light poll (`list_windows`, no tree walk).
+///
+/// `pub(super)` because the adaptive settle probe
+/// (`computer_middleware::settle_probe`) is this same trick seen through
+/// `ChangeProbe`: one enumeration per tick, revision/title comparison only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LightProbe {
+pub(super) enum LightProbe {
     /// The window is still enumerated and neither the revision nor the
     /// title moved: nothing to confirm, poll again.
     Unchanged,
     /// A change signal fired (revision moved, title moved, or the target
-    /// window vanished from the enumeration).
-    Changed,
+    /// window vanished from the enumeration). The value is the new window
+    /// tree revision when the enumeration carried a known one (`0` when the
+    /// signal came from a title move or an unseen revision).
+    Changed(u64),
     /// The enumeration carried no usable record for this window (driver
     /// without per-window entries, error, or a payload shape the probe
     /// does not recognise): this tick falls back to the full read.
@@ -218,7 +224,7 @@ enum LightProbe {
 /// and the first probe is not lost: the closing verification read at
 /// timeout compares against the tree baseline and reports `changed: true`.
 #[derive(Debug, Default)]
-struct LightPollState {
+pub(super) struct LightPollState {
     title: Option<String>,
     /// Title the enumeration reported on this tick, kept even when it
     /// differs from `title` (the comparison baseline). A signal that the
@@ -246,7 +252,10 @@ impl LightPollState {
 /// window's `ui_tree_revision`/title with the wait baseline. No tree walk,
 /// no screenshot. Returns the takeover refusal as `Err` (a hard stop, the
 /// same payload shape `internal_read` produces).
-async fn light_poll(
+///
+/// Shared by `wait_for_change` and the adaptive settle probe
+/// (`settle_probe::WindowChangeProbe`), so the cheap-poll trick exists once.
+pub(super) async fn light_poll(
     state: &ComputerMiddlewareState,
     invoker: &mut dyn RawDriverInvoker,
     pid: u32,
@@ -287,8 +296,8 @@ async fn light_poll(
         // baseline counter is "unchanged".
         match state.lookup_small_for_raw(raw) {
             Some(small) if baseline_revision.is_none_or(|base| base == small) => {}
-            Some(_) => return Ok(LightProbe::Changed),
-            None => return Ok(LightProbe::Changed),
+            Some(small) => return Ok(LightProbe::Changed(small)),
+            None => return Ok(LightProbe::Changed(0)),
         }
     }
     // Record what this tick saw before comparing: the caller rebases the
@@ -296,7 +305,7 @@ async fn light_poll(
     // title signal.
     poll.seen_title = entry.title.clone();
     match (poll.title.as_deref(), entry.title.as_deref()) {
-        (Some(baseline), Some(current)) if baseline != current => Ok(LightProbe::Changed),
+        (Some(baseline), Some(current)) if baseline != current => Ok(LightProbe::Changed(0)),
         (None, Some(current)) => {
             poll.title = Some(current.to_string());
             Ok(LightProbe::Unchanged)
@@ -442,8 +451,7 @@ pub(super) async fn execute_wait_for_change(
             if probe == LightProbe::Unchanged {
                 continue;
             }
-            if probe == LightProbe::Unavailable {
-                // Each tick is a full read again: restore the 250ms
+            if probe == LightProbe::Unavailable {                // Each tick is a full read again: restore the 250ms
                 // churn bound so a degraded driver is polled no harder
                 // than before this optimization.
                 effective_poll_ms = effective_poll_ms.max(FULL_READ_POLL_MS_FLOOR);
@@ -637,6 +645,25 @@ fn windows_of(result: &Value) -> Vec<&Value> {
         .or_else(|| result.get("windows"))
         .and_then(Value::as_array);
     windows.map(|arr| arr.iter().collect()).unwrap_or_default()
+}
+
+/// Window class + title of one window from a `list_windows` payload, using the
+/// same alias set the light probe reads (`window_id`/`windowId`/`hwnd`/`hwmd`,
+/// `title`/`window_title`, `class_name`/`className`/`window_class`, `class`).
+///
+/// Shared with `McpManager`'s browser routing decision, which needs both
+/// before a step can be routed to the bot's `browser-` server; an entry the
+/// payload does not carry returns `None` (never a guessed class).
+pub(crate) fn window_class_and_title(
+    result: &Value,
+    pid: u32,
+    window_id: i64,
+) -> Option<(Option<String>, Option<String>)> {
+    let entry = windows_of(result)
+        .into_iter()
+        .map(window_entry_of)
+        .find(|entry| entry.window_id == Some(window_id) && entry.pid.is_none_or(|p| p == pid))?;
+    Some((entry.class_name, entry.title))
 }
 
 /// Poll the light `list_windows` read until a window matches every

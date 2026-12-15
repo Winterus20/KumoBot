@@ -159,6 +159,7 @@ impl McpManager {
         let weak_middleware = std::sync::Arc::downgrade(&self.computer_middleware);
         let weak_holder_guard = std::sync::Arc::downgrade(&self.computer_holder_guard);
         let weak_caption_sink = std::sync::Arc::downgrade(&self.computer_caption_sink);
+        let weak_flight = std::sync::Arc::downgrade(&self.computer_flight);
         let weak_timeout_override = std::sync::Arc::downgrade(&self.clone_idle_timeout_override);
         let weak_spawn_locks = std::sync::Arc::downgrade(&self.clone_spawn_locks);
         let weak_reaper = std::sync::Arc::downgrade(&self.clone_idle_reaper);
@@ -171,6 +172,7 @@ impl McpManager {
                 computer_middleware: weak_middleware.upgrade()?,
                 computer_holder_guard: weak_holder_guard.upgrade()?,
                 computer_caption_sink: weak_caption_sink.upgrade()?,
+                computer_flight: weak_flight.upgrade()?,
                 clone_idle_timeout_override: weak_timeout_override.upgrade()?,
                 clone_spawn_locks: weak_spawn_locks.upgrade()?,
                 clone_idle_reaper: weak_reaper.upgrade()?,
@@ -632,11 +634,17 @@ rl.on("line", (line) => {
         manager
             .add_or_update_server(node_mock("computer-idle01"))
             .await;
-        let clicked = manager
-            .call_tool("mcp__computer-idle01__click", serde_json::json!({}))
+        // A model-path call that needs no driver verb: `computer_say` is the
+        // semantic narration tool, so this is still a real model call for the
+        // idle lifecycle (a driver verb is withheld from the model surface).
+        let said = manager
+            .call_tool(
+                "mcp__computer-idle01__computer_say",
+                serde_json::json!({ "text": "ısınıyorum" }),
+            )
             .await
-            .expect("click before eviction succeeds");
-        assert_eq!(clicked, "clicked");
+            .expect("model call before eviction succeeds");
+        assert!(said.contains("ısınıyorum"), "{said}");
         let old_client = scope_client(&manager, "computer-idle01")
             .await
             .expect("scope client before eviction");
@@ -689,11 +697,14 @@ rl.on("line", (line) => {
         assert!(!summary.tools.is_empty());
 
         // A real call still wakes it: the frame refusal poisoned nothing.
-        let clicked = manager
-            .call_tool("mcp__computer-idle01__click", serde_json::json!({}))
+        let said = manager
+            .call_tool(
+                "mcp__computer-idle01__computer_say",
+                serde_json::json!({ "text": "yeniden ısındım" }),
+            )
             .await
             .expect("real call wakes the clone after a frame refusal");
-        assert_eq!(clicked, "clicked");
+        assert!(said.contains("yeniden ısındım"), "{said}");
         manager.shutdown_all().await;
     }
 
@@ -1040,11 +1051,14 @@ rl.on("line", (line) => {
         manager
             .add_or_update_server(node_mock("computer-frame01"))
             .await;
-        let clicked = manager
-            .call_tool("mcp__computer-frame01__click", serde_json::json!({}))
+        let said = manager
+            .call_tool(
+                "mcp__computer-frame01__computer_say",
+                serde_json::json!({ "text": "frame testi" }),
+            )
             .await
-            .expect("click before eviction succeeds");
-        assert_eq!(clicked, "clicked");
+            .expect("model call before eviction succeeds");
+        assert!(said.contains("frame testi"), "{said}");
         let old_client = scope_client(&manager, "computer-frame01")
             .await
             .expect("scope client before eviction");

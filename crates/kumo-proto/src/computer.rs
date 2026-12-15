@@ -385,6 +385,82 @@ pub fn bound_computer_targets(targets: Vec<ComputerTargetInfo>) -> Vec<ComputerT
     targets
 }
 
+/// One row of the computer privacy sheet: a destination screen content may
+/// reach, and whether the user left it switched on.
+///
+/// Rows are pure data: the server builds them, the UI renders them verbatim,
+/// so the sheet and the collapsed header line
+/// ([`ComputerEgressSummary::summary_line`]) can never disagree about what
+/// actually leaves the machine.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ComputerEgressRow {
+    /// Row label as the sheet shows it (`Ekran`, `Ekran görseli`, ...).
+    #[serde(default)]
+    pub name: String,
+    /// Destination this row stands for (a host, a local sink). Empty means the
+    /// row exists but names no destination yet.
+    #[serde(default)]
+    pub target: String,
+    /// `false` means the destination is off: nothing leaves through it.
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+/// Single source of the computer privacy sheet (`GET .../computer/egress`).
+///
+/// Carries no frame bytes, no secret and no timestamp: the same summary always
+/// renders the same line, so the UI can prove what it shows.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ComputerEgressSummary {
+    /// Every egress destination, in the order the sheet shows them.
+    #[serde(default)]
+    pub rows: Vec<ComputerEgressRow>,
+    /// Host the configured provider endpoint talks to; empty when no provider
+    /// endpoint is configured.
+    #[serde(default)]
+    pub provider_host: String,
+    /// Host the decision layer talks to; empty when the decision layer is off.
+    #[serde(default)]
+    pub decision_host: String,
+}
+
+impl ComputerEgressSummary {
+    /// How many rows are actually live: `enabled` *and* naming a non-blank
+    /// target. A switched-on row with no target sends nothing anywhere.
+    pub fn enabled_target_count(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|row| row.enabled && !row.target.trim().is_empty())
+            .count()
+    }
+
+    /// One deterministic Turkish line for the collapsed header
+    /// (`Ekran → 1 hedef · sağlayıcı → api.x · karar → yok`).
+    ///
+    /// No clock, no network, no randomness: the same summary always yields the
+    /// same line, and an unwired destination reads `yok` instead of a blank.
+    pub fn summary_line(&self) -> String {
+        format!(
+            "Ekran → {} hedef · sağlayıcı → {} · karar → {}",
+            self.enabled_target_count(),
+            destination_or_none(&self.provider_host),
+            destination_or_none(&self.decision_host),
+        )
+    }
+}
+
+/// `host` trimmed, or `yok` when it names nothing.
+fn destination_or_none(host: &str) -> &str {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        "yok"
+    } else {
+        trimmed
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -550,6 +626,76 @@ mod tests {
         let json = serde_json::to_string(&dto).unwrap();
         let back: ComputerSessionDto = serde_json::from_str(&json).unwrap();
         assert_eq!(dto, back);
+    }
+
+    #[test]
+    fn egress_summary_is_the_single_privacy_sheet_source() {
+        // Defaults: nothing wired, and the line is still readable (never a
+        // blank, never a fabricated destination).
+        let empty = ComputerEgressSummary::default();
+        assert_eq!(
+            empty.summary_line(),
+            "Ekran → 0 hedef · sağlayıcı → yok · karar → yok"
+        );
+        // Absent fields default individually (additive contract).
+        let parsed: ComputerEgressSummary = serde_json::from_str("{}").unwrap();
+        assert!(parsed.rows.is_empty());
+        assert_eq!(parsed, empty);
+
+        // Only switched-on rows that name a destination count as a live target:
+        // a row without a target sends nothing anywhere.
+        let summary = ComputerEgressSummary {
+            rows: vec![
+                ComputerEgressRow {
+                    name: "Ekran".into(),
+                    target: "api.example".into(),
+                    enabled: true,
+                },
+                ComputerEgressRow {
+                    name: "Ekran görseli".into(),
+                    target: String::new(),
+                    enabled: true,
+                },
+                ComputerEgressRow {
+                    name: "Ses".into(),
+                    target: "disabled.example".into(),
+                    enabled: false,
+                },
+            ],
+            provider_host: "api.example".into(),
+            decision_host: "  ".into(),
+        };
+        assert_eq!(summary.enabled_target_count(), 1);
+        assert_eq!(
+            summary.summary_line(),
+            "Ekran → 1 hedef · sağlayıcı → api.example · karar → yok"
+        );
+        // Deterministic: same summary, same line, byte for byte.
+        assert_eq!(summary.summary_line(), summary.summary_line());
+
+        // A wired decision host is named, trimmed, and never dropped.
+        let decision = ComputerEgressSummary {
+            provider_host: String::new(),
+            decision_host: "decisions.example\n".into(),
+            ..summary
+        };
+        assert_eq!(
+            decision.summary_line(),
+            "Ekran → 1 hedef · sağlayıcı → yok · karar → decisions.example"
+        );
+
+        // Wire shape: snake_case struct fields, rows as a plain array, and the
+        // whole summary round-trips (the UI reads it verbatim).
+        let json = serde_json::to_string(&decision).unwrap();
+        assert!(json.contains(r#""provider_host":"""#), "{json}");
+        assert!(json.contains(r#""decision_host":""#), "{json}");
+        let back: ComputerEgressSummary = serde_json::from_str(&json).unwrap();
+        assert_eq!(decision, back);
+        // A pre-field row parses with every field defaulted.
+        let row: ComputerEgressRow = serde_json::from_str(r#"{"name":"Ekran"}"#).unwrap();
+        assert_eq!(row.name, "Ekran");
+        assert!(row.target.is_empty());
+        assert!(!row.enabled);
     }
 
     #[test]

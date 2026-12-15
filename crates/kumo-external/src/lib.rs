@@ -8,6 +8,7 @@ pub mod copilot;
 pub mod manager;
 pub(crate) mod mcp_scope;
 pub mod quota_probe;
+pub(crate) mod relay;
 
 pub use acp::{
     build_acp_command, probe_acp_models, probe_acp_models_with_efforts, AcpClient,
@@ -295,6 +296,30 @@ impl ExternalAgentRunner for StubExternalRunner {
 
     async fn cancel_task(&self, _task_id: &str) -> ExternalResult<()> {
         Err(ExternalError::NotImplemented(self.config.id.clone()))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    /// Serializes the tests that install a thread-local tracing subscriber
+    /// against every test that runs the permission bridges.
+    ///
+    /// A capture test pins a durable audit line through
+    /// `tracing::subscriber::set_default`; `tracing` rebuilds its
+    /// per-callsite interest cache on every subscriber install/drop, and a
+    /// rebuild that overlaps another thread's dispatch can settle a callsite
+    /// as "never" for the whole process. The capture then silently misses
+    /// its line even though the bridge emitted it — observed as an empty
+    /// capture once the parallel suite grew enough concurrent bridge tests
+    /// (the line was there in a module-only or serial run).
+    ///
+    /// Both sides hold this guard, so install and dispatch never overlap and
+    /// the assertion is decided by the code under test, not by a race.
+    /// An async-aware (`tokio`) mutex is used on purpose: the bridge tests
+    /// hold the guard across their own awaits, which a `std` guard must not.
+    pub(crate) async fn tracing_lock() -> tokio::sync::MutexGuard<'static, ()> {
+        static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        LOCK.lock().await
     }
 }
 

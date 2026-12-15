@@ -2419,6 +2419,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "kumo-proto",
+ "kumo-provider",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

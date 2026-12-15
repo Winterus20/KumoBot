@@ -111,6 +111,47 @@ fn fresh_database_reaches_the_newest_version_with_every_table() {
         "memories is missing pinned: {memory_columns:?}"
     );
 
+    // Migration v23 creates the verified action-replay cache: one row per
+    // (bot, app, normalized intent, tree signature) tuple, with its hit
+    // bookkeeping. The unique index is what makes `upsert` idempotent.
+    let replay_columns = column_names(&conn, "computer_action_replay");
+    for expected in [
+        "id",
+        "bot_id",
+        "app_id",
+        "intent_norm",
+        "tree_sig",
+        "steps_json",
+        "hits",
+        "created_at",
+        "last_hit_at",
+    ] {
+        assert!(
+            replay_columns.iter().any(|c| c == expected),
+            "computer_action_replay is missing {expected}: {replay_columns:?}"
+        );
+    }
+    let replay_key_index: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'index'
+             AND name = 'idx_computer_action_replay_key'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap();
+    let replay_key_index = replay_key_index.expect("v23 must create the unique key index");
+    assert!(
+        replay_key_index.contains("UNIQUE"),
+        "the key index must be unique: {replay_key_index}"
+    );
+    for expected in ["bot_id", "app_id", "intent_norm", "tree_sig"] {
+        assert!(
+            replay_key_index.contains(expected),
+            "the key index is missing {expected}: {replay_key_index}"
+        );
+    }
+
     // The cache-write column carries DEFAULT 0, so rows written before it existed read
     // back as zero rather than NULL (the value was never recorded, and a bot total
     // spanning them is a lower bound).

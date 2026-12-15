@@ -363,9 +363,10 @@ mod tests {
         let s = panel_state();
         let cfg = s.computer_config_draft();
         let expected_computer = format!(
-            "Mod: {} · İzin: {}",
+            "Mod: {} · İzin: {} · {}",
             crate::computer_labels::mode_label(cfg.mode),
-            crate::computer_labels::permission_label(cfg.permission_level)
+            crate::computer_labels::permission_label(cfg.permission_level),
+            crate::computer_labels::flight_summary(cfg.flight.unwrap_or_default().effective_mode()),
         );
         let mut rt = Runtime::new(s, bot_panel_view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(1.0 / 60.0);

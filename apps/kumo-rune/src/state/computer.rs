@@ -11,7 +11,10 @@
 //! for a frame the server has not freshly backed.
 
 use super::*;
-use kumo_proto::{ComputerControlHolder, ComputerDecisionConfig, ComputerMode, ComputerSessionState};
+use kumo_proto::{
+    ComputerControlHolder, ComputerDecisionConfig, ComputerFlightConfig, ComputerFlightMode,
+    ComputerMode, ComputerSessionState,
+};
 
 use crate::computer_labels;
 use crate::computer_labels::{frame_state_for_age, ComputerFrameState};
@@ -692,6 +695,41 @@ impl AppState {
             .get_or_insert_with(ComputerDecisionConfig::default);
         change(decision);
         self.commit_computer_config(cfg);
+    }
+
+    /// The flight config as the section reads it: the stored `Some(..)`,
+    /// or the proto default (Sürüş, no legacy dry-run) when the bot has
+    /// never configured it. `None` on the wire means exactly this, so the
+    /// chips start lit on Sürüş instead of on nothing.
+    pub fn flight_config_draft(&self) -> ComputerFlightConfig {
+        self.computer_config_draft().flight.unwrap_or_default()
+    }
+
+    /// One clamp-mutate-commit for the flight sub-struct, beside
+    /// [`Self::update_decision_config`] and on the same whole-config
+    /// draft path: every other field of the config (mode, permission,
+    /// allowlist, decision) rides along untouched.
+    pub fn update_flight_config(&mut self, change: impl FnOnce(&mut ComputerFlightConfig)) {
+        let mut cfg = self.computer_config_draft();
+        let flight = cfg.flight.get_or_insert_with(ComputerFlightConfig::default);
+        change(flight);
+        self.commit_computer_config(cfg);
+    }
+
+    /// A flight pick (state seam; the chips call this). `mode` is the
+    /// writer of truth: picking a real mode clears the legacy `dry_run`
+    /// flag, so a row stored before `mode` existed cannot keep reading
+    /// Deneme after the user asked for Sürüş/Arka plan/Rehber. A no-op
+    /// pick (the chip is already lit) sends nothing.
+    pub fn set_flight_mode(&mut self, mode: ComputerFlightMode) {
+        let current = self.flight_config_draft();
+        if current.effective_mode() == mode && !current.dry_run {
+            return;
+        }
+        self.update_flight_config(|f| {
+            f.mode = mode;
+            f.dry_run = false;
+        });
     }
 }
 

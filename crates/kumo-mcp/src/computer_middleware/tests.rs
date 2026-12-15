@@ -1467,7 +1467,7 @@ async fn get_window_state_translates_pre_downscale_box_to_long_edge_bound() {
 }
 
 #[test]
-fn augment_tools_list_adds_batch_actions_and_new_parameters() {
+fn augment_tools_list_adds_the_four_semantic_tools_and_new_parameters() {
     let mut resp = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -1499,13 +1499,26 @@ fn augment_tools_list_adds_batch_actions_and_new_parameters() {
     });
     augment_tools_list_response(&mut resp, "computer-ccddeeff");
     let tools = resp["result"]["tools"].as_array().unwrap();
-    // 2 driver tools + the 5 KumoBot synthetics.
-    assert_eq!(tools.len(), 7);
-    assert!(tools.iter().any(|t| t["name"] == "batch_actions"));
-    assert!(tools.iter().any(|t| t["name"] == "wait_for_change"));
-    assert!(tools.iter().any(|t| t["name"] == "scroll_into_view"));
-    assert!(tools.iter().any(|t| t["name"] == "wait_for_window"));
-    assert!(tools.iter().any(|t| t["name"] == "list_screens"));
+    // 2 driver tools (still advertised on the wire) + the 4 semantic tools.
+    assert_eq!(tools.len(), 6);
+    for semantic in kumo_proto::COMPUTER_SEMANTIC_TOOLS {
+        assert!(
+            tools.iter().any(|t| t["name"] == *semantic),
+            "{semantic} missing"
+        );
+    }
+    for retired in [
+        "batch_actions",
+        "wait_for_change",
+        "scroll_into_view",
+        "wait_for_window",
+        "list_screens",
+    ] {
+        assert!(
+            !tools.iter().any(|t| t["name"] == retired),
+            "{retired} must not be advertised anymore"
+        );
+    }
     let gws = tools
         .iter()
         .find(|t| t["name"] == "get_window_state")
@@ -2568,4 +2581,655 @@ async fn live_win_focus_foreground_minimize_and_occlusion() {
         occluded
     );
     eprintln!("live_win_focus: all live checks passed");
+}
+
+
+/// The Phase-1 semantic surface: `computer_act` / `computer_find` /
+/// `computer_check` / `computer_say`, plus adaptive settle and browser
+/// routing.
+mod semantic_surface {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use serde_json::{json, Value};
+
+    use super::super::{
+        execute_computer_tool, execute_computer_tool_with_route, ComputerMiddlewareState,
+        RawDriverInvoker, SemanticRoute,
+    };
+
+    /// Driver stub keyed by tool name: `get_window_state` always answers with
+    /// the same tree, `list_windows` with the same window list, every other
+    /// verb pops the next scripted response (default `ok`).
+    #[derive(Default)]
+    struct SemanticDriver {
+        calls: Arc<Mutex<Vec<(String, Value)>>>,
+        captions: Arc<Mutex<Vec<String>>>,
+        tree: Value,
+        windows: Vec<Value>,
+        verbs: Arc<Mutex<VecDeque<Result<Value, String>>>>,
+        browser: Arc<Mutex<VecDeque<Result<Value, String>>>>,
+    }
+
+    impl SemanticDriver {
+        fn new(tree: Value, windows: Vec<Value>, verbs: Vec<Result<Value, String>>) -> Self {
+            Self {
+                tree,
+                windows,
+                verbs: Arc::new(Mutex::new(verbs.into())),
+                ..Self::default()
+            }
+        }
+
+        fn with_browser(mut self, responses: Vec<Result<Value, String>>) -> Self {
+            self.browser = Arc::new(Mutex::new(responses.into()));
+            self
+        }
+
+        fn calls(&self) -> Vec<(String, Value)> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn calls_of(&self, tool: &str) -> Vec<Value> {
+            self.calls()
+                .into_iter()
+                .filter(|(name, _)| name == tool)
+                .map(|(_, args)| args)
+                .collect()
+        }
+
+        fn captions(&self) -> Vec<String> {
+            self.captions.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl RawDriverInvoker for SemanticDriver {
+        async fn invoke_raw(&mut self, tool_name: &str, args: Value) -> Result<Value, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((tool_name.to_string(), args));
+            match tool_name {
+                "get_window_state" => Ok(self.tree.clone()),
+                "list_windows" => Ok(json!({
+                    "content": [{ "type": "text", "text": "windows" }],
+                    "structuredContent": { "windows": self.windows },
+                    "isError": false
+                })),
+                _ => {
+                    let mut queue = self.verbs.lock().unwrap();
+                    if queue.is_empty() {
+                        Ok(json!({
+                            "content": [{ "type": "text", "text": "ok" }],
+                            "isError": false
+                        }))
+                    } else {
+                        queue.pop_front().expect("checked non-empty")
+                    }
+                }
+            }
+        }
+
+        async fn invoke_browser(
+            &mut self,
+            server_id: &str,
+            tool_name: &str,
+            args: Value,
+        ) -> Result<Value, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((tool_name.to_string(), args));
+            let mut queue = self.browser.lock().unwrap();
+            if queue.is_empty() {
+                return Err(format!(
+                    "browser surface '{server_id}' has no channel on this dispatch path"
+                ));
+            }
+            queue.pop_front().expect("checked non-empty")
+        }
+
+        fn check_takeover(&self, _tool_name: &str) -> Option<String> {
+            None
+        }
+
+        fn note_caption(&self, caption: &str) {
+            self.captions.lock().unwrap().push(caption.to_string());
+        }
+    }
+
+    const RAW_REVISION: u64 = 1797123428894416;
+    const SNAPSHOT: &str = "s00000001";
+
+    /// A small non-browser window: one `Kaydet` button (or two when
+    /// `duplicate`), an `Ara` edit, and a Turkish password-named edit whose
+    /// `is_password` is explicitly false (so only the label rule can reject
+    /// it).
+    fn tree(duplicate: bool, raw_revision: u64) -> Value {
+        let mut elements = vec![
+            json!({
+                "element_index": 1,
+                "element_token": format!("{SNAPSHOT}:1"),
+                "role": "Button",
+                "label": "Kaydet",
+                "is_password": false,
+                "frame": { "x": 100, "y": 100, "w": 80, "h": 30 }
+            }),
+            json!({
+                "element_index": 2,
+                "element_token": format!("{SNAPSHOT}:2"),
+                "role": "Edit",
+                "label": "Ara",
+                "is_password": false,
+                "frame": { "x": 100, "y": 40, "w": 200, "h": 28 }
+            }),
+            json!({
+                "element_index": 3,
+                "element_token": format!("{SNAPSHOT}:3"),
+                "role": "Edit",
+                "label": "Şifre",
+                "is_password": false,
+                "frame": { "x": 100, "y": 80, "w": 200, "h": 28 }
+            }),
+        ];
+        if duplicate {
+            elements.push(json!({
+                "element_index": 4,
+                "element_token": format!("{SNAPSHOT}:4"),
+                "role": "Button",
+                "label": "Kaydet",
+                "is_password": false,
+                "frame": { "x": 100, "y": 200, "w": 80, "h": 30 }
+            }));
+        }
+        json!({
+            "content": [{ "type": "text", "text": "tree" }],
+            "structuredContent": {
+                "pid": 7700,
+                "window_id": 132144,
+                "snapshot_id": SNAPSHOT,
+                "ui_tree_revision": raw_revision,
+                "window_bounds": { "x": 0, "y": 0, "width": 900, "height": 600 },
+                "elements": elements,
+            },
+            "isError": false
+        })
+    }
+
+    fn window_list(raw_revision: u64) -> Vec<Value> {
+        vec![json!({
+            "pid": 7700,
+            "window_id": 132144,
+            "title": "Notlar",
+            "class_name": "Notepad",
+            "ui_tree_revision": raw_revision,
+        })]
+    }
+
+    fn window() -> Value {
+        json!({ "pid": 7700, "window_id": 132144 })
+    }
+
+    fn ok_result(text: &str) -> Value {
+        json!({ "content": [{ "type": "text", "text": text }], "isError": false })
+    }
+
+    fn error_result(text: &str) -> Value {
+        json!({ "content": [{ "type": "text", "text": text }], "isError": true })
+    }
+
+    /// One fresh read so the middleware cache holds the tree before the act
+    /// batch runs (a token/description target needs a cached snapshot).
+    async fn seed_cache(
+        state: &mut ComputerMiddlewareState,
+        driver: &mut SemanticDriver,
+        target: &str,
+    ) -> Value {
+        execute_computer_tool(
+            state,
+            driver,
+            "computer_find",
+            json!({ "target": target, "window": window() }),
+            false,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn act_three_steps_stops_at_the_first_failure_and_observes_once() {
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut driver = SemanticDriver::new(
+            tree(false, RAW_REVISION),
+            window_list(RAW_REVISION),
+            vec![
+                Ok(ok_result("clicked")),
+                Ok(error_result("type_text refused by the driver")),
+                Ok(ok_result("never-runs")),
+            ],
+        );
+        let seeded = seed_cache(&mut state, &mut driver, "Ara").await;
+        let token = seeded["structuredContent"]["element_token"]
+            .as_str()
+            .expect("a unique token")
+            .to_string();
+        let reads_before = driver.calls_of("get_window_state").len();
+
+        let res = execute_computer_tool(
+            &mut state,
+            &mut driver,
+            "computer_act",
+            json!({
+                "intent": "kaydet",
+                "window": window(),
+                "steps": [
+                    { "verb": "click", "target": "650,560", "caption": "Kaydet'e bas" },
+                    { "verb": "type_text", "target": token, "text": "merhaba" },
+                    { "verb": "press_key", "keys": "Enter" }
+                ]
+            }),
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res["isError"], true, "{res}");
+        assert_eq!(res["structuredContent"]["stopped_at_step"], 2);
+        assert_eq!(res["structuredContent"]["executed"], 2, "{res}");
+        assert_eq!(res["structuredContent"]["planned"], 3);
+        assert_eq!(
+            res["structuredContent"]["observed"], true,
+            "the consolidated observation ran: {res}"
+        );
+        assert!(
+            res["structuredContent"]["observation"]["snapshot_id"] == SNAPSHOT,
+            "{}",
+            res["structuredContent"]
+        );
+        // The third step never fired, and the failed one is named.
+        assert_eq!(driver.calls_of("press_key").len(), 0);
+        assert_eq!(driver.calls_of("click").len(), 1);
+        assert_eq!(driver.calls_of("type_text").len(), 1);
+        // ONE consolidated re-read for the whole batch (plus the seed read).
+        assert_eq!(
+            driver.calls_of("get_window_state").len(),
+            reads_before + 1,
+            "the batch must not walk the tree per step"
+        );
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("2/3 adım yürütüldü"), "{text}");
+        assert!(text.contains("2. adımda durdu"), "{text}");
+        assert_eq!(
+            driver.captions().first().map(String::as_str),
+            Some("Kaydet'e bas")
+        );
+        assert_eq!(driver.captions().last().map(String::as_str), Some(""));
+    }
+
+    #[tokio::test]
+    async fn act_refuses_to_reuse_a_token_whose_last_action_was_unverified() {
+        // The baseline: one real read maps the window's raw revision onto the
+        // small counter the settle compares against.
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut driver = SemanticDriver::new(
+            tree(false, RAW_REVISION),
+            window_list(RAW_REVISION),
+            Vec::new(),
+        );
+        let found = seed_cache(&mut state, &mut driver, "Kaydet").await;
+        assert_eq!(found["structuredContent"]["found"], true, "{found}");
+        assert_eq!(
+            found["structuredContent"]["element_token"],
+            format!("{SNAPSHOT}:1")
+        );
+
+        // Two clicks on the same token: the settle sees the SAME revision
+        // (the enumeration reports the revision the read already recorded),
+        // so the first action is Unverified and the second reuse is refused.
+        let res = execute_computer_tool(
+            &mut state,
+            &mut driver,
+            "computer_act",
+            json!({
+                "window": window(),
+                "steps": [
+                    { "verb": "click", "target": "s00000001:1" },
+                    { "verb": "click", "target": "s00000001:1" },
+                    { "verb": "press_key", "keys": "Enter" }
+                ]
+            }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["isError"], true, "{res}");
+        assert_eq!(res["structuredContent"]["stopped_at_step"], 2);
+        assert_eq!(
+            res["structuredContent"]["results"][1]["error_code"],
+            "unverified_token_repeat_refused",
+            "{}",
+            res["structuredContent"]
+        );
+        assert_eq!(
+            res["structuredContent"]["unverified_tokens"],
+            json!([format!("{SNAPSHOT}:1")])
+        );
+        assert_eq!(driver.calls_of("click").len(), 1, "no blind repeat");
+        assert_eq!(driver.calls_of("press_key").len(), 0);
+        // Every settle tick is a light poll, and the batch still walked the
+        // tree exactly once.
+        assert_eq!(state.last_read_cost().full_tree_reads, 1);
+        assert!(state.last_read_cost().light_polls >= 3);
+        assert!(state.is_unverified_token("s00000001:1"));
+    }
+
+    #[tokio::test]
+    async fn find_returns_a_token_when_unique_and_candidates_when_ambiguous() {
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut driver =
+            SemanticDriver::new(tree(false, RAW_REVISION), window_list(RAW_REVISION), Vec::new());
+        let unique = execute_computer_tool(
+            &mut state,
+            &mut driver,
+            "computer_find",
+            json!({ "target": "Kaydet", "window": window() }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(unique["structuredContent"]["unique"], true, "{unique}");
+        assert_eq!(
+            unique["structuredContent"]["element_token"],
+            format!("{SNAPSHOT}:1")
+        );
+        assert_eq!(unique["structuredContent"]["role"], "Button");
+        assert_eq!(unique["structuredContent"]["label"], "Kaydet");
+        assert_eq!(unique["structuredContent"]["rect"]["w"], 80.0);
+        assert_eq!(unique["structuredContent"]["candidates"], json!([]));
+        // The Turkish password-named edit is rejected by the label rule and
+        // that count is always reported.
+        assert_eq!(unique["structuredContent"]["rejected_sensitive"], 1);
+        assert_eq!(driver.calls_of("get_window_state").len(), 1);
+
+        // Two identical `Kaydet` buttons: no token, the scored set instead.
+        let mut duplicate =
+            SemanticDriver::new(tree(true, RAW_REVISION), window_list(RAW_REVISION), Vec::new());
+        let ambiguous = execute_computer_tool(
+            &mut state,
+            &mut duplicate,
+            "computer_find",
+            json!({ "target": "Kaydet", "window": window() }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ambiguous["structuredContent"]["unique"], false);
+        assert_eq!(ambiguous["structuredContent"]["found"], false);
+        assert_eq!(ambiguous["structuredContent"]["element_token"], Value::Null);
+        let candidates = ambiguous["structuredContent"]["candidates"]
+            .as_array()
+            .expect("candidate list");
+        // Both `Kaydet` buttons survive as equal top candidates; a zero-score
+        // survivor (`Ara`) rides along but is not in the ambiguity band.
+        let kaydet: Vec<&Value> = candidates
+            .iter()
+            .filter(|candidate| candidate["label"] == "Kaydet")
+            .collect();
+        assert_eq!(kaydet.len(), 2, "{candidates:?}");
+        assert!(kaydet.iter().all(|candidate| candidate["is_margin"] == true));
+        assert!(
+            candidates.len() <= 24,
+            "the candidate set is capped at 24: {candidates:?}"
+        );
+        assert_eq!(ambiguous["structuredContent"]["rejected_sensitive"], 1);
+        let text = ambiguous["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("belirsiz"), "{text}");
+        assert!(text.contains("3 aday"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn check_answers_only_with_an_exact_selector_and_never_dumps_the_tree() {
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut driver =
+            SemanticDriver::new(tree(false, RAW_REVISION), window_list(RAW_REVISION), Vec::new());
+
+        // No exact selector: null answer, a decider is needed, the digest is
+        // bounded.
+        let vague = execute_computer_tool(
+            &mut state,
+            &mut driver,
+            "computer_check",
+            json!({ "question": "Kaydet düğmesi var mı?", "window": window() }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(vague["structuredContent"]["answer"], Value::Null, "{vague}");
+        assert_eq!(vague["structuredContent"]["needs_decider"], true);
+        let digest = &vague["structuredContent"]["digest"];
+        assert_eq!(digest["elements"], 3);
+        assert!(digest["roles"]
+            .as_array()
+            .is_some_and(|rows| rows.len() <= 8));
+        assert!(
+            vague["content"][0]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("needs_decider")),
+            "{vague}"
+        );
+        assert!(
+            !vague["content"][0]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("element_token")),
+            "a digest never carries the tree: {vague}"
+        );
+
+        // The deterministic form answers.
+        let present = execute_computer_tool(
+            &mut state,
+            &mut driver,
+            "computer_check",
+            json!({ "question": "role=Button label=\"Kaydet\" var mı?", "window": window() }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(present["structuredContent"]["answer"], true, "{present}");
+        assert_eq!(present["structuredContent"]["needs_decider"], false);
+        assert_eq!(present["structuredContent"]["selector"]["role"], "Button");
+
+        // The absence form answers `true` for an element that is not there.
+        let absent = execute_computer_tool(
+            &mut state,
+            &mut driver,
+            "computer_check",
+            json!({ "question": "role=Button label=\"Sil\" yok mu?", "window": window() }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(absent["structuredContent"]["answer"], true, "{absent}");
+        assert_eq!(
+            absent["structuredContent"]["selector"]["expect_present"],
+            false
+        );
+    }
+
+    #[tokio::test]
+    async fn say_publishes_a_capped_caption_and_never_calls_the_driver() {
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut driver =
+            SemanticDriver::new(tree(false, RAW_REVISION), window_list(RAW_REVISION), Vec::new());
+        let long = "a".repeat(300);
+        let res = execute_computer_tool(
+            &mut state,
+            &mut driver,
+            "computer_say",
+            json!({ "text": format!("  {long}  "), "target_ref": "s00000001:1" }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["isError"], false);
+        assert_eq!(res["structuredContent"]["narrated"], true);
+        assert_eq!(
+            res["structuredContent"]["target_ref"], "s00000001:1",
+            "the ref is echoed, never resolved"
+        );
+        let captions = driver.captions();
+        assert_eq!(captions.len(), 1);
+        assert_eq!(captions[0].chars().count(), 200, "capped at 200 chars");
+        assert!(
+            driver.calls().is_empty(),
+            "narration must not touch the driver: {:?}",
+            driver.calls()
+        );
+        assert_eq!(state.last_read_cost().total(), 0, "no read cost at all");
+
+        // Whitespace-only text is refused, not narrated.
+        let refused = execute_computer_tool(
+            &mut state,
+            &mut driver,
+            "computer_say",
+            json!({ "text": "   " }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(refused["isError"], true);
+        assert_eq!(refused["structuredContent"]["error_code"], "invalid_text");
+    }
+
+    #[tokio::test]
+    async fn act_routes_a_prose_click_to_the_browser_and_notes_the_desktop_fallback() {
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut driver =
+            SemanticDriver::new(tree(false, RAW_REVISION), window_list(RAW_REVISION), Vec::new())
+                .with_browser(vec![
+                    Ok(ok_result("browser clicked")),
+                    Err("browser tab closed".into()),
+                ]);
+        // One seed read so a prose target is resolvable on the desktop path
+        // after the browser attempt fails.
+        let _ = seed_cache(&mut state, &mut driver, "Kaydet").await;
+        let reads_before = driver.calls_of("get_window_state").len();
+        let res = execute_computer_tool_with_route(
+            &mut state,
+            &mut driver,
+            "computer_act",
+            json!({
+                "window": window(),
+                "steps": [
+                    { "verb": "click", "target": "Kaydet düğmesi" },
+                    { "verb": "click", "target": "Kaydet" }
+                ]
+            }),
+            false,
+            Some(SemanticRoute::Browser { server_id: "browser-ccddeeff".to_string() }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["structuredContent"]["executed"], 2, "{res}");
+        assert_eq!(
+            res["structuredContent"]["routes"][0]["tool"],
+            "browser_click"
+        );
+        assert_eq!(driver.calls_of("browser_click").len(), 2, "both steps tried");
+        // Step 1 was answered by the browser; step 2 fell back to exactly one
+        // desktop click (the step was not dropped).
+        assert_eq!(driver.calls_of("click").len(), 1);
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("masaüstü yoluna düşüldü"),
+            "the fallback is stated in the text: {text}"
+        );
+        assert_eq!(driver.calls_of("get_window_state").len(), reads_before + 1);
+    }
+
+    #[tokio::test]
+    async fn act_falls_back_to_the_desktop_when_the_browser_channel_is_unavailable() {
+        // No browser channel at all: the desktop path answers, with a note —
+        // the step is never dropped.
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut driver =
+            SemanticDriver::new(tree(false, RAW_REVISION), window_list(RAW_REVISION), Vec::new());
+        let _ = seed_cache(&mut state, &mut driver, "Kaydet").await;
+        let res = execute_computer_tool_with_route(
+            &mut state,
+            &mut driver,
+            "computer_act",
+            json!({ "window": window(), "steps": [{ "verb": "click", "target": "Kaydet" }] }),
+            false,
+            Some(SemanticRoute::Browser { server_id: "browser-ccddeeff".to_string() }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["isError"], false, "{res}");
+        assert_eq!(driver.calls_of("browser_click").len(), 1);
+        assert_eq!(
+            driver.calls_of("click").len(),
+            1,
+            "the desktop path really fired: {:?}",
+            driver.calls()
+        );
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("çağrılamadı"), "{text}");
+        assert!(text.contains("masaüstü yoluna düşüldü"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn find_routes_to_the_browser_and_falls_back_to_the_desktop_read() {
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut driver =
+            SemanticDriver::new(tree(false, RAW_REVISION), window_list(RAW_REVISION), Vec::new())
+                .with_browser(vec![Ok(ok_result("- button \"Kaydet\" [ref=e5]"))]);
+        let res = execute_computer_tool_with_route(
+            &mut state,
+            &mut driver,
+            "computer_find",
+            json!({ "target": "Kaydet", "window": window() }),
+            false,
+            Some(SemanticRoute::Browser { server_id: "browser-ccddeeff".to_string() }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["structuredContent"]["surface"], "browser", "{res}");
+        assert_eq!(
+            res["structuredContent"]["browser_server"],
+            "browser-ccddeeff"
+        );
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("tarayıcı yolu"), "{text}");
+        assert_eq!(
+            driver.calls_of("get_window_state").len(),
+            0,
+            "the browser answered: no desktop tree walk"
+        );
+
+        // A failing browser find falls back to the desktop read with the note.
+        let mut driver =
+            SemanticDriver::new(tree(false, RAW_REVISION), window_list(RAW_REVISION), Vec::new())
+                .with_browser(vec![Err("no browser session".into())]);
+        let fallback = execute_computer_tool_with_route(
+            &mut state,
+            &mut driver,
+            "computer_find",
+            json!({ "target": "Kaydet", "window": window() }),
+            false,
+            Some(SemanticRoute::Browser { server_id: "browser-ccddeeff".to_string() }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fallback["structuredContent"]["surface"], "desktop");
+        assert_eq!(fallback["structuredContent"]["unique"], true);
+        assert!(
+            fallback["structuredContent"]["route_note"]
+                .as_str()
+                .is_some_and(|note| note.contains("masaüstü okumasına düşüldü")),
+            "{fallback}"
+        );
+        assert_eq!(driver.calls_of("get_window_state").len(), 1);
+    }
 }

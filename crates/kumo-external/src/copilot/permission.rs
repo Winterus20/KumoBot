@@ -5,8 +5,9 @@ use async_trait::async_trait;
 use copilot_sdk::handler::{PermissionHandler, PermissionResult};
 use copilot_sdk::types::{PermissionRequestData, PermissionRequestKind, RequestId, SessionId};
 use kumo_proto::{
-    is_computer_surface_server, mask_approval_payload_value, mcp_server_id_from_tool_name,
-    mcp_surface_claim_from_tool_name, ApprovalKind, ApprovalStatus, ComputerPermissionLevel,
+    is_computer_surface_server, is_model_visible_computer_tool_for_flight,
+    mask_approval_payload_value, mcp_server_id_from_tool_name, mcp_surface_claim_from_tool_name,
+    ApprovalKind, ApprovalStatus, ComputerFlightConfig, ComputerPermissionLevel,
     COMPUTER_SYNTHETIC_TOOLS, COMPUTER_TOOL_ALLOWLIST,
 };
 use tokio::sync::{mpsc, Notify};
@@ -28,6 +29,12 @@ pub struct KumoCopilotPermissionHandler {
     /// prompting; `AskAll` keep the ask-first behavior. It never
     /// affects shell/write/general requests.
     pub permission_level: ComputerPermissionLevel,
+    /// The bot's flight config (set per turn in `copilot::turn`, so it is
+    /// live for every request). `Guide` withholds the mutating semantic
+    /// tool, so a `computer_act` relay call is refused here as well instead
+    /// of being passed through — the engine keeps its own refusal too, so
+    /// this layer is the second line, never the only one.
+    pub flight: Option<ComputerFlightConfig>,
     /// The store the `Open` audit row is written to; an unwritable row
     /// denies the action instead of running it unrecorded.
     pub db: kumo_store::Db,
@@ -69,6 +76,44 @@ pub fn copilot_approval_kind(data: &PermissionRequestData, summary: &str) -> App
     map_copilot_permission_kind(data.kind.as_ref())
 }
 
+/// Whether this Copilot permission request is a verified semantic computer
+/// relay call — the single-authority pass-through set.
+///
+/// The shared rule (the four semantic model-surface names, the registered
+/// `computer-` relay id and the shapes a real adapter sends) lives in
+/// [`crate::relay`], so this bridge and the ACP one cannot disagree about
+/// it. Verified relay calls are answered `approve_once()` because
+/// `kumod computer-proxy` routes them directly into `ComputerEngine`, which
+/// owns single-authority approval and durable v22 audit — a second approval
+/// card or audit row here would be exactly that duplicate.
+///
+/// This wrapper owns only the Copilot shape answer: the candidate strings
+/// the SDK payload carries, and the kind exclusion. A `Shell`/`Write`
+/// request is never a relay call: the runtime performs that action itself
+/// and the relay/engine never sees it, so a semantic name riding one is a
+/// lie about which surface acts and keeps the ordinary gate path. A
+/// missing kind stays eligible, because the host must not depend on one CLI
+/// version reporting the MCP kind.
+pub fn is_verified_computer_relay_request(data: &PermissionRequestData, summary: &str) -> bool {
+    verified_relay_request(data, summary).is_some()
+}
+
+/// [`is_verified_computer_relay_request`] with the identity the flight
+/// verdict needs.
+fn verified_relay_request(
+    data: &PermissionRequestData,
+    summary: &str,
+) -> Option<crate::relay::VerifiedRelayCall> {
+    if matches!(
+        data.kind,
+        Some(PermissionRequestKind::Shell) | Some(PermissionRequestKind::Write)
+    ) {
+        return None;
+    }
+    let candidates = permission_candidates(data, summary);
+    crate::relay::verified_relay_call(&candidates)
+}
+
 /// Whether this Copilot permission request names a computer-surface server.
 ///
 /// Core token rule shared with the ACP bridge
@@ -83,6 +128,9 @@ pub fn copilot_approval_kind(data: &PermissionRequestData, summary: &str) -> App
 /// a bare surface server id, or a bare `browser_*`/`computer_*` tool name.
 /// Prefix comparisons are case-insensitive, exactly as on the ACP side
 /// (the proto parsers are byte-exact, so they run on a lowercased copy).
+///
+/// The `browser-` half of that rule is unchanged by the semantic relay
+/// pass-through above: a Playwright call keeps the ordinary ask/audit path.
 ///
 /// Deliberately **not** carried over from ACP: the title-verb heuristic
 /// and the `rawInput`/`content` deep scan. The Copilot payload is the
@@ -101,37 +149,6 @@ pub fn copilot_approval_kind(data: &PermissionRequestData, summary: &str) -> App
 /// the exact id (`browser-ccddeeff`) back to us. The title/tool-name fields
 /// are consulted too because the SDK host must not depend on one CLI
 /// version's payload shape.
-/// Whether this Copilot permission request names a verified KumoBot
-/// `computer-*` relay server (`computer-<id>` or `mcp__computer-<id>__<tool>`).
-///
-/// Verified `computer-*` relay calls are passed through with `approve_once()`
-/// because `kumod computer-proxy` routes them directly into `ComputerEngine`,
-/// which owns single-authority approval and durable v22 audit.
-pub fn is_verified_computer_relay_request(data: &PermissionRequestData, summary: &str) -> bool {
-    permission_candidates(data, summary).iter().any(|candidate| {
-        candidate.split_whitespace().any(|token| {
-            let token = token.trim_matches(|c: char| {
-                !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
-            });
-            if token.is_empty() {
-                return false;
-            }
-            let lower = token.to_ascii_lowercase();
-            if let Some(server_id) = mcp_server_id_from_tool_name(&lower) {
-                if server_id.starts_with("computer-") && server_id.len() > "computer-".len() {
-                    return true;
-                }
-            }
-            if let Some(claim) = mcp_surface_claim_from_tool_name(&lower) {
-                if claim.starts_with("computer-") && claim.len() > "computer-".len() {
-                    return true;
-                }
-            }
-            lower.starts_with("computer-") && lower.len() > "computer-".len()
-        })
-    })
-}
-
 pub fn is_computer_surface_permission_request(data: &PermissionRequestData, summary: &str) -> bool {
     permission_candidates(data, summary)
         .iter()
@@ -309,14 +326,49 @@ impl PermissionHandler for KumoCopilotPermissionHandler {
         data: PermissionRequestData,
     ) -> PermissionResult {
         let summary = summarize_copilot_permission(&data);
-        // Single-authority pass-through for verified `computer-*` relay calls:
-        // `kumod computer-proxy` routes them directly into `ComputerEngine`,
-        // which owns approval (`AskAll`/`Automatic`/`Open`) and v22 audit.
-        if is_verified_computer_relay_request(&data, &summary) {
+        // Single-authority pass-through for verified semantic computer relay
+        // calls: `kumod computer-proxy` routes them directly into
+        // `ComputerEngine`, which owns approval (`AskAll`/`Automatic`/`Open`),
+        // the `Guide` flight refusal and v22 audit.
+        if let Some(relay) = verified_relay_request(&data, &summary) {
+            if !is_model_visible_computer_tool_for_flight(
+                relay.flight_server_id(),
+                relay.tool.canonical_name(),
+                self.flight.as_ref(),
+            ) {
+                // `Guide` withholds `computer_act` from the model surface, so
+                // a relay call naming it is refused here too instead of being
+                // passed through: the runtime must not learn "approved, then
+                // refused by the engine" as a retry loop. Reads
+                // (`computer_find`/`computer_check`) and `computer_say` stay
+                // passed through.
+                tracing::warn!(
+                    bot_id = self.bot_id.as_str(),
+                    session_id = session_id.as_str(),
+                    tool = relay.tool.canonical_name(),
+                    server_id = relay.flight_server_id(),
+                    "semantic computer relay call refused: the bot's Guide flight withholds the mutating semantic tool"
+                );
+                if let Some(tx) = &self.event_tx {
+                    let _ = tx
+                        .send(ExternalAgentEvent::ApprovalDeclined {
+                            summary,
+                            reason: Some(
+                                "computer_act is withheld by the bot's Guide flight".to_string(),
+                            ),
+                        })
+                        .await;
+                }
+                return PermissionResult::reject(Some(
+                    "computer_act is withheld by the bot's Guide flight".to_string(),
+                ));
+            }
             tracing::info!(
                 bot_id = self.bot_id.as_str(),
                 session_id = session_id.as_str(),
-                "verified computer-* relay call passed through (single authority in ComputerEngine)"
+                tool = relay.tool.canonical_name(),
+                server_id = relay.flight_server_id(),
+                "verified semantic computer relay call passed through (single authority in ComputerEngine)"
             );
             return PermissionResult::approve_once();
         }
@@ -470,6 +522,19 @@ mod tests {
         PermissionRequestData {
             kind: Some(PermissionRequestKind::Mcp),
             tool_call_id: Some("tc_mcp".into()),
+            managed_approval_required: None,
+            managed_settings_enabled: false,
+            extra: json!({ "permissionRequest": inner }),
+        }
+    }
+
+    fn request_with(
+        kind: Option<PermissionRequestKind>,
+        inner: serde_json::Value,
+    ) -> PermissionRequestData {
+        PermissionRequestData {
+            kind,
+            tool_call_id: None,
             managed_approval_required: None,
             managed_settings_enabled: false,
             extra: json!({ "permissionRequest": inner }),
@@ -678,8 +743,78 @@ mod tests {
         );
     }
 
+    #[test]
+    fn semantic_relay_detection_accepts_the_four_names_and_refuses_other_titles() {
+        // The model surface is exactly COMPUTER_SEMANTIC_TOOLS: every shape
+        // the runtime sends must reach the single-authority pass-through, or
+        // the call gets a second approval card and a second audit row beside
+        // the engine's.
+        for inner in [
+            json!({ "kind": "mcp", "serverName": "computer-y", "toolName": "computer_act" }),
+            json!({ "kind": "mcp", "serverName": "computer-y", "toolName": "computer_find" }),
+            json!({ "kind": "mcp", "serverName": "other", "toolName": "computer_check" }),
+            json!({ "kind": "mcp", "serverName": "other", "toolName": "computer-say" }),
+            json!({ "kind": "mcp", "toolTitle": "MCP Tool Computer Act" }),
+            json!({ "kind": "mcp", "toolTitle": "MCP Tool computer_say" }),
+            json!({ "kind": "mcp", "serverName": "computer-y", "name": "COMPUTER_ACT" }),
+        ] {
+            let req = mcp_request(inner.clone());
+            let summary = summarize_copilot_permission(&req);
+            assert!(
+                is_verified_computer_relay_request(&req, &summary),
+                "semantic name must be a verified relay call: {inner}"
+            );
+        }
+
+        // Any other compound tool title is not a relay call: the retired
+        // title-verb heuristic and a bare `computer-<id>` token are no
+        // longer evidence, and a shell/write claim is adapter-local.
+        for (kind, inner) in [
+            (
+                Some(PermissionRequestKind::Mcp),
+                json!({ "kind": "mcp", "serverName": "github", "toolName": "create_issue" }),
+            ),
+            (
+                Some(PermissionRequestKind::Mcp),
+                json!({ "kind": "mcp", "serverName": "computer-y", "toolName": "get_window_state" }),
+            ),
+            (
+                Some(PermissionRequestKind::Mcp),
+                json!({ "kind": "mcp", "serverName": "browser-b1", "toolName": "browser_navigate" }),
+            ),
+            (
+                Some(PermissionRequestKind::Mcp),
+                json!({ "kind": "mcp", "serverName": "computer-y" }),
+            ),
+            (
+                Some(PermissionRequestKind::Mcp),
+                json!({ "kind": "mcp", "toolTitle": "Bilgisayar (cua-driver): list_windows" }),
+            ),
+            (
+                Some(PermissionRequestKind::Shell),
+                json!({ "kind": "shell", "fullCommandText": "computer_act --run" }),
+            ),
+            (
+                Some(PermissionRequestKind::Write),
+                json!({ "kind": "write", "path": "src/main.rs", "toolName": "computer_act" }),
+            ),
+            (
+                Some(PermissionRequestKind::Mcp),
+                json!({ "kind": "mcp", "serverName": "other", "toolName": "mcp__computer-y__evil__computer_act" }),
+            ),
+        ] {
+            let req = request_with(kind, inner.clone());
+            let summary = summarize_copilot_permission(&req);
+            assert!(
+                !is_verified_computer_relay_request(&req, &summary),
+                "must not pass through: {inner}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn computer_action_request_is_explicit_none_and_never_becomes_durable() {
+        let _tracing = crate::test_support::tracing_lock().await;
         let db = kumo_store::Db::open_in_memory().unwrap();
         let (event_tx, mut event_rx) = broadcast::channel::<EventEnvelope>(32);
         let gate = ApprovalGate::with_broadcaster(db.clone(), event_tx);
@@ -717,6 +852,7 @@ mod tests {
             bot_id: "bot_cp_surface".into(),
             // AskAll: the ask-first behavior this explicit-none test pins.
             permission_level: ComputerPermissionLevel::AskAll,
+            flight: None,
             db: db.clone(),
             timeout: Duration::from_secs(10),
             event_tx: None,
@@ -769,10 +905,192 @@ mod tests {
         assert_eq!(stored[0].kind, ApprovalKind::ComputerAction);
     }
 
+    #[tokio::test]
+    async fn relay_pass_through_writes_no_gate_row_and_no_audit_row() {
+        let _tracing = crate::test_support::tracing_lock().await;
+        let db = kumo_store::Db::open_in_memory().unwrap();
+        let (event_tx, _) = broadcast::channel::<EventEnvelope>(32);
+        let gate = ApprovalGate::with_broadcaster(db.clone(), event_tx);
+        let req = mcp_request(json!({
+            "kind": "mcp",
+            "serverName": "computer-y",
+            "toolName": "computer_act",
+            "toolTitle": "MCP Tool computer_act",
+            "args": { "steps": ["click"] },
+        }));
+
+        // At both asking levels the engine is the single authority: no gate
+        // row (no second approval card), no durable audit row (its v22 row is
+        // the only one), and the runtime is only ever told "approve once".
+        for level in [
+            ComputerPermissionLevel::AskAll,
+            ComputerPermissionLevel::Open,
+        ] {
+            let handler = KumoCopilotPermissionHandler {
+                approval_gate: gate.clone(),
+                bot_id: "bot_cp_relay".into(),
+                permission_level: level,
+                flight: None,
+                db: db.clone(),
+                timeout: Duration::from_secs(10),
+                event_tx: None,
+                cancel_notify: Arc::new(Notify::new()),
+            };
+            let res = handler
+                .handle(
+                    "cp_sess_relay".into(),
+                    RequestId::from("req_relay"),
+                    req.clone(),
+                )
+                .await;
+            assert!(
+                matches!(
+                    res,
+                    PermissionResult::Decision {
+                        decision: PermissionDecision::ApproveOnce(_),
+                        ..
+                    }
+                ),
+                "pass-through answers approve_once, never always ({level:?}): {res:?}"
+            );
+        }
+        let rows = gate.list(None).await.unwrap();
+        assert!(
+            rows.is_empty(),
+            "the relay call must not create an approval row: {rows:?}"
+        );
+        let trail = db
+            .list_computer_action_audit(Some("bot_cp_relay"), 10)
+            .await
+            .unwrap();
+        assert!(
+            trail.is_empty(),
+            "the relay call must not write an audit row: {trail:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn guide_flight_refuses_computer_act_and_keeps_the_observers_passing() {
+        let _tracing = crate::test_support::tracing_lock().await;
+        use kumo_proto::ComputerFlightMode;
+
+        let db = kumo_store::Db::open_in_memory().unwrap();
+        let (event_tx, _) = broadcast::channel::<EventEnvelope>(32);
+        let gate = ApprovalGate::with_broadcaster(db.clone(), event_tx);
+        let (ev_tx, mut ev_rx) = mpsc::channel::<ExternalAgentEvent>(32);
+        let handler_with = |flight: Option<kumo_proto::ComputerFlightConfig>| {
+            KumoCopilotPermissionHandler {
+                approval_gate: gate.clone(),
+                bot_id: "bot_cp_guide".into(),
+                permission_level: ComputerPermissionLevel::AskAll,
+                flight,
+                db: db.clone(),
+                timeout: Duration::from_secs(10),
+                event_tx: Some(ev_tx.clone()),
+                cancel_notify: Arc::new(Notify::new()),
+            }
+        };
+        let guide = Some(kumo_proto::ComputerFlightConfig {
+            mode: ComputerFlightMode::Guide,
+            ..Default::default()
+        });
+        let req_for = |tool: &str| {
+            mcp_request(json!({
+                "kind": "mcp",
+                "serverName": "computer-y",
+                "toolName": tool,
+            }))
+        };
+
+        // `Guide` withholds the mutating semantic tool: refused here too.
+        let res = handler_with(guide)
+            .handle(
+                "cp_sess_guide".into(),
+                RequestId::from("req_guide_act"),
+                req_for("computer_act"),
+            )
+            .await;
+        assert!(
+            matches!(
+                res,
+                PermissionResult::Decision {
+                    decision: PermissionDecision::Reject(_),
+                    ..
+                }
+            ),
+            "computer_act must be refused under Guide: {res:?}"
+        );
+
+        // The observers and the narrator stay passed through.
+        for tool in ["computer_find", "computer_check", "computer_say"] {
+            let res = handler_with(guide)
+                .handle(
+                    "cp_sess_guide".into(),
+                    RequestId::from("req_guide_obs"),
+                    req_for(tool),
+                )
+                .await;
+            assert!(
+                matches!(
+                    res,
+                    PermissionResult::Decision {
+                        decision: PermissionDecision::ApproveOnce(_),
+                        ..
+                    }
+                ),
+                "{tool} must keep the pass-through under Guide: {res:?}"
+            );
+        }
+
+        // The default flight (`Drive`) passes `computer_act` again.
+        let res = handler_with(None)
+            .handle(
+                "cp_sess_guide".into(),
+                RequestId::from("req_drive_act"),
+                req_for("computer_act"),
+            )
+            .await;
+        assert!(matches!(
+            res,
+            PermissionResult::Decision {
+                decision: PermissionDecision::ApproveOnce(_),
+                ..
+            }
+        ));
+
+        drop(ev_tx);
+        let mut declined_reason = None;
+        while let Some(ev) = ev_rx.recv().await {
+            if let ExternalAgentEvent::ApprovalDeclined { reason, .. } = ev {
+                declined_reason = reason;
+            }
+        }
+        let reason = declined_reason.expect("the refusal surfaces a declined event");
+        assert!(
+            reason.contains("Guide"),
+            "the refusal names the flight that withheld it: {reason}"
+        );
+
+        let rows = gate.list(None).await.unwrap();
+        assert!(
+            rows.is_empty(),
+            "no pass-through or guide refusal creates an approval row: {rows:?}"
+        );
+        let trail = db
+            .list_computer_action_audit(Some("bot_cp_guide"), 10)
+            .await
+            .unwrap();
+        assert!(
+            trail.is_empty(),
+            "no pass-through or guide refusal writes an audit row: {trail:?}"
+        );
+    }
+
     // Same thread-local subscriber constraint as the ACP sibling: keep the
     // future on this thread so the audit capture is deterministic.
     #[tokio::test(flavor = "current_thread")]
     async fn open_computer_surface_auto_allows_without_gate_row_and_audits() {
+        let _tracing = crate::test_support::tracing_lock().await;
         let db = kumo_store::Db::open_in_memory().unwrap();
         let (event_tx, mut event_rx) = broadcast::channel::<EventEnvelope>(32);
         let gate = ApprovalGate::with_broadcaster(db.clone(), event_tx);
@@ -780,6 +1098,7 @@ mod tests {
             approval_gate: gate.clone(),
             bot_id: "bot_cp_open".into(),
             permission_level: ComputerPermissionLevel::Open,
+            flight: None,
             db: db.clone(),
             timeout: Duration::from_secs(10),
             event_tx: None,
@@ -932,6 +1251,7 @@ mod tests {
 
     #[tokio::test]
     async fn open_computer_surface_is_rejected_when_the_audit_row_cannot_be_written() {
+        let _tracing = crate::test_support::tracing_lock().await;
         let db = kumo_store::Db::open_in_memory().unwrap();
         let (event_tx, _) = broadcast::channel::<EventEnvelope>(32);
         let gate = ApprovalGate::with_broadcaster(db.clone(), event_tx);
@@ -947,6 +1267,7 @@ mod tests {
             approval_gate: gate.clone(),
             bot_id: "bot_cp_open_noaudit".into(),
             permission_level: ComputerPermissionLevel::Open,
+            flight: None,
             db: db.clone(),
             timeout: Duration::from_secs(10),
             event_tx: None,
@@ -987,6 +1308,7 @@ mod tests {
 
     #[tokio::test]
     async fn persisted_copilot_payload_masks_typed_secrets_but_keeps_safe_keys() {
+        let _tracing = crate::test_support::tracing_lock().await;
         let db = kumo_store::Db::open_in_memory().unwrap();
         let (event_tx, mut event_rx) = broadcast::channel::<EventEnvelope>(32);
         let gate = ApprovalGate::with_broadcaster(db.clone(), event_tx);
@@ -1016,6 +1338,7 @@ mod tests {
             bot_id: "bot_cp_mask".into(),
             // AskAll: the ask-first path whose durable row SEC-MASK pins.
             permission_level: ComputerPermissionLevel::AskAll,
+            flight: None,
             db: db.clone(),
             timeout: Duration::from_secs(10),
             event_tx: None,

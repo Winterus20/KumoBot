@@ -1,4 +1,5 @@
 mod bootstrap;
+mod computer_decider;
 pub mod computer_overlay;
 mod lifecycle;
 mod options;

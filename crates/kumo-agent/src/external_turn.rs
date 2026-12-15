@@ -1049,7 +1049,8 @@ mod tests {
             "get_window_state",
             "reading"
         ));
-        assert!(is_computer_tool_activity(&comp, "batch_actions", "steps"));
+        assert!(is_computer_tool_activity(&comp, "computer_act", "steps"));
+        assert!(is_computer_tool_activity(&comp, "computer_find", "finding"));
         assert!(is_computer_tool_activity(
             &comp,
             "computer-aabb1122/scroll",

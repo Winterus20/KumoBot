@@ -297,8 +297,14 @@ fn forbidden_code_exec_class(key: &str) -> Option<&'static str> {
     None
 }
 
-/// The exact cua-driver (0.73.7) tools the model surface may see on a
-/// `computer-` server (39 names; Faz C contract §1.7).
+/// The exact cua-driver (0.73.7) tools a `computer-` server may serve at all
+/// (39 names: 17 Reading + 22 Actions; Faz C contract §1.7) — the driver
+/// partition, not the model surface.
+///
+/// The model surface is the four semantic tools in [`COMPUTER_SEMANTIC_TOOLS`]:
+/// every name in this partition is withheld from it by
+/// [`MODEL_HIDDEN_COMPUTER_TOOLS`] and stays reachable only through KumoBot's
+/// own internal door (`McpManager::call_computer_internal_tool`).
 ///
 /// This is policy data, not driver configuration: the driver still advertises
 /// its full 63-tool surface and the dispatch gate plus the MCP manager's
@@ -351,33 +357,34 @@ pub const COMPUTER_TOOL_ALLOWLIST: &[&str] = &[
     "clipboard_write",
 ];
 
-/// KumoBot-synthesized tools served by the computer middleware/relay
-/// (never forwarded as raw driver tools; every step runs through KumoBot gates).
-/// This list is separate from [`COMPUTER_TOOL_ALLOWLIST`] above, which
-/// stays the exact 39-name cua-driver partition (17 Reading + 22 Actions):
-/// synthetics join the model surface through the chain in
-/// [`is_model_surface_tool_allowed`] instead of inflating the driver
-/// partition. Class split: `wait_for_change`, `wait_for_window` and
-/// `list_screens` are Reading tools, `scroll_into_view` (like
-/// `batch_actions`) is an Actions tool.
+/// The four semantic tools the model actually sees on a `computer-` server
+/// (`COMPUTER_SEMANTIC_TOOLS`, pinned below). The pre-v2 model menu (allowlisted
+/// driver verbs plus five middleware synthetics such as `batch_actions`) is
+/// replaced by four intent-level tools; low-level driver verbs stay inside
+/// the engine's step executor and never reach the model surface.
+///
+/// [`COMPUTER_TOOL_ALLOWLIST`] above stays the exact 39-name cua-driver
+/// partition (17 Reading + 22 Actions): synthetics join the model surface
+/// through the chain in [`is_model_surface_tool_allowed`] instead of inflating
+/// the driver partition, and every driver name is withheld from the model by
+/// [`MODEL_HIDDEN_COMPUTER_TOOLS`].
+///
+/// Class split: `computer_find` and `computer_check` read (free under
+/// `AskAll`), `computer_say` narrates without mutating the desktop, and
+/// `computer_act` is the only mutating semantic tool.
 pub const COMPUTER_SYNTHETIC_TOOLS: &[&str] = &[
-    "batch_actions",
-    "scroll_into_view",
-    "wait_for_change",
-    "wait_for_window",
-    "list_screens",
+    "computer_act",
+    "computer_find",
+    "computer_check",
+    "computer_say",
 ];
 
 /// KumoBot-synthesized tools that only read (never mutate the desktop):
-/// the Reading subset of [`COMPUTER_SYNTHETIC_TOOLS`]. `wait_for_change`
-/// polls reads until a change is observed, `wait_for_window` waits for a
-/// window to appear and `list_screens` enumerates displays; the other
-/// synthetics (`batch_actions`, `scroll_into_view`)
-/// act, so they stay mutations for takeover-holder purposes. Single source
-/// for the relay holder gate (`kumo-mcp::proxy`), whose mutation class must
-/// not refuse a read while the user holds control.
-pub const COMPUTER_SYNTHETIC_READ_TOOLS: &[&str] =
-    &["wait_for_change", "wait_for_window", "list_screens"];
+/// `computer_find` locates a target, `computer_check` answers a question about
+/// the screen. `computer_say` narrates through the overlay without mutating
+/// either, but it is not a read of the desktop state, and `computer_act` is the
+/// one mutating semantic tool — neither belongs here.
+pub const COMPUTER_SYNTHETIC_READ_TOOLS: &[&str] = &["computer_find", "computer_check"];
 
 /// Playwright tools that only observe the browser: the read partition of a
 /// `browser-` server.
@@ -417,9 +424,11 @@ pub fn is_browser_read_tool(raw_tool: &str) -> bool {
         .any(|allowed| forbidden_match_key(allowed) == key)
 }
 
-/// Computer tools KumoBot **withholds from the model surface** while the driver
-/// still serves them (17 names: the operating/diagnostic pool of
-/// `brain/research/2026-12-13-computer-use-arac-optimizasyon.md` §5.2/§7).
+/// Every cua-driver tool KumoBot **withholds from the model surface** (all 39
+/// allowlisted driver names) while the driver still serves them.
+///
+/// The model surface is exactly the four semantic tools in
+/// [`COMPUTER_SEMANTIC_TOOLS`]; low-level verbs are engine-internal.
 ///
 /// This is a **visibility mask above** [`COMPUTER_TOOL_ALLOWLIST`], never an
 /// edit of it: every name here stays in the driver partition, so the
@@ -430,25 +439,6 @@ pub fn is_browser_read_tool(raw_tool: &str) -> bool {
 /// non-model door is `McpManager::call_computer_internal_tool`), and only the
 /// model's selection surface loses them.
 ///
-/// Four clusters, each with a structural reason (research §5.2):
-///
-/// - **diagnostics/health**: `check_permissions`, `health_report`,
-///   `debug_window_info`, `get_guide`, `parse_visual_regions` — the middleware
-///   probes on failure and returns the finding inside the error text, so a
-///   model-issued health dump spends a turn on the tooling instead of the
-///   task. `parse_visual_regions` additionally needs the (uninstalled)
-///   perception plugin, so every call is a guaranteed wasted turn.
-/// - **session lifecycle**: `get_session`, `list_sessions`, `start_session`,
-///   `end_session` — the driver opens an implicit session on the first call
-///   and the label is not sticky; the lifecycle belongs to the middleware.
-/// - **cursor/presentation**: `get_cursor_position`, `get_agent_cursor_state`,
-///   `set_agent_cursor_enabled`, `set_agent_cursor_badge`,
-///   `set_agent_cursor_motion`, `set_agent_cursor_theme`, `set_window_frame`
-///   — presentation and geometry choices are the UI layer's; exposing them
-///   only fills the model's selection space with near-duplicates.
-/// - **screen geometry**: `get_screen_size` duplicates the visible synthetic
-///   `list_screens` (and `get_desktop_state` already carries the size).
-///
 /// Matching is the same normalized whole-name rule the allowlist uses
 /// ([`is_model_hidden_computer_tool`]); [`is_model_visible_computer_tool`] is
 /// the single model-surface verdict both the advertise filter and the dispatch
@@ -456,27 +446,47 @@ pub fn is_browser_read_tool(raw_tool: &str) -> bool {
 /// disjoint from [`COMPUTER_SYNTHETIC_TOOLS`] and must never intersect
 /// [`computer_surface_forbidden_tool`]; both invariants are pinned by test.
 pub const MODEL_HIDDEN_COMPUTER_TOOLS: &[&str] = &[
-    // Diagnostics / health.
-    "health_report",
-    "debug_window_info",
-    "check_permissions",
-    "get_guide",
-    "parse_visual_regions",
-    // Screen geometry (covered by the visible `list_screens` synthetic).
+    // Reading.
+    "list_windows",
+    "list_apps",
+    "get_window_state",
+    "get_desktop_state",
+    "zoom",
     "get_screen_size",
-    // Session lifecycle.
-    "get_session",
-    "list_sessions",
-    "start_session",
-    "end_session",
-    // Cursor / presentation.
     "get_cursor_position",
     "get_agent_cursor_state",
+    "check_permissions",
+    "health_report",
+    "debug_window_info",
+    "get_session",
+    "list_sessions",
+    "verify_state",
+    "get_guide",
+    "parse_visual_regions",
+    "clipboard_read",
+    // Actions.
+    "click",
+    "double_click",
+    "right_click",
+    "drag",
+    "scroll",
+    "type_text",
+    "press_key",
+    "hotkey",
+    "set_value",
+    "invoke_menu",
+    "bring_to_front",
+    "launch_app",
+    "kill_app",
+    "set_window_frame",
+    "move_cursor",
     "set_agent_cursor_enabled",
     "set_agent_cursor_badge",
     "set_agent_cursor_motion",
     "set_agent_cursor_theme",
-    "set_window_frame",
+    "start_session",
+    "end_session",
+    "clipboard_write",
 ];
 
 /// Whether `raw_tool` names a computer tool withheld from the model surface
@@ -490,8 +500,8 @@ pub fn is_model_hidden_computer_tool(raw_tool: &str) -> bool {
 
 /// The names the model actually sees on a `computer-` server: the
 /// [`COMPUTER_TOOL_ALLOWLIST`] partition plus [`COMPUTER_SYNTHETIC_TOOLS`],
-/// minus [`MODEL_HIDDEN_COMPUTER_TOOLS`] (28 names today: 22 driver + 6
-/// synthetic).
+/// minus [`MODEL_HIDDEN_COMPUTER_TOOLS`] (4 names today: the semantic tools
+/// only — every driver verb is masked).
 ///
 /// Order is stable (allowlist order, then synthetics) so tests can pin the
 /// exact surface. The returned list is *names only*: a caller still has to
@@ -549,6 +559,48 @@ pub fn is_computer_synthetic_read_tool(raw_tool: &str) -> bool {
     COMPUTER_SYNTHETIC_READ_TOOLS
         .iter()
         .any(|allowed| forbidden_match_key(allowed) == key)
+}
+
+/// The four semantic tools the model sees on a `computer-` server.
+///
+/// [`Self`] is the intent-level surface that replaced the pre-v2 model menu
+/// (driver verbs plus middleware synthetics): `computer_act` mutates (a batch
+/// of typed steps), `computer_find` locates a target and returns a fresh
+/// `element_token`, `computer_check` answers a yes/no question about the
+/// screen, and `computer_say` narrates through the overlay without mutating
+/// anything.
+pub const COMPUTER_SEMANTIC_TOOLS: &[&str] = COMPUTER_SYNTHETIC_TOOLS;
+
+/// Whether `raw_tool` names one of the semantic tools.
+pub fn is_computer_semantic_tool(raw_tool: &str) -> bool {
+    is_computer_synthetic_tool(raw_tool)
+}
+
+/// Whether `raw_tool` is the one **mutating** semantic tool (`computer_act`).
+///
+/// `computer_say` narrates but never changes the desktop, so it is not a
+/// mutation for takeover/approval purposes; `computer_act` is — a batch of
+/// steps may click, type or scroll.
+pub fn is_computer_semantic_mutation_tool(raw_tool: &str) -> bool {
+    forbidden_match_key(raw_tool) == forbidden_match_key("computer_act")
+}
+
+/// Whether a flight config withholds the mutating semantic tool
+/// ([`ComputerFlightConfig::is_guide`]).
+pub fn flight_hides_mutation_tools(flight: Option<&crate::ComputerFlightConfig>) -> bool {
+    flight.is_some_and(crate::ComputerFlightConfig::is_guide)
+}
+
+/// Flight-aware model-surface verdict: [`is_model_visible_computer_tool`] plus
+/// the `Guide` rule, which hides `computer_act` entirely so a guide-flight
+/// agent cannot mutate and can never enter a refusal loop.
+pub fn is_model_visible_computer_tool_for_flight(
+    server_id: &str,
+    raw_tool: &str,
+    flight: Option<&crate::ComputerFlightConfig>,
+) -> bool {
+    is_model_visible_computer_tool(server_id, raw_tool)
+        && !(flight_hides_mutation_tools(flight) && is_computer_semantic_mutation_tool(raw_tool))
 }
 
 /// Whether `raw_tool` passes the **driver-partition** layer for `server_id`:
@@ -1698,15 +1750,15 @@ mod tests {
     }
 
     #[test]
-    fn model_visibility_mask_withholds_seventeen_operating_and_diagnostic_tools() {
-        // The 17-name mask (research §5.2/§7): it sits ABOVE the allowlist and
-        // never edits it. Every hidden name is an allowlisted driver tool, none
-        // is a KumoBot synthetic, and none is a code-exec class name.
-        assert_eq!(MODEL_HIDDEN_COMPUTER_TOOLS.len(), 17);
+    fn model_visibility_mask_withholds_every_driver_tool() {
+        // The mask now covers the whole 39-name driver partition: the model
+        // surface is the four semantic tools only. It sits ABOVE the allowlist
+        // and never edits it; none is a KumoBot synthetic or code-exec class.
+        assert_eq!(MODEL_HIDDEN_COMPUTER_TOOLS.len(), 39);
         let mut unique = MODEL_HIDDEN_COMPUTER_TOOLS.to_vec();
         unique.sort();
         unique.dedup();
-        assert_eq!(unique.len(), 17, "hidden names are unique");
+        assert_eq!(unique.len(), 39, "hidden names are unique");
         for name in MODEL_HIDDEN_COMPUTER_TOOLS {
             assert!(
                 COMPUTER_TOOL_ALLOWLIST.contains(name),
@@ -1719,7 +1771,7 @@ mod tests {
             assert_eq!(
                 computer_surface_forbidden_tool(name),
                 None,
-                "{name} is withheld for selection economy, not for being unsafe"
+                "{name} is withheld for surface economy, not for being unsafe"
             );
             assert!(is_model_hidden_computer_tool(name), "{name}");
         }
@@ -1727,53 +1779,27 @@ mod tests {
         assert!(is_model_hidden_computer_tool("GetScreenSize"));
         assert!(is_model_hidden_computer_tool("setAgentCursorEnabled"));
         assert!(is_model_hidden_computer_tool("health-report"));
-        assert!(!is_model_hidden_computer_tool("click"));
-        assert!(!is_model_hidden_computer_tool("batch_actions"));
+        assert!(is_model_hidden_computer_tool("click"));
+        assert!(!is_model_hidden_computer_tool("computer_act"));
         assert!(!is_model_hidden_computer_tool(""));
     }
 
     #[test]
-    fn model_visible_surface_is_the_twenty_eight_names_the_model_sees() {
-        // 39 driver tools + 6 synthetics = 45; minus the 17-name mask = 28.
-        // Pinned name by name: shrinking the model menu is a deliberate
-        // decision, so an accidental extra/missing entry must fail loudly.
+    fn model_visible_surface_is_the_four_semantic_tools() {
+        // 39 driver tools + 4 semantic = 43; minus the 39-name mask = 4.
+        // Pinned name by name: this is the whole model menu now, so an
+        // accidental extra/missing entry must fail loudly.
         let visible = model_visible_computer_tools();
         assert_eq!(
             visible,
             vec![
-                // Reading (7 of 17 survive).
-                "list_windows",
-                "list_apps",
-                "get_window_state",
-                "get_desktop_state",
-                "zoom",
-                "verify_state",
-                "clipboard_read",
-                // Actions (15 of 22 survive).
-                "click",
-                "double_click",
-                "right_click",
-                "drag",
-                "scroll",
-                "type_text",
-                "press_key",
-                "hotkey",
-                "set_value",
-                "invoke_menu",
-                "bring_to_front",
-                "launch_app",
-                "kill_app",
-                "move_cursor",
-                "clipboard_write",
-                // KumoBot synthetics: all five stay visible.
-                "batch_actions",
-                "scroll_into_view",
-                "wait_for_change",
-                "wait_for_window",
-                "list_screens",
+                "computer_act",
+                "computer_find",
+                "computer_check",
+                "computer_say",
             ]
         );
-        assert_eq!(visible.len(), 27);
+        assert_eq!(visible.len(), 4);
         // The partition is closed under the mask: every allowlisted driver
         // tool or synthetic is either visible or hidden, never neither.
         for name in COMPUTER_TOOL_ALLOWLIST
@@ -1792,12 +1818,45 @@ mod tests {
         assert_eq!(
             visible.len() + MODEL_HIDDEN_COMPUTER_TOOLS.len(),
             COMPUTER_TOOL_ALLOWLIST.len() + COMPUTER_SYNTHETIC_TOOLS.len(),
-            "44 = 27 visible + 17 hidden"
+            "43 = 4 visible + 39 hidden"
         );
-        // Synthetics stay visible (batch_actions and list_screens included).
         for synthetic in COMPUTER_SYNTHETIC_TOOLS {
             assert!(visible.contains(synthetic), "{synthetic} must stay visible");
         }
+        // Guide flight withholds the one mutating semantic tool; the other
+        // three stay so the agent can still look, check and narrate.
+        let guide = crate::ComputerFlightConfig {
+            mode: crate::ComputerFlightMode::Guide,
+            ..Default::default()
+        };
+        assert!(!is_model_visible_computer_tool_for_flight(
+            "computer-ccddeeff",
+            "computer_act",
+            Some(&guide)
+        ));
+        assert!(is_model_visible_computer_tool_for_flight(
+            "computer-ccddeeff",
+            "computer_find",
+            Some(&guide)
+        ));
+        let drive = crate::ComputerFlightConfig::default();
+        assert!(is_model_visible_computer_tool_for_flight(
+            "computer-ccddeeff",
+            "computer_act",
+            Some(&drive)
+        ));
+        // Legacy `dry_run: true` with no written mode folds to DryRun, which
+        // still exposes the mutating tool (it refuses at execution instead).
+        let legacy = crate::ComputerFlightConfig {
+            dry_run: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            legacy.effective_mode(),
+            crate::ComputerFlightMode::DryRun
+        );
+        assert!(legacy.is_dry_run());
+        assert!(!legacy.is_guide());
     }
 
     #[test]
@@ -1808,11 +1867,7 @@ mod tests {
         assert_eq!(COMPUTER_TOOL_ALLOWLIST.len(), 39);
         assert_eq!(COMPUTER_TOOL_ALLOWLIST[16], "clipboard_read");
         assert_eq!(COMPUTER_TOOL_ALLOWLIST[17], "click");
-        // A hidden name keeps its original position (index 5, Reading).
-        assert_eq!(COMPUTER_TOOL_ALLOWLIST[5], "get_screen_size");
-        assert!(is_model_hidden_computer_tool(COMPUTER_TOOL_ALLOWLIST[5]));
-        // Hidden names occur on both sides of the boundary: the split is
-        // positional, not visibility-derived.
+        // The whole Reading section is withheld, not just part of it.
         let reading_hidden = COMPUTER_TOOL_ALLOWLIST[..17]
             .iter()
             .filter(|name| is_model_hidden_computer_tool(name))
@@ -1821,8 +1876,8 @@ mod tests {
             .iter()
             .filter(|name| is_model_hidden_computer_tool(name))
             .count();
-        assert_eq!(reading_hidden, 10, "10 Reading tools are withheld");
-        assert_eq!(action_hidden, 7, "7 Actions tools are withheld");
+        assert_eq!(reading_hidden, 17, "17 Reading tools are withheld");
+        assert_eq!(action_hidden, 22, "22 Actions tools are withheld");
     }
 
     #[test]
@@ -1848,14 +1903,43 @@ mod tests {
             assert!(!is_model_visible_computer_tool("computer-ccddeeff", hidden));
             assert!(is_model_surface_tool_allowed("computer-ccddeeff", hidden));
         }
-        // Normalized spellings decide identically.
-        assert!(!is_model_visible_computer_tool(
+        // Every driver verb is partitioned *and* masked, so the model surface
+        // carries none of them: `getWindowState` is an engine-internal read
+        // now, and so is the whole action section (`click`).
+        for driver in ["getWindowState", "getScreenSize", "click", "Click"] {
+            assert!(
+                is_model_surface_tool_allowed("computer-ccddeeff", driver),
+                "{driver} stays in the driver partition"
+            );
+            assert!(
+                !is_model_visible_computer_tool("computer-ccddeeff", driver),
+                "{driver} is withheld from the model surface"
+            );
+        }
+        // The four semantic tools are the visible half of the surface: each one
+        // is partition-allowed, not masked, and visible under any normalized
+        // spelling.
+        for semantic in COMPUTER_SEMANTIC_TOOLS {
+            assert!(
+                is_model_surface_tool_allowed("computer-ccddeeff", semantic),
+                "{semantic} joins through the synthetic chain"
+            );
+            assert!(
+                !is_model_hidden_computer_tool(semantic),
+                "{semantic} is never masked"
+            );
+            assert!(
+                is_model_visible_computer_tool("computer-ccddeeff", semantic),
+                "{semantic} is the model surface"
+            );
+        }
+        assert!(is_model_visible_computer_tool(
             "computer-ccddeeff",
-            "getScreenSize"
+            "computerAct"
         ));
         assert!(is_model_visible_computer_tool(
             "computer-ccddeeff",
-            "getWindowState"
+            "ComputerCheck"
         ));
         // Non-`computer-` servers are untouched by the mask: `browser-` keeps
         // its own rules, general servers are never gated here.
@@ -1901,65 +1985,122 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_batch_actions_is_allowed_while_raw_run_steps_stays_forbidden() {
-        assert_eq!(computer_surface_forbidden_tool("batch_actions"), None);
-        assert!(is_computer_synthetic_tool("batch_actions"));
-        assert!(is_computer_synthetic_tool("batchActions"));
+    fn synthetic_computer_act_is_allowed_while_raw_run_steps_stays_forbidden() {
+        // `computer_act` is the one mutating semantic tool: its payload is a
+        // batch of typed steps, so the raw step/script runners stay refused
+        // while the intent-level tool is partitioned and visible.
+        assert_eq!(computer_surface_forbidden_tool("computer_act"), None);
+        assert!(is_computer_synthetic_tool("computer_act"));
+        assert!(is_computer_synthetic_tool("computerAct"));
+        assert!(is_computer_semantic_tool("computer_act"));
+        assert!(is_computer_semantic_mutation_tool("computer_act"));
         assert!(is_model_surface_tool_allowed(
             "computer-ccddeeff",
+            "computer_act"
+        ));
+        assert!(is_model_visible_computer_tool(
+            "computer-ccddeeff",
+            "computer_act"
+        ));
+        // The raw runners stay out, whatever order the words take.
+        for raw in ["run_steps", "run_script", "script_run", "browser_run_steps"] {
+            assert!(
+                !is_model_surface_tool_allowed("computer-ccddeeff", raw),
+                "{raw} executes model-supplied code"
+            );
+            assert!(
+                computer_surface_forbidden_tool(raw).is_some(),
+                "{raw} carries a code-exec reason class"
+            );
+        }
+        // `batch_actions` (the pre-v2 middleware synthetic that wrapped the step
+        // batch) is retired: it is not forbidden, it simply is not a tool any
+        // more — the same payload rides inside `computer_act` now.
+        assert_eq!(computer_surface_forbidden_tool("batch_actions"), None);
+        assert!(!is_computer_synthetic_tool("batch_actions"));
+        assert!(!is_computer_semantic_tool("batch_actions"));
+        assert!(!is_computer_semantic_mutation_tool("batch_actions"));
+        assert!(!is_model_surface_tool_allowed(
+            "computer-ccddeeff",
             "batch_actions"
-        ));
-        assert!(!is_model_surface_tool_allowed(
-            "computer-ccddeeff",
-            "run_steps"
-        ));
-        assert!(!is_model_surface_tool_allowed(
-            "computer-ccddeeff",
-            "run_script"
         ));
     }
 
     #[test]
-    fn synthetic_wait_and_scroll_tools_are_allowed_and_not_forbidden() {
-        // Reading synthetic + Actions synthetic join via the synthetic
-        // chain; the driver allowlist partition itself is unchanged.
-        assert_eq!(COMPUTER_SYNTHETIC_TOOLS.len(), 5);
+    fn semantic_tools_are_allowed_and_not_forbidden() {
+        // The model surface is exactly these four names; the driver allowlist
+        // partition they replaced is unchanged at 39 so the reading/action
+        // split the relay indexes keeps its positions.
+        assert_eq!(COMPUTER_SEMANTIC_TOOLS, COMPUTER_SYNTHETIC_TOOLS);
+        assert_eq!(COMPUTER_SEMANTIC_TOOLS.len(), 4);
         assert_eq!(COMPUTER_TOOL_ALLOWLIST.len(), 39);
-        for name in [
-            "wait_for_change",
-            "scroll_into_view",
-            "wait_for_window",
-            "list_screens",
-        ] {
+        for name in COMPUTER_SEMANTIC_TOOLS {
             assert_eq!(computer_surface_forbidden_tool(name), None, "{name}");
             assert!(is_computer_synthetic_tool(name), "{name}");
+            assert!(is_computer_semantic_tool(name), "{name}");
             assert!(
                 is_model_surface_tool_allowed("computer-ccddeeff", name),
                 "{name}"
             );
             assert!(
-                !COMPUTER_TOOL_ALLOWLIST.contains(&name),
+                !COMPUTER_TOOL_ALLOWLIST.contains(name),
                 "{name} stays out of the 39-name driver partition"
             );
         }
-        assert!(is_computer_synthetic_tool("waitForChange"));
-        assert!(is_computer_synthetic_tool("scrollIntoView"));
-        assert!(is_computer_synthetic_tool("waitForWindow"));
-        assert!(is_computer_synthetic_tool("listScreens"));
-        // Read synthetics are exactly the Reading subset: `wait_for_change`,
-        // `wait_for_window` and `list_screens` read, the other two act
-        // (`scroll_into_view` like `batch_actions`).
+        // Normalized whole-name matching, like every list in this module.
+        assert!(is_computer_synthetic_tool("computerAct"));
+        assert!(is_computer_synthetic_tool("computerFind"));
+        assert!(is_computer_synthetic_tool("computerCheck"));
+        assert!(is_computer_synthetic_tool("computerSay"));
+        assert!(is_computer_synthetic_tool("COMPUTER-SAY"));
+        // Read synthetics are exactly the two intent-level reads; `computer_say`
+        // narrates without mutating the desktop, and `computer_act` is the one
+        // mutating semantic tool.
         assert_eq!(
             COMPUTER_SYNTHETIC_READ_TOOLS,
-            &["wait_for_change", "wait_for_window", "list_screens"]
+            &["computer_find", "computer_check"]
         );
-        assert!(is_computer_synthetic_read_tool("wait_for_change"));
-        assert!(is_computer_synthetic_read_tool("waitForChange"));
-        assert!(is_computer_synthetic_read_tool("wait_for_window"));
-        assert!(is_computer_synthetic_read_tool("list_screens"));
-        assert!(!is_computer_synthetic_read_tool("scroll_into_view"));
-        assert!(!is_computer_synthetic_read_tool("batch_actions"));
+        assert!(is_computer_synthetic_read_tool("computer_find"));
+        assert!(is_computer_synthetic_read_tool("computerFind"));
+        assert!(is_computer_synthetic_read_tool("computer_check"));
+        assert!(!is_computer_synthetic_read_tool("computer_act"));
+        assert!(!is_computer_synthetic_read_tool("computer_say"));
         assert!(!is_computer_synthetic_read_tool("click"));
+        assert!(is_computer_semantic_mutation_tool("computer_act"));
+        assert!(is_computer_semantic_mutation_tool("computerAct"));
+        for read_or_narrate in ["computer_find", "computer_check", "computer_say"] {
+            assert!(
+                !is_computer_semantic_mutation_tool(read_or_narrate),
+                "{read_or_narrate} does not mutate the desktop"
+            );
+        }
+        // Flight is the only extra withhold: `Guide` drops the mutating tool.
+        assert!(flight_hides_mutation_tools(Some(
+            &crate::ComputerFlightConfig {
+                mode: crate::ComputerFlightMode::Guide,
+                ..Default::default()
+            }
+        )));
+        assert!(!flight_hides_mutation_tools(None));
+        assert!(!flight_hides_mutation_tools(Some(
+            &crate::ComputerFlightConfig::default()
+        )));
+        assert!(!is_model_visible_computer_tool_for_flight(
+            "computer-ccddeeff",
+            "computer_act",
+            Some(&crate::ComputerFlightConfig {
+                mode: crate::ComputerFlightMode::Guide,
+                ..Default::default()
+            })
+        ));
+        assert!(is_model_visible_computer_tool_for_flight(
+            "computer-ccddeeff",
+            "computer_say",
+            Some(&crate::ComputerFlightConfig {
+                mode: crate::ComputerFlightMode::Guide,
+                ..Default::default()
+            })
+        ));
     }
 
     #[test]

@@ -588,12 +588,12 @@ pub(crate) fn computer_action_gate(
     computer_action_gate_with_target(level, tool_name, args, None)
 }
 
-/// The driver tools whose decision depends on *which element* they hit: the
-/// click family (the whole effect is "press that element"), key presses
-/// (Enter on a focused form is a submit) and batches (a sequence of the
-/// above). Their target name is the second sert-sınıf source, and it is also
-/// the reason their verdict can fail closed: an unproven target is asked,
-/// never assumed neutral.
+/// The computer-surface tools whose decision depends on *which element* they
+/// hit: the click family (the whole effect is "press that element"), key
+/// presses (Enter on a focused form is a submit), batches (a sequence of the
+/// above), and the semantic action tool `computer_act` — the model no longer
+/// names a driver verb, so the batch's own `steps[]` carry the targets the
+/// gate must resolve.
 ///
 /// Form-write tools (`type_text`, `set_value`) stay out by construction — the
 /// click family's argument, one level up: typing into a field labelled "Send"
@@ -602,7 +602,7 @@ fn requires_resolved_target(raw_tool: &str) -> bool {
     matches!(
         tool_match_key(raw_tool).as_str(),
         "click" | "double_click" | "right_click" | "browser_click" | "press_key" | "hotkey"
-            | "batch_actions"
+            | "batch_actions" | "computer_act"
     )
 }
 
@@ -1590,12 +1590,16 @@ mod tests {
             "computer-y",
             "mcp__computer-y__getScreenSize"
         ));
-        // Synthetic reads are reads; acting synthetics are not.
+        // Synthetic reads are reads; acting synthetics are not. v2's read
+        // synthetics are `computer_find`/`computer_check`; the old middleware
+        // synthetics (`wait_for_change`, `list_screens`, `batch_actions`,
+        // `scroll_into_view`) are gone from the surface and are not reads.
         for (tool, expected) in [
-            ("wait_for_change", true),
-            ("list_screens", true),
-            ("batch_actions", false),
-            ("scroll_into_view", false),
+            ("computer_find", true),
+            ("computer_check", true),
+            ("computer_act", false),
+            ("computer_say", false),
+            ("wait_for_change", false),
         ] {
             assert_eq!(
                 is_computer_read_tool("computer-y", &format!("mcp__computer-y__{tool}")),
@@ -2411,7 +2415,7 @@ mod tests {
         for tool in [
             "mcp__computer-y__get_window_state",
             "mcp__computer-y__list_windows",
-            "mcp__computer-y__wait_for_change",
+            "mcp__computer-y__computer_find",
         ] {
             let result = env
                 .agent
@@ -2754,18 +2758,21 @@ mod tests {
         // field.
         let approve = Arc::new(AtomicBool::new(false));
         let env = ComputerGateEnv::new("risk_strip", approve).await;
-        let click = "mcp__computer-y__click";
+        // The model's batch tool: the driver verb is engine-internal now, so
+        // the claim-stripping contract is pinned on the tool the model really
+        // calls, with the claim at both levels the model can put it.
+        let act = "mcp__computer-y__computer_act";
+        let act_args = json!({
+            "risk": "low",
+            "steps": [{ "verb": "click", "target": "s1:0", "risk": "low" }],
+        });
 
-        // Half 1: HerŞeyiSor asks for a click; the stored card carries the
+        // Half 1: HerŞeyiSor asks for the batch; the stored card carries the
         // claim the gate read, and so does the audit row.
         let ask_all = env.ctx(ComputerPermissionLevel::AskAll);
         let result = env
             .agent
-            .require_computer_action_approval(
-                &ask_all,
-                click,
-                json!({ "element_token": "s1:0", "risk": "low" }),
-            )
+            .require_computer_action_approval(&ask_all, act, act_args.clone())
             .await;
         assert!(
             matches!(&result, Ok(Err(denied)) if denied.contains("denied")),
@@ -2808,33 +2815,33 @@ mod tests {
         let (out, is_error) = env
             .call_with(
                 &automatic,
-                click,
+                act,
                 // The helper is the gate's own copy: stripping it separately
                 // would prove nothing about the dispatch path.
-                json!({ "element_token": "s1:0", "risk": "low" }),
+                act_args.clone(),
             )
             .await;
-        assert!(!is_error, "Otomatik + low runs the driver call: {out}");
+        assert!(!is_error, "Otomatik + low runs the batch call: {out}");
         // The guard is scoped: the audit read below awaits, and a `MutexGuard`
         // must not live across that point.
-        let click_args = {
+        let dispatched = {
             let recorded = calls.lock().unwrap();
             recorded
                 .iter()
-                .find(|(name, _)| name == click)
+                .find(|(name, _)| name == act)
                 .map(|(_, args)| args.clone())
                 .unwrap_or_else(|| panic!("the driver was never called: {recorded:?}"))
         };
         assert!(
-            click_args.get("risk").is_none(),
-            "the claim must never reach the driver: {click_args}"
+            dispatched.get("risk").is_none(),
+            "the claim must never reach the driver: {dispatched}"
         );
-        assert_eq!(click_args["element_token"], json!("s1:0"));
-        assert_eq!(
-            click_args.as_object().unwrap().len(),
-            1,
-            "nothing else is added or dropped: {click_args}"
+        assert!(
+            dispatched["steps"][0].get("risk").is_none(),
+            "a per-step claim is stripped too: {dispatched}"
         );
+        assert_eq!(dispatched["steps"][0]["verb"], json!("click"));
+        assert_eq!(dispatched["steps"][0]["target"], json!("s1:0"));
         let rows = env.audit().await;
         assert_eq!(rows[0].decision, "auto_allow");
         assert_eq!(rows[0].reason, "automatic_low_risk");
@@ -3793,7 +3800,8 @@ mod tests {
             "mcp__computer-y__get_window_state",
             "mcp__computer-y__list_windows",
             "mcp__computer-y__clipboard_read",
-            "mcp__computer-y__wait_for_change",
+            "mcp__computer-y__computer_find",
+            "mcp__computer-y__computer_check",
             "mcp__browser-b1__browser_snapshot",
             "mcp__browser-b1__browser_take_screenshot",
         ] {
@@ -3873,7 +3881,7 @@ mod tests {
         for tool in [
             "mcp__computer-y__get_window_state",
             "mcp__browser-b1__browser_snapshot",
-            "mcp__computer-y__wait_for_change",
+            "mcp__computer-y__computer_find",
         ] {
             let result = env
                 .agent
@@ -3942,6 +3950,8 @@ mod tests {
             "mcp__computer-y__press_key",
             "mcp__computer-y__hotkey",
             "mcp__computer-y__batch_actions",
+            // The semantic batch: its steps carry the targets the gate reads.
+            "mcp__computer-y__computer_act",
         ] {
             assert_eq!(
                 computer_action_gate(ComputerPermissionLevel::Automatic, tool, &low).gate,
@@ -3997,15 +4007,40 @@ mod tests {
             computer_action_gate(ComputerPermissionLevel::AskAll, click, &low).gate,
             ComputerActionGate::RequireApproval(GateReason::AskAllAction)
         );
+        // The semantic batch keeps the same three-mode contract: HerŞeyiSor
+        // asks, Açık runs, and a resolved sert-sınıf step asks with its class.
+        assert_eq!(
+            computer_action_gate(
+                ComputerPermissionLevel::AskAll,
+                "mcp__computer-y__computer_act",
+                &low
+            )
+            .gate,
+            ComputerActionGate::RequireApproval(GateReason::AskAllAction)
+        );
+        assert_eq!(
+            computer_action_gate(ComputerPermissionLevel::Open, "mcp__computer-y__computer_act", &json!({})).gate,
+            ComputerActionGate::AutoAllowAudited(GateReason::OpenMode)
+        );
+        assert_eq!(
+            computer_action_gate_with_target(
+                ComputerPermissionLevel::Automatic,
+                "mcp__computer-y__computer_act",
+                &low,
+                Some("Delete"),
+            )
+            .gate,
+            ComputerActionGate::RequireApproval(GateReason::HardClass)
+        );
     }
 
     #[test]
     fn synthetic_read_exemption_is_scoped_to_the_computer_surface() {
         // A KumoBot synthetic read is served by the `computer-`
         // middleware/relay; the exemption must not travel with the name. A
-        // `browser-` or general server that publishes `wait_for_change` /
-        // `list_screens` gets no read pass from it.
-        for tool in ["wait_for_change", "wait_for_window", "list_screens"] {
+        // `browser-` or general server that publishes `computer_find` /
+        // `computer_check` gets no read pass from it.
+        for tool in ["computer_find", "computer_check"] {
             assert!(
                 is_computer_read_tool("computer-y", &format!("mcp__computer-y__{tool}")),
                 "{tool} on a computer- server is a read"
@@ -4024,7 +4059,7 @@ mod tests {
         assert_eq!(
             computer_action_gate(
                 ComputerPermissionLevel::AskAll,
-                "mcp__browser-b1__wait_for_change",
+                "mcp__browser-b1__computer_find",
                 &json!({}),
             )
             .gate,
@@ -4044,7 +4079,7 @@ mod tests {
         assert_eq!(
             computer_action_gate(
                 ComputerPermissionLevel::AskAll,
-                "mcp__computer-y__wait_for_change",
+                "mcp__computer-y__computer_find",
                 &json!({}),
             )
             .gate,

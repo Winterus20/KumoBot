@@ -273,6 +273,10 @@ pub(crate) struct AgentLoopInner {
     pub(crate) computer_control: RwLock<Option<Arc<dyn ComputerControlPort>>>,
     pub(crate) computer_lifecycle: RwLock<Option<Arc<dyn ComputerSessionLifecycle>>>,
     pub(crate) six_clocks: RwLock<Option<Arc<kumo_computer::clocks::SixClocksSink>>>,
+    /// Optional cheap decision backend (the `step_done` pre-check). Never
+    /// plans and never approves: it answers narrow closed-set questions, and
+    /// any failure falls back to the main model.
+    pub(crate) decider: RwLock<Option<Arc<dyn kumo_computer::decider::DeciderBackend>>>,
     pub(crate) on_instant_action: RwLock<Option<InstantActionHook>>,
     pub(crate) external_agents: RwLock<Option<ExternalAgentManager>>,
     pub(crate) custom_providers: RwLock<HashMap<String, Arc<dyn ModelProvider>>>,

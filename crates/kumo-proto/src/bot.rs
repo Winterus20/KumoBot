@@ -666,28 +666,110 @@ pub struct ComputerConfig {
     pub flight: Option<ComputerFlightConfig>,
 }
 
+/// Which flight mode computer use runs in.
+///
+/// A separate axis from [`ComputerMode`] (which names the *surface*) and from
+/// [`ComputerPermissionLevel`] (which names *how much it asks*): the flight
+/// mode decides *how* an action is delivered and *whether it may mutate at all*.
+///
+/// - [`Self::Drive`] (default): hybrid — background `Invoke`/`ValuePattern`
+///   where the local control supports it, real input elsewhere; overlay cursor
+///   and `Esc×2` takeover stay live. This is the behaviour every bot stored
+///   before this field existed already had.
+/// - [`Self::Background`]: never touches the user's cursor or focus; a step
+///   that would need the foreground is refused with an explicit error instead
+///   of silently stealing focus.
+/// - [`Self::Guide`]: the mutating tool ([`crate::COMPUTER_SEMANTIC_TOOLS`]
+///   `computer_act`) is withheld from the model surface, so the agent can only
+///   find, check and narrate; the user performs the action.
+/// - [`Self::DryRun`]: mutating steps are refused before the approval path,
+///   nothing runs and no prompt is raised; reads stay free so the model can
+///   write the plan it would have executed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ComputerFlightMode {
+    #[default]
+    Drive,
+    Background,
+    Guide,
+    DryRun,
+}
+
 /// Opt-in "flight plan" for computer use.
 ///
 /// Deliberately not a [`ComputerMode`] variant: the mode names the surface
-/// (Bilgisayarım / Sanal Makine / tarayıcı), while this struct says whether
-/// an action may run on that surface. Keeping them apart means every positive
-/// exhaustive match on the mode stays valid, and a future `guide` flag lands
-/// inside this small struct instead of next to the mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+/// (Bilgisayarım / Sanal Makine / tarayıcı), while this struct says how an
+/// action may run on that surface. Keeping them apart means every positive
+/// exhaustive match on the mode stays valid.
+///
+/// Back-compat is byte-identical: `{}` and a missing `flight` both mean
+/// [`ComputerFlightMode::Drive`] with no legacy dry-run, and a stored
+/// `dry_run: true` keeps its old plan-only meaning through
+/// [`Self::effective_mode`] even when `mode` was never written.
+/// Wire form: derived `Deserialize` plus the canonicalizing `Serialize` impl
+/// below (which always writes the *effective* mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, TS, Default)]
 #[ts(export)]
 pub struct ComputerFlightConfig {
-    /// Plan-only ("dry-run") flight: mutating driver tools are refused before
-    /// the approval path, so nothing runs and no prompt is raised; reads stay
-    /// free, so the model can observe and then write the plan it would have
-    /// executed. Default off (actions may run).
+    /// Legacy plan-only flag (pre-`mode` rows). Read through
+    /// [`Self::effective_mode`]; a fresh write sets `mode` instead.
     #[serde(default)]
     pub dry_run: bool,
+    /// The flight mode. Defaults to [`ComputerFlightMode::Drive`].
+    ///
+    /// The **stored** field: read it through [`Self::effective_mode`], never
+    /// directly, because a legacy `dry_run: true` overrides it. The wire form
+    /// already carries the effective value (see the `Serialize` impl below),
+    /// so a UI reading `mode` alone is never shown `drive` for a plan-only bot.
+    #[serde(default)]
+    pub mode: ComputerFlightMode,
+}
+
+/// The wire form names the mode that is actually in force: a stored legacy
+/// `dry_run: true` serializes as `mode: "dry_run"` beside the flag it came
+/// from, so no reader can see `dry_run: true, mode: "drive"` (a row that
+/// contradicts itself and would make the UI's flight chip lie).
+///
+/// Deserialization is the plain derived shape: `dry_run` still overrides
+/// `mode` through [`ComputerFlightConfig::effective_mode`], and the canonical
+/// form is a fixed point, so the effective mode never drifts across a round
+/// trip (only the stored `mode` is normalized onto it).
+impl Serialize for ComputerFlightConfig {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+
+        let mut state = serializer.serialize_struct("ComputerFlightConfig", 2)?;
+        state.serialize_field("dry_run", &self.dry_run)?;
+        state.serialize_field("mode", &self.effective_mode())?;
+        state.end()
+    }
 }
 
 impl ComputerFlightConfig {
-    /// True when this flight may not mutate anything.
+    /// The mode actually in force: a stored legacy `dry_run: true` always wins
+    /// over an unwritten `mode`, so old rows keep their old meaning.
+    pub fn effective_mode(&self) -> ComputerFlightMode {
+        if self.dry_run {
+            ComputerFlightMode::DryRun
+        } else {
+            self.mode
+        }
+    }
+
+    /// True when this flight may not mutate anything (`DryRun`).
     pub fn is_dry_run(&self) -> bool {
-        self.dry_run
+        self.effective_mode() == ComputerFlightMode::DryRun
+    }
+
+    /// True when the flight must not touch the user's cursor or focus.
+    pub fn is_background(&self) -> bool {
+        self.effective_mode() == ComputerFlightMode::Background
+    }
+
+    /// True when the mutating semantic tool is withheld from the model surface.
+    pub fn is_guide(&self) -> bool {
+        self.effective_mode() == ComputerFlightMode::Guide
     }
 }
 
@@ -976,10 +1058,17 @@ mod tests {
         let dry: ComputerConfig = serde_json::from_str(r#"{"flight":{"dry_run":true}}"#).unwrap();
         let flight = dry.flight.expect("dry-run flight parses");
         assert!(flight.is_dry_run());
-        assert_eq!(
-            serde_json::to_string(&flight).unwrap(),
-            r#"{"dry_run":true}"#
-        );
+        assert_eq!(flight.effective_mode(), ComputerFlightMode::DryRun);
+        // The wire form names the mode in force, never a contradicting
+        // `mode: "drive"` beside the legacy flag.
+        let wire = serde_json::to_string(&flight).unwrap();
+        assert_eq!(wire, r#"{"dry_run":true,"mode":"dry_run"}"#);
+        let reread: ComputerFlightConfig = serde_json::from_str(&wire).unwrap();
+        // The canonical form is a fixed point: the stored mode is normalized
+        // to the mode in force, so re-serializing is byte-identical.
+        assert_eq!(serde_json::to_string(&reread).unwrap(), wire);
+        assert_eq!(reread.effective_mode(), flight.effective_mode());
+        assert!(reread.is_dry_run(), "the round trip stays plan-only");
 
         // An empty object is a configured flight with dry-run off: actions run.
         let empty_flight: ComputerConfig =
@@ -987,5 +1076,61 @@ mod tests {
         let flight = empty_flight.flight.expect("empty flight parses");
         assert!(!flight.is_dry_run());
         assert!(!ComputerFlightConfig::default().is_dry_run());
+        assert_eq!(
+            serde_json::to_string(&flight).unwrap(),
+            r#"{"dry_run":false,"mode":"drive"}"#
+        );
+    }
+
+    #[test]
+    fn computer_flight_mode_names_the_four_flights_on_the_wire() {
+        // The four flight names are UI-facing (the Rune flight chips map them
+        // by name only), so the wire spelling is pinned here.
+        let expected = ["drive", "background", "guide", "dry_run"];
+        let variants = [
+            ComputerFlightMode::Drive,
+            ComputerFlightMode::Background,
+            ComputerFlightMode::Guide,
+            ComputerFlightMode::DryRun,
+        ];
+        assert_eq!(variants.len(), 4);
+        for (variant, name) in variants.iter().zip(expected) {
+            let wire = serde_json::to_value(variant).unwrap();
+            assert_eq!(wire.as_str().unwrap(), name);
+            let back: ComputerFlightMode = serde_json::from_value(wire).unwrap();
+            assert_eq!(&back, variant);
+        }
+        // Neutral default: a bot stored before this field existed drives.
+        assert_eq!(ComputerFlightMode::default(), ComputerFlightMode::Drive);
+
+        // Exactly one accessor decides, and the legacy flag always wins.
+        let cases = [
+            (false, ComputerFlightMode::Drive, ComputerFlightMode::Drive),
+            (false, ComputerFlightMode::Background, ComputerFlightMode::Background),
+            (false, ComputerFlightMode::Guide, ComputerFlightMode::Guide),
+            (false, ComputerFlightMode::DryRun, ComputerFlightMode::DryRun),
+            (true, ComputerFlightMode::Drive, ComputerFlightMode::DryRun),
+            (true, ComputerFlightMode::Guide, ComputerFlightMode::DryRun),
+        ];
+        for (dry_run, stored, effective) in cases {
+            let flight = ComputerFlightConfig {
+                dry_run,
+                mode: stored,
+            };
+            assert_eq!(flight.effective_mode(), effective, "{dry_run} {stored:?}");
+            assert_eq!(flight.is_dry_run(), effective == ComputerFlightMode::DryRun);
+            assert_eq!(
+                flight.is_background(),
+                effective == ComputerFlightMode::Background
+            );
+            assert_eq!(flight.is_guide(), effective == ComputerFlightMode::Guide);
+            // The serialized mode is the effective one, always.
+            let wire: serde_json::Value = serde_json::to_value(flight).unwrap();
+            assert_eq!(
+                wire["mode"],
+                serde_json::to_value(effective).unwrap(),
+                "{dry_run} {stored:?}"
+            );
+        }
     }
 }

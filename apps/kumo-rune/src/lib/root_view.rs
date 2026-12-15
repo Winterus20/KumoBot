@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    bot_create, bot_list, chat, command_palette, mot, plugins, rail, sdui, settings,
+    bot_create, bot_list, chat, command_palette, mot, plugins, privacy, rail, sdui, settings,
 };
 
 /// Slice 3+4 (docs/14-motion-plan.md §3): a tab pane is one visual replaced by
@@ -175,6 +175,11 @@ pub(super) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 )
                 .focus_return("composer-input"),
         );
+    }
+    // Computer privacy/egress sheet (header pill): a full-window overlay
+    // that floats over both layouts, like every other temporary layer.
+    if s.privacy_sheet_open {
+        root = root.child(privacy::render(s, &kit, &theme, win_w, win_h));
     }
     root.on_key_preview(palette_shortcut)
 }

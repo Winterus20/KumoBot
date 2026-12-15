@@ -5,6 +5,7 @@
 pub mod driver;
 pub mod frames;
 pub mod ipc_server;
+pub mod replay_wire;
 pub mod session;
 
 pub use ipc_server::DaemonComputerEngineHandler;
