@@ -364,41 +364,6 @@ impl AgentLoop {
                 }
             }
             "switch_model" => split_result(self.exec_switch_model(ctx, &effective_args).await),
-            other if super::goal_step::is_goal_step_tool(other) => {
-                // `computer_goal_step` is announced by the `computer-`
-                // surface and executed *here*, in the agent loop: the
-                // middleware/relay refuses to forward it to the driver. The
-                // surface verdicts still run first (an unexposed mode, a
-                // missing allowlist entry or a forbidden name refuses before
-                // anything else), then this layer's own gate — so the call
-                // itself is audited like any other surface action — and only
-                // then the run. Every click it fires comes back through this
-                // same dispatch as its own `click`, paying the approval gate,
-                // the sert-sınıf baseline, the audit row, the fresh-read rule
-                // and its single post-read.
-                if let Some(denial) =
-                    super::mcp_surface::computer_surface_denial(&ctx.bot.computer, other)
-                {
-                    (denial, true)
-                } else {
-                    match self
-                        .require_computer_action_approval(ctx, other, effective_args.clone())
-                        .await?
-                    {
-                        Ok(()) => split_result(
-                            // Boxed on purpose: this dispatch arm calls back
-                            // into `execute_single_tool_with_goal` for every
-                            // read and click of the run, so an unboxed future
-                            // would be infinitely sized. The recursion never
-                            // runs (the run's own calls are `list_windows`,
-                            // `get_window_state` and `click`), but the edge
-                            // has to be finite.
-                            Box::pin(self.exec_computer_goal_step(ctx, &effective_args)).await?,
-                        ),
-                        Err(denial) => (denial, true),
-                    }
-                }
-            }
             other => {
                 // Check dynamic Luau plugin tools first, then ExternalToolProvider (MCP).
                 let plugin_tools = self.inner.plugin_manager.list_plugin_tools().await;

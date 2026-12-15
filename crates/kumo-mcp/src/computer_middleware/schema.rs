@@ -431,37 +431,6 @@ pub fn synthetic_list_screens_tool_json() -> Value {
     })
 }
 
-/// JSON tool definition for `computer_goal_step` (proxy `tools/list`).
-///
-/// This is the **announcement** only: the body lives in the agent loop
-/// (`kumo-agent`), so the middleware/relay dispatch arm fails closed instead
-/// of forwarding. The prose has to carry three facts the model needs:
-/// one call for a multi-step goal, a fast decision model picks each step's
-/// element, and an unsure step clicks nothing and returns the candidates.
-pub fn synthetic_goal_step_tool_json() -> Value {
-    json!({
-        "name": "computer_goal_step",
-        "description": "Run a multi-step goal on the computer from ONE call: state the outcome (e.g. \"fill the support form and report the ticket id\") and the agent loop plans and executes the steps, with a fast decision model choosing each step's element. Prefer this over hand-written `batch_actions` when you cannot name every step up front: you give the goal, not the clicks. An unsure step clicks nothing and returns the candidates so the caller can re-aim; every fired step passes the same takeover, offscreen/chrome-overlap, sensitive-form and approval gates as a single action. It runs in the agent loop, not as a driver call, so a transport that only forwards to the driver cannot execute it.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "goal": {
-                    "type": "string",
-                    "description": "The outcome to reach, in one or two sentences (\"submit the form and report the ticket id\"). Describe the target state, not a click list: the per-step element choice is the decision model's job."
-                },
-                "max_steps": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 8,
-                    "default": 8,
-                    "description": "Step budget for this goal (1-8, default 8). The run stops at the budget and reports what it reached; raise it only when a goal genuinely needs more than eight desktop steps."
-                }
-            },
-            "required": ["goal"]
-        }
-    })
-}
-
 fn synthetic_mcp_info(server_id: &str, def: &Value) -> McpToolInfo {
     McpToolInfo {
         server_id: server_id.to_string(),
@@ -489,11 +458,6 @@ pub fn synthetic_wait_for_window_mcp_info(server_id: &str) -> McpToolInfo {
 /// `McpToolInfo` counterpart of `list_screens` for `McpManager`.
 pub fn synthetic_list_screens_mcp_info(server_id: &str) -> McpToolInfo {
     synthetic_mcp_info(server_id, &synthetic_list_screens_tool_json())
-}
-
-/// `McpToolInfo` counterpart of `computer_goal_step` for `McpManager`.
-pub fn synthetic_goal_step_mcp_info(server_id: &str) -> McpToolInfo {
-    synthetic_mcp_info(server_id, &synthetic_goal_step_tool_json())
 }
 
 /// Whether `raw_tool` on a `browser-` (Playwright clone) server changes page
@@ -589,7 +553,6 @@ pub fn augment_tools_list_response(response: &mut Value, server_id: &str) {
     let mut has_scroll_into_view = false;
     let mut has_wait_for_window = false;
     let mut has_list_screens = false;
-    let mut has_goal_step = false;
     for tool in tools.iter_mut() {
         let Some(name) = tool.get("name").and_then(Value::as_str).map(str::to_string) else {
             continue;
@@ -615,10 +578,6 @@ pub fn augment_tools_list_response(response: &mut Value, server_id: &str) {
             }
             if name == "list_screens" {
                 has_list_screens = true;
-                continue;
-            }
-            if name == "computer_goal_step" {
-                has_goal_step = true;
                 continue;
             }
         }
@@ -668,9 +627,6 @@ pub fn augment_tools_list_response(response: &mut Value, server_id: &str) {
     }
     if !has_list_screens {
         tools.push(synthetic_list_screens_tool_json());
-    }
-    if !has_goal_step {
-        tools.push(synthetic_goal_step_tool_json());
     }
 }
 
@@ -1029,7 +985,6 @@ mod tests {
             "scroll_into_view",
             "wait_for_window",
             "list_screens",
-            "computer_goal_step",
         ] {
             assert!(tools.iter().any(|t| t["name"] == name), "{name} missing");
         }
@@ -1039,80 +994,6 @@ mod tests {
         assert_eq!(
             resp["result"]["tools"].as_array().unwrap().len(),
             count_before
-        );
-    }
-
-    #[test]
-    fn goal_step_is_announced_with_its_full_schema() {
-        // The announcement is the whole contract of this package: the model
-        // has to see the goal tool on a `computer-` surface with `goal`
-        // required and a bounded `max_steps`.
-        let def = synthetic_goal_step_tool_json();
-        assert_eq!(def["name"], "computer_goal_step");
-        assert_eq!(def["inputSchema"]["type"], "object");
-        let goal = &def["inputSchema"]["properties"]["goal"];
-        assert_eq!(goal["type"], "string");
-        assert!(
-            goal["description"]
-                .as_str()
-                .is_some_and(|d| d.contains("outcome")),
-            "the goal parameter must ask for an outcome, not a click list: {goal}"
-        );
-        let max_steps = &def["inputSchema"]["properties"]["max_steps"];
-        assert_eq!(max_steps["type"], "integer");
-        assert_eq!(max_steps["minimum"], 1);
-        assert_eq!(max_steps["maximum"], 8);
-        assert_eq!(max_steps["default"], 8);
-        assert_eq!(def["inputSchema"]["required"], json!(["goal"]));
-        assert_eq!(def["inputSchema"]["properties"].as_object().unwrap().len(), 2);
-        // The prose has to carry the three facts the model needs to pick this
-        // over a hand-written batch: one call per goal, a fast decision model
-        // per step, and an unsure step that clicks nothing.
-        let desc = def["description"].as_str().unwrap_or_default();
-        for needle in ["ONE call", "fast decision model", "clicks nothing"] {
-            assert!(desc.contains(needle), "missing {needle:?}: {desc}");
-        }
-        let info = synthetic_goal_step_mcp_info("computer-x");
-        assert_eq!(info.name, "computer_goal_step");
-        assert_eq!(info.server_id, "computer-x");
-        assert_eq!(info.input_schema, def["inputSchema"]);
-
-        // Augmented onto a real `tools/list` response (the advertisement path
-        // the model reads), and only onto a `computer-` surface.
-        let mut resp = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "result": { "tools": [{
-                "name": "get_window_state",
-                "description": "Walk",
-                "inputSchema": { "type": "object", "properties": {} }
-            }] }
-        });
-        augment_tools_list_response(&mut resp, "computer-ccddeeff");
-        let announced = resp["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == "computer_goal_step")
-            .unwrap_or_else(|| panic!("computer_goal_step must be announced: {resp}"));
-        assert_eq!(announced["inputSchema"], def["inputSchema"]);
-        let mut browser = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "result": { "tools": [{
-                "name": "browser_navigate",
-                "description": "Go",
-                "inputSchema": { "type": "object", "properties": {} }
-            }] }
-        });
-        augment_tools_list_response(&mut browser, "browser-ccddeeff");
-        assert!(
-            !browser["result"]["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|t| t["name"] == "computer_goal_step"),
-            "the goal tool is a driver surface addition, never a browser one: {browser}"
         );
     }
 

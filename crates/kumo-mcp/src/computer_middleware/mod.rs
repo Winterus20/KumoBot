@@ -18,7 +18,6 @@ pub mod win_focus;
 pub use schema::{
     augment_browser_tool_schema, augment_computer_tool_schema, augment_tools_list_response,
     synthetic_batch_actions_mcp_info, synthetic_batch_actions_tool_json,
-    synthetic_goal_step_mcp_info, synthetic_goal_step_tool_json,
     synthetic_list_screens_mcp_info, synthetic_list_screens_tool_json,
     synthetic_scroll_into_view_mcp_info, synthetic_scroll_into_view_tool_json,
     synthetic_wait_for_change_mcp_info, synthetic_wait_for_change_tool_json,
@@ -317,7 +316,7 @@ pub struct CachedElement {
     pub label: Option<String>,
     pub frame: Option<Rect>,
     pub in_web_content: bool,
-    pub is_password: bool,
+    pub is_password: Option<bool>,
     pub offscreen: Option<OffscreenReason>,
 }
 
@@ -691,8 +690,10 @@ pub fn parse_revision_arg(value: &Value) -> Option<u64> {
 }
 
 /// Locale-safe sensitivity check mirroring `kumo-agent::computer_gate`.
+/// Fail-closed: `None` (unknown) or `Some(true)` is treated as sensitive;
+/// only an explicit `Some(false)` clears the password check.
 pub fn is_sensitive_form_element(elem: &CachedElement) -> bool {
-    if elem.is_password {
+    if elem.is_password != Some(false) {
         return true;
     }
     if let Some(label) = elem.label.as_deref() {
@@ -1231,10 +1232,7 @@ fn cache_desktop_snapshot(state: &mut ComputerMiddlewareState, result: &Value) {
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let frame = elem.get("frame").and_then(Rect::from_value);
-            let is_password = elem
-                .get("is_password")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let is_password = elem.get("is_password").and_then(Value::as_bool);
             elements.insert(
                 token.clone(),
                 CachedElement {
@@ -1329,21 +1327,6 @@ async fn dispatch_computer_tool(
             execute_wait_for_window(state, invoker, args, strip_injected_elements).await
         }
         "list_screens" => Ok(screens::execute_list_screens(&args)),
-        "computer_goal_step" => {
-            // Fail-closed on purpose: this synthetic is announced (the model
-            // has to see it) but executed in the agent loop, where the step
-            // planner and the fast decision model live (`kumo-agent`). The
-            // middleware/relay only ever forwards to the driver, and the
-            // driver has no such tool, so forwarding here would either spawn
-            // a race or surface a bogus `unknown tool` from the driver. The
-            // honest refusal also keeps an external transport from silently
-            // executing a goal the agent's approval gate never saw.
-            Ok(tool_error_payload(
-                "computer_goal_step runs in the agent loop; this transport cannot execute it"
-                    .to_string(),
-                None,
-            ))
-        }
         "scroll_into_view" => {
             execute_scroll_into_view(state, invoker, args, strip_injected_elements).await
         }
@@ -1389,108 +1372,40 @@ async fn dispatch_computer_tool(
 }
 
 #[cfg(test)]
-mod goal_step_dispatch_tests {
+mod password_fail_closed_tests {
     use super::*;
 
-    /// Records every raw driver call: the goal arm must never reach it.
-    struct RecordingInvoker {
-        calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    }
-
-    #[async_trait]
-    impl RawDriverInvoker for RecordingInvoker {
-        async fn invoke_raw(&mut self, tool_name: &str, _args: Value) -> Result<Value, String> {
-            self.calls
-                .lock()
-                .expect("recording invoker lock")
-                .push(tool_name.to_string());
-            // A forward would be a bug; fail loudly instead of returning a
-            // fake success the test could mistake for a refusal.
-            Err(format!("driver must not be invoked for {tool_name}"))
-        }
-
-        fn check_takeover(&self, _tool_name: &str) -> Option<String> {
-            None
+    fn elem_with_password(is_password: Option<bool>, label: Option<&str>) -> CachedElement {
+        CachedElement {
+            element_token: "s1:0".to_string(),
+            element_index: Some(0),
+            role: "Edit".to_string(),
+            label: label.map(str::to_string),
+            frame: None,
+            in_web_content: false,
+            is_password,
+            offscreen: None,
         }
     }
 
-    #[tokio::test]
-    async fn goal_step_is_refused_without_touching_the_driver() {
-        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut state = ComputerMiddlewareState::new_for_mock_tests();
-        let mut invoker = RecordingInvoker {
-            calls: std::sync::Arc::clone(&calls),
-        };
-        // Full, well-formed goal args: a malformed-args rejection would hide
-        // the contract this test pins (no forward, honest refusal).
-        let res = execute_computer_tool(
-            &mut state,
-            &mut invoker,
-            "computer_goal_step",
-            json!({ "goal": "submit the support form and report the ticket id", "max_steps": 3 }),
-            false,
-        )
-        .await
-        .expect("a fail-closed refusal is a normal result, not a transport error");
-
-        assert_eq!(res["isError"], true, "{res}");
-        let text = res["content"][0]["text"]
-            .as_str()
-            .unwrap_or_default();
-        assert_eq!(
-            text,
-            "computer_goal_step runs in the agent loop; this transport cannot execute it"
-        );
-        assert!(
-            res.get("structuredContent").is_none(),
-            "the refusal carries no fabricated result payload: {res}"
-        );
-        let calls = calls.lock().expect("recording invoker lock");
-        assert!(
-            calls.is_empty(),
-            "the driver must never see a goal call, saw {:?}",
-            *calls
-        );
-    }
-
-    #[tokio::test]
-    async fn goal_step_refusal_does_not_consume_a_read_or_change_other_arms() {
-        // The refusal is inert: no read cost, and the neighbouring
-        // `list_screens` arm keeps its own behaviour (regression guard for
-        // "the new arm swallowed a sibling name").
-        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut state = ComputerMiddlewareState::new_for_mock_tests();
-        let mut invoker = RecordingInvoker {
-            calls: std::sync::Arc::clone(&calls),
-        };
-        let before = state.read_cost_snapshot();
-        let res = execute_computer_tool(
-            &mut state,
-            &mut invoker,
-            "computer_goal_step",
-            json!({ "goal": "open the settings dialog", "max_steps": 8 }),
-            false,
-        )
-        .await
-        .expect("refusal");
-        let after = state.read_cost_snapshot();
-        assert_eq!(before.full_tree_reads, after.full_tree_reads, "{res}");
-        assert_eq!(before.light_polls, after.light_polls, "{res}");
-        assert!(calls.lock().expect("lock").is_empty());
-
-        // A synthetic sibling still reaches its own arm (regression guard for
-        // "the new arm swallowed a neighbouring name"). `list_screens`
-        // enumerates locally, so its payload must not be the goal refusal.
-        let screens =
-            execute_computer_tool(&mut state, &mut invoker, "list_screens", json!({}), false)
-                .await
-                .expect("list_screens result");
-        let screens_text = screens["content"][0]["text"].as_str().unwrap_or_default();
-        assert!(
-            !screens_text.contains("runs in the agent loop"),
-            "list_screens must keep its own arm: {screens}"
-        );
-        assert!(calls.lock().expect("lock").is_empty());
+    #[test]
+    fn unknown_is_password_fails_closed_as_sensitive() {
+        assert!(is_sensitive_form_element(&elem_with_password(
+            None,
+            Some("Search")
+        )));
+        assert!(is_sensitive_form_element(&elem_with_password(
+            Some(true),
+            Some("Search")
+        )));
+        assert!(!is_sensitive_form_element(&elem_with_password(
+            Some(false),
+            Some("Search")
+        )));
+        assert!(is_sensitive_form_element(&elem_with_password(
+            Some(false),
+            Some("Password")
+        )));
     }
 }
 

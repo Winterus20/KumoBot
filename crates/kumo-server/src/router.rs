@@ -108,10 +108,6 @@ pub(crate) fn build_router_with_static_dir(
             "/bots/{id}/computer/overlay-decision",
             post(handlers::decide_overlay_approval),
         )
-        // The relay's one window onto the decision model (external/ACP path):
-        // authenticated by a per-boot bearer token that rides in the proxy's
-        // env, so a local process cannot drive it without that token.
-        .route("/decision/next", post(handlers::decide_next))
         .route("/events", get(handlers::list_events))
         .route("/approvals", get(handlers::list_approvals))
         .route("/approvals/{id}/decide", post(handlers::decide_approval))

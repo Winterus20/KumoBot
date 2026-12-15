@@ -1096,10 +1096,7 @@ pub(super) async fn execute_get_window_state(
                     .and_then(Value::as_str)
                     .map(str::to_string);
                 let frame = elem.get("frame").and_then(Rect::from_value);
-                let is_password = elem
-                    .get("is_password")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let is_password = elem.get("is_password").and_then(Value::as_bool);
                 let is_doc = elem_index.is_some_and(|i| doc_indices.contains(&i));
                 let in_web_content = !is_doc
                     && (elem
@@ -1827,7 +1824,7 @@ mod tests {
                     label: None,
                     frame: None,
                     in_web_content: index != 1,
-                    is_password: false,
+                    is_password: Some(false),
                     offscreen: None,
                 },
             );

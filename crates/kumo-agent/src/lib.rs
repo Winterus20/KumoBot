@@ -3,15 +3,11 @@
 mod background;
 mod browser_elements;
 pub mod computer_gate;
-pub mod computer_shadow;
 mod computer_status;
 mod control;
-pub mod decision_drive;
-pub mod decision_shadow;
 mod delegation;
 mod external_turn;
 mod fast_intent;
-mod goal_step;
 mod mcp_surface;
 mod policy;
 mod qa_role;

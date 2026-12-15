@@ -1498,14 +1498,13 @@ fn augment_tools_list_adds_batch_actions_and_new_parameters() {
     });
     augment_tools_list_response(&mut resp, "computer-ccddeeff");
     let tools = resp["result"]["tools"].as_array().unwrap();
-    // 2 driver tools + the 6 KumoBot synthetics (the goal tool among them).
-    assert_eq!(tools.len(), 8);
+    // 2 driver tools + the 5 KumoBot synthetics.
+    assert_eq!(tools.len(), 7);
     assert!(tools.iter().any(|t| t["name"] == "batch_actions"));
     assert!(tools.iter().any(|t| t["name"] == "wait_for_change"));
     assert!(tools.iter().any(|t| t["name"] == "scroll_into_view"));
     assert!(tools.iter().any(|t| t["name"] == "wait_for_window"));
     assert!(tools.iter().any(|t| t["name"] == "list_screens"));
-    assert!(tools.iter().any(|t| t["name"] == "computer_goal_step"));
     let gws = tools
         .iter()
         .find(|t| t["name"] == "get_window_state")

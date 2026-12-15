@@ -33,7 +33,6 @@ use kumo_proto::{
 };
 use kumo_provider::{ExternalToolProvider, ToolCallOutcome, ToolCallPayload, ToolImageBlock};
 use serde_json::Value;
-use tokio::task::JoinHandle;
 
 use super::tools;
 use super::CancelToken;
@@ -857,13 +856,6 @@ impl Drop for ParkGuard<'_> {
 /// Mutating driver tools (§6.1). Everything else (reads, cursor moves,
 /// agent-cursor setters, `bring_to_front`, session lifecycle) passes
 /// without a post-read and without the taze-okuma lock.
-///
-/// `computer_goal_step` is a mutation: it is a *plan* whose every step is a
-/// real desktop click, so a surface that treats it as a read would let a
-/// multi-step run slip past the post-read/lock class. The name is accepted
-/// either raw or exposed (`mcp__computer-<id>__computer_goal_step`): the
-/// executor's own dispatch reads the exposed name, and a caller must never be
-/// able to change the class by re-spelling it.
 pub(crate) fn is_mutation_tool(raw_tool: &str) -> bool {
     let raw_tool = mcp_tool_segment_from_tool_name(raw_tool).unwrap_or(raw_tool);
     matches!(
@@ -884,7 +876,6 @@ pub(crate) fn is_mutation_tool(raw_tool: &str) -> bool {
             | "batch_actions"
             | "scroll_into_view"
             | "clipboard_write"
-            | "computer_goal_step"
     )
 }
 
@@ -1797,13 +1788,16 @@ pub(crate) fn computer_driver_preflight_denial(
     control_wired: bool,
 ) -> Option<String> {
     match mode {
-        ComputerMode::Computer | ComputerMode::Vm => {
+        ComputerMode::Computer => {
             if control_wired {
                 None
             } else {
                 Some(CONTROL_UNWIRED_REFUSAL.to_string())
             }
         }
+        ComputerMode::Vm => Some(
+            "VM supervisor is not provisioned yet; refusing to drive host desktop".to_string(),
+        ),
         ComputerMode::Browser => Some(format!(
             "computer driver is only available in Bilgisayarım/Sanal Makine mode; \
              this bot is in Browser mode (tool '{raw_tool}' rejected)"
@@ -1989,101 +1983,6 @@ fn forwardable_images(
     vec![image.clone()]
 }
 
-/// The shadow measurement family of one mutation tool: click, text write or
-/// scroll. `None` for every other mutation (keys, launches, drags, batches):
-/// those have no single element to agree on, and scoring them as
-/// disagreements would mix two different questions in one counter.
-fn shadow_action_family(raw_tool: &str) -> Option<crate::decision_shadow::CandidateKind> {
-    use crate::decision_shadow::CandidateKind;
-    if is_click_tool(raw_tool) {
-        return Some(CandidateKind::Click);
-    }
-    if is_form_write_tool(raw_tool) {
-        return Some(CandidateKind::Type);
-    }
-    match raw_tool {
-        "scroll" | "scroll_into_view" => Some(CandidateKind::Scroll),
-        _ => None,
-    }
-}
-
-/// Feeds the shadow measurement arm one observation from data the gate
-/// already holds, or nothing at all.
-///
-/// Called **before** the driver dispatch, after the real target is resolved,
-/// and never awaited: the returned task handle is dropped (detach), so the
-/// measurement cannot add latency to this call and cannot fail it. The arm
-/// itself is a process singleton ([`crate::computer_shadow::global`]) and is
-/// `None` unless `KUMO_DECISION_SHADOW=shadow`, which is what makes "flag
-/// off ⇒ not one call" structural.
-///
-/// The goal text is the one datum the gate cannot reach on its own, so the
-/// turn loop hands it down through `execute_computer_tool_call`'s `goal`
-/// argument. A missing goal is not an error: the arm counts it as a skip and
-/// sends nothing (fail-closed), exactly like a goal-less bench run.
-fn note_shadow_observation(
-    raw_tool: &str,
-    args: &Value,
-    pre: Option<&ObservationRecord>,
-    goal: Option<&str>,
-) {
-    // Dropped on purpose: dropping the handle detaches the task, which then
-    // outlives this call. The turn never awaits it.
-    drop(note_shadow_observation_with(
-        crate::computer_shadow::global().map(Arc::as_ref),
-        goal,
-        raw_tool,
-        args,
-        pre,
-    ));
-}
-
-/// The same observation, against an explicitly supplied arm.
-///
-/// Split out so the seam is testable without touching the process singleton
-/// (which is built once from the environment and cannot be reshaped per
-/// test). Returns the detached-task handle instead of dropping it, so a test
-/// can await the measurement it just asked for.
-fn note_shadow_observation_with(
-    shadow: Option<&crate::computer_shadow::ComputerShadow>,
-    goal: Option<&str>,
-    raw_tool: &str,
-    args: &Value,
-    pre: Option<&ObservationRecord>,
-) -> Option<JoinHandle<()>> {
-    let shadow = shadow?;
-    let family = shadow_action_family(raw_tool)?;
-    let actual = args
-        .get("element_token")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|token| !token.is_empty())?;
-    let observation = pre?;
-    // §3.7 ordering rule: the hard class is filtered **before** candidates
-    // exist, never after scoring. A sensitive element is not an option, so a
-    // shadow pick can never be a "Gönder"/password target.
-    let elements: Vec<crate::computer_shadow::ShadowElementRef<'_>> = observation
-        .elements
-        .iter()
-        .filter(|meta| classify_form_target(meta) == Sensitivity::Normal)
-        .filter_map(|meta| {
-            meta.name.as_deref().map(|label| {
-                crate::computer_shadow::ShadowElementRef {
-                    token: meta.element_token.as_str(),
-                    label,
-                    role: meta.role.as_str(),
-                }
-            })
-        })
-        .collect();
-    shadow.observe(crate::computer_shadow::ShadowRequest {
-        goal,
-        action: family,
-        elements: &elements,
-        actual_token: actual,
-    })
-}
-
 /// Executes one `computer-` driver call through the full gate and
 /// returns the model-visible [`ToolCallOutcome`] (text + admitted
 /// ephemeral images, Faz D §4.1). Approval has
@@ -2112,7 +2011,7 @@ pub(crate) async fn execute_computer_tool_call(
     flight: Option<ComputerFlightConfig>,
     visual_policy: VisualPolicy,
     tool_timeout: Duration,
-    goal: Option<&str>,
+    _goal: Option<&str>,
 ) -> ToolCallOutcome {
     // §7 mode rule, re-checked fail-closed (already enforced before
     // approval in `tool_exec`; `control` here is wired by definition).
@@ -2233,16 +2132,6 @@ pub(crate) async fn execute_computer_tool_call(
             // invalidated snapshot): no classification, no write.
             None => return ToolCallOutcome::plain(META_MISSING_REFUSAL, true),
         }
-    }
-
-    // Shadow measurement (decision-layer P0): the element this call is about
-    // is resolved, so the cheap closed decision layer can be asked — off the
-    // path — which candidate it would have picked, and scored later against
-    // the model's own choice. Fire-and-forget: no `await`, no handle kept, no
-    // `?`. Nothing below reads a shadow result: it can neither mint a token,
-    // grant permission, nor change what the driver receives.
-    if mutation {
-        note_shadow_observation(raw_tool, &args, pre.as_ref(), goal);
     }
 
     // F3 (SEC-FINAL) son holder kontrolü: `wait_until_free` Granted
@@ -3927,23 +3816,6 @@ mod tests {
             "sensitive foreground write must stay blocked: {out}"
         );
         assert!(out.contains("sensitive field"), "{out}");
-    }
-
-    /// `computer_goal_step` is a *plan* whose every step is a real desktop
-    /// click: the read/lock class must never treat it as an observation. Both
-    /// spellings (raw and exposed) answer the same, so re-spelling the name
-    /// cannot move it out of the mutation class.
-    #[test]
-    fn computer_goal_step_is_gated_as_mutation() {
-        assert!(is_mutation_tool("computer_goal_step"));
-        assert!(is_mutation_tool(
-            "mcp__computer-ccddeeff__computer_goal_step"
-        ));
-        assert!(!is_mutation_tool(
-            "mcp__computer-ccddeeff__get_window_state"
-        ));
-        assert!(!is_mutation_tool("mcp__computer-ccddeeff__list_windows"));
-        assert!(!is_mutation_tool("get_window_state"));
     }
 
     #[tokio::test]
@@ -7129,130 +7001,16 @@ mod tests {
         );
     }
 
-    /// A pre-action observation with two plain buttons: the smallest
-    /// measurable shape for the shadow seam (two clickable candidates,
-    /// nothing sensitive).
-    fn shadow_observation() -> ObservationRecord {
-        ObservationRecord {
-            elements: vec![
-                ElementMeta {
-                    element_token: "s1:1".to_string(),
-                    role: "Button".to_string(),
-                    name: Some("Settings page".to_string()),
-                    is_password: false,
-                    value: None,
-                },
-                ElementMeta {
-                    element_token: "s1:2".to_string(),
-                    role: "Button".to_string(),
-                    name: Some("Inbox messages".to_string()),
-                    is_password: false,
-                    value: None,
-                },
-            ],
-            ..ObservationRecord::default()
-        }
-    }
-
-    /// An arm that is on but carries no configured goal: every request's
-    /// goal has to come from the turn seam or nothing is measured.
-    fn goalless_shadow_arm() -> crate::computer_shadow::ComputerShadow {
-        crate::computer_shadow::ComputerShadow::new(
-            crate::computer_shadow::ShadowConfig {
-                enabled: true,
-                goal: None,
-                api_key: String::new(),
-                endpoint: None,
-            },
-            crate::decision_shadow::ShadowDecider::heuristic(),
-        )
-        .expect("an enabled config builds the arm")
-    }
-
-    #[tokio::test]
-    async fn a_missing_turn_goal_is_counted_as_a_skip_and_makes_no_call() {
-        let shadow = goalless_shadow_arm();
-        let args = serde_json::json!({ "element_token": "s1:1" });
-        let pre = shadow_observation();
+    #[test]
+    fn vm_mode_refuses_host_desktop_preflight_fail_closed() {
+        let denial = computer_driver_preflight_denial(ComputerMode::Vm, "click", true)
+            .expect("ComputerMode::Vm must fail closed");
         assert!(
-            note_shadow_observation_with(Some(&shadow), None, "click", &args, Some(&pre))
-                .is_none(),
-            "no goal ⇒ no request, exactly like a goal-less bench run"
+            denial.contains("VM supervisor is not provisioned yet"),
+            "unexpected denial: {denial}"
         );
-        let stats = shadow.snapshot();
-        assert_eq!(stats.calls, 0, "fail closed: the arm was never asked");
-        assert_eq!(shadow.skips().no_goal, 1);
-    }
-
-    #[tokio::test]
-    async fn the_turn_goal_reaches_the_arm_and_is_scored() {
-        let shadow = goalless_shadow_arm();
-        let args = serde_json::json!({ "element_token": "s1:1" });
-        let pre = shadow_observation();
-        let handle = note_shadow_observation_with(
-            Some(&shadow),
-            Some("open the settings page"),
-            "click",
-            &args,
-            Some(&pre),
-        )
-        .expect("a goal plus candidates is measurable");
-        handle.await.expect("background task completes");
-
-        let stats = shadow.snapshot();
-        assert_eq!(stats.calls, 1, "the turn goal unlocked exactly one call");
-        assert_eq!(shadow.skips().no_goal, 0);
-        assert_eq!(stats.agreements, 1, "heuristic arm picks the settings button");
-        assert_eq!(stats.hit_rate(), Some(1.0));
-    }
-
-    #[tokio::test]
-    async fn the_turn_goal_never_lands_in_debug_output_or_the_counters() {
-        // Neither the goal nor the screen text may survive in anything the
-        // gate or the arm can print: counts and a boolean, never labels.
-        let secret_goal = "open the confidential-payroll.xlsx export";
-        let shadow = goalless_shadow_arm();
-        let args = serde_json::json!({ "element_token": "s1:1" });
-        let pre = shadow_observation();
-        let handle = note_shadow_observation_with(
-            Some(&shadow),
-            Some(secret_goal),
-            "click",
-            &args,
-            Some(&pre),
-        )
-        .expect("a goal plus candidates is measurable");
-        handle.await.expect("background task completes");
-
-        assert!(!format!("{shadow:?}").contains(secret_goal));
-        assert!(!format!("{shadow:?}").contains("confidential-payroll"));
-        assert!(!format!("{:?}", shadow.snapshot()).contains("confidential-payroll"));
-        assert!(!format!("{:?}", shadow.skips()).contains("confidential-payroll"));
         assert!(
-            format!("{shadow:?}").contains("goal_configured"),
-            "the debug view reports presence, never text"
+            computer_driver_preflight_denial(ComputerMode::Computer, "click", true).is_none()
         );
-    }
-
-    #[tokio::test]
-    async fn non_measurable_families_and_sensitive_targets_skip_the_arm() {
-        // The seam adds no new path: a tool with no action family or a
-        // sensitive target still yields no observation, goal or not.
-        let shadow = goalless_shadow_arm();
-        let args = serde_json::json!({ "element_token": "s1:9" });
-        let pre = shadow_observation();
-        assert!(
-            note_shadow_observation_with(
-                Some(&shadow),
-                Some("open settings"),
-                "press_key",
-                &args,
-                Some(&pre)
-            )
-            .is_none(),
-            "keys have no single element to agree on"
-        );
-        assert_eq!(shadow.snapshot().calls, 0);
-        assert_eq!(shadow.skips().total(), 0);
     }
 }
