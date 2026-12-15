@@ -52,9 +52,12 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{OnceLock, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use kumo_computer::engine::{ComputerEngineHandler, ComputerToolCall, ComputerToolResult};
+use kumo_computer::ipc::{read_nonce_file, IpcClient};
 use kumo_proto::{
     computer_surface_forbidden_tool, is_computer_synthetic_read_tool, is_computer_synthetic_tool,
     is_model_hidden_computer_tool, is_model_surface_tool_allowed, is_model_visible_computer_tool,
@@ -131,10 +134,51 @@ impl ComputerProxyTarget {
 /// `command`, i.e. `cua-driver mcp --direct`'s binary): the proxy always
 /// spawns it with [`crate::computer_registration::DIRECT_SHIM_ARGS`], which
 /// is the only shape a registered clone config ever has.
+static DAEMON_IPC_TARGET: OnceLock<StdRwLock<Option<(String, PathBuf)>>> = OnceLock::new();
+
+fn daemon_ipc_store() -> &'static StdRwLock<Option<(String, PathBuf)>> {
+    DAEMON_IPC_TARGET.get_or_init(|| StdRwLock::new(None))
+}
+
+/// Publish the running daemon's Named-Pipe IPC endpoint and nonce file path
+/// so [`proxy_config_for_driver`] emits `--pipe` + `--nonce-file` args instead
+/// of spawning a local `cua-driver` child.
+pub fn publish_daemon_ipc_target(pipe: String, nonce_file: PathBuf) {
+    if let Ok(mut guard) = daemon_ipc_store().write() {
+        *guard = Some((pipe, nonce_file));
+    }
+}
+
+/// Returns the currently published daemon Named-Pipe IPC target, if any.
+pub fn daemon_ipc_target() -> Option<(String, PathBuf)> {
+    daemon_ipc_store().read().ok().and_then(|g| g.clone())
+}
+
 pub fn proxy_config_for_driver(
     target: &ComputerProxyTarget,
     driver: &McpServerConfig,
 ) -> McpServerConfig {
+    if let Some((pipe, nonce_file)) = daemon_ipc_target() {
+        return McpServerConfig {
+            id: driver.id.clone(),
+            name: driver.name.clone(),
+            command: target.proxy_exe.display().to_string(),
+            args: vec![
+                PROXY_ARG0.to_string(),
+                "--bot-id".to_string(),
+                target.bot_id.clone(),
+                "--home".to_string(),
+                target.home.display().to_string(),
+                "--pipe".to_string(),
+                pipe,
+                "--nonce-file".to_string(),
+                nonce_file.display().to_string(),
+            ],
+            env: std::collections::BTreeMap::new(),
+            enabled: true,
+        };
+    }
+
     McpServerConfig {
         id: driver.id.clone(),
         name: driver.name.clone(),
@@ -1209,6 +1253,208 @@ pub async fn run_computer_proxy_stdio(
             continue;
         };
         if let Some(response) = handler.handle(&request).await {
+            let mut out = serde_json::to_vec(&response).map_err(|err| err.to_string())?;
+            out.push(b'\n');
+            output
+                .write_all(&out)
+                .await
+                .map_err(|err| format!("writing relay response failed: {err}"))?;
+            output
+                .flush()
+                .await
+                .map_err(|err| format!("flushing relay response failed: {err}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Adapter exposing a connected [`IpcClient`] as a [`ComputerEngineHandler`].
+struct IpcClientEngineAdapter {
+    client: tokio::sync::Mutex<IpcClient>,
+}
+
+#[async_trait]
+impl ComputerEngineHandler for IpcClientEngineAdapter {
+    async fn list_tools(&self, _bot_id: &str) -> Result<Value, String> {
+        let mut guard = self.client.lock().await;
+        guard.list_tools().await.map_err(|err| err.to_string())
+    }
+
+    async fn call_tool(&self, req: ComputerToolCall) -> Result<ComputerToolResult, String> {
+        let mut guard = self.client.lock().await;
+        guard
+            .call_tool(&req.tool_name, req.arguments, req.action_id)
+            .await
+            .map_err(|err| err.to_string())
+    }
+}
+
+/// Handle one JSON-RPC 2.0 MCP request against a [`ComputerEngineHandler`]
+/// (used by [`run_ipc_proxy`] and directly testable with mock handlers).
+pub async fn handle_ipc_mcp_request(
+    request: &Value,
+    bot_id: &str,
+    engine: &dyn ComputerEngineHandler,
+) -> Option<Value> {
+    let method = request.get("method").and_then(Value::as_str)?;
+    let id = request.get("id").cloned();
+
+    match method {
+        "notifications/initialized" | "notifications/cancelled" => None,
+        "initialize" => {
+            let id = id?;
+            let protocol_version = request
+                .get("params")
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(Value::as_str)
+                .unwrap_or(FALLBACK_PROTOCOL_VERSION);
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": protocol_version,
+                    "capabilities": {
+                        "tools": {}
+                    },
+                    "serverInfo": {
+                        "name": "kumo-computer-proxy",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }
+            }))
+        }
+        "ping" => {
+            let id = id?;
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {}
+            }))
+        }
+        "tools/list" => {
+            let id = id?;
+            match engine.list_tools(bot_id).await {
+                Ok(tools) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "tools": tools
+                    }
+                })),
+                Err(message) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32000,
+                        "message": message
+                    }
+                })),
+            }
+        }
+        "tools/call" => {
+            let id = id?;
+            let params = request.get("params").and_then(Value::as_object);
+            let Some(tool_name) = params
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32602,
+                        "message": "missing params.name"
+                    }
+                }));
+            };
+            let arguments = params
+                .and_then(|p| p.get("arguments"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let action_id = params
+                .and_then(|p| p.get("action_id"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+
+            let call = ComputerToolCall {
+                bot_id: bot_id.to_string(),
+                tool_name,
+                arguments,
+                action_id,
+            };
+
+            match engine.call_tool(call).await {
+                Ok(res) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": res.content,
+                        "isError": res.is_error
+                    }
+                })),
+                Err(message) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": message }],
+                        "isError": true
+                    }
+                })),
+            }
+        }
+        other => {
+            let id = id?;
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32601,
+                    "message": format!("method not found: {other}")
+                }
+            }))
+        }
+    }
+}
+
+/// Thin Named-Pipe MCP relay: connects to the daemon's `kumo-computer` IPC
+/// server using `pipe` + `nonce_file`, answers MCP `initialize` locally, and
+/// forwards `tools/list` / `tools/call` over the Named Pipe with no 180s
+/// timeout, no local `cua-driver` spawn, and no `takeover.flag` polling.
+pub async fn run_ipc_proxy(bot_id: &str, pipe: &str, nonce_file: &Path) -> Result<(), String> {
+    let nonce = read_nonce_file(nonce_file).map_err(|err| {
+        format!(
+            "failed to read IPC nonce file {}: {err}",
+            nonce_file.display()
+        )
+    })?;
+    let client = IpcClient::connect(pipe, &nonce, bot_id)
+        .await
+        .map_err(|err| format!("failed to connect to daemon IPC pipe {pipe}: {err}"))?;
+    let engine = IpcClientEngineAdapter {
+        client: tokio::sync::Mutex::new(client),
+    };
+
+    let mut input = BufReader::new(tokio::io::stdin());
+    let mut output = tokio::io::stdout();
+    loop {
+        let mut line = String::new();
+        let n = input
+            .read_line(&mut line)
+            .await
+            .map_err(|err| format!("reading relay stdin failed: {err}"))?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(request) = serde_json::from_str::<Value>(trimmed) else {
+            eprintln!("kumo-computer-proxy: ignoring non-JSON input line");
+            continue;
+        };
+        if let Some(response) = handle_ipc_mcp_request(&request, bot_id, &engine).await {
             let mut out = serde_json::to_vec(&response).map_err(|err| err.to_string())?;
             out.push(b'\n');
             output

@@ -7,6 +7,7 @@ description = "KumoBot 24/7 background micro-kernel daemon"
 
 [dependencies]
 kumo-proto = { workspace = true }
+kumo-computer = { workspace = true }
 kumo-luau = { workspace = true }
 kumo-agent = { workspace = true }
 kumo-bots = { workspace = true }

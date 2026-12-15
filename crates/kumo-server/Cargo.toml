@@ -7,6 +7,7 @@ description = "Axum HTTP + WebSocket API server for KumoBot"
 
 [dependencies]
 kumo-proto = { workspace = true }
+kumo-computer = { workspace = true }
 kumo-agent = { workspace = true }
 kumo-bots = { workspace = true }
 kumo-external = { workspace = true }
@@ -16,7 +17,9 @@ kumo-mcp = { workspace = true }
 kumo-provider = { workspace = true }
 kumo-security = { workspace = true }
 kumo-store = { workspace = true }
+async-trait = { workspace = true }
 axum = { workspace = true }
+chrono = { workspace = true }
 futures-util = { workspace = true }
 tower = { workspace = true }
 tower-http = { workspace = true }
@@ -24,6 +27,7 @@ tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 uuid = { workspace = true }

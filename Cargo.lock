@@ -2488,7 +2488,7 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "image",
- "kumo-client",
+ "kumo-computer",
  "kumo-proto",
  "kumo-provider",
  "serde_json",
@@ -2585,10 +2585,13 @@ dependencies = [
 name = "kumo-server"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
+ "chrono",
  "futures-util",
  "kumo-agent",
  "kumo-bots",
+ "kumo-computer",
  "kumo-external",
  "kumo-hooks",
  "kumo-mcp",
@@ -2629,6 +2632,7 @@ dependencies = [
  "clap",
  "kumo-agent",
  "kumo-bots",
+ "kumo-computer",
  "kumo-external",
  "kumo-hooks",
  "kumo-luau",

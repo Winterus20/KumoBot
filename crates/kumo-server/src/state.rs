@@ -8,6 +8,7 @@ use tokio::sync::broadcast;
 
 use kumo_agent::AgentLoop;
 use kumo_bots::BotManager;
+use kumo_computer::clocks::SixClocksSink;
 use kumo_external::ExternalAgentManager;
 use kumo_hooks::PluginManager;
 use kumo_mcp::McpManager;
@@ -101,4 +102,6 @@ pub struct AppState {
     /// Per-bot computer session records (daemon/clone lifecycle, frame
     /// cache, takeover application).
     pub computer_sessions: ComputerSessionManager,
+    /// Shared six-clocks telemetry sink (`<data_dir>/computer/clocks`).
+    pub clocks_sink: Arc<SixClocksSink>,
 }

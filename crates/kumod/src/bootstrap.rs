@@ -275,6 +275,10 @@ pub async fn bootstrap_state(
         }));
     }
 
+    let clocks_sink = Arc::new(kumo_computer::clocks::SixClocksSink::new(
+        opts.data_dir.join("computer").join("clocks"),
+    ));
+
     let state = AppState {
         db,
         vault: vault.clone(),
@@ -295,12 +299,69 @@ pub async fn bootstrap_state(
         server_limits,
         computer_control: Some(computer_control),
         computer_sessions,
+        clocks_sink: Arc::clone(&clocks_sink),
     };
     state
         .agent_loop
         .set_computer_lifecycle(Arc::new(ServerComputerLifecycle {
             state: state.clone(),
         }));
+
+    // Start the unified Named-Pipe / UDS ComputerEngine IPC server and publish
+    // its endpoint + nonce file to `kumo-mcp::proxy` (never via env vars).
+    {
+        let nonce = kumo_computer::ipc::generate_nonce();
+        let nonce_file = kumo_computer::ipc::nonce_file_path(&opts.data_dir);
+        let pipe_name = kumo_computer::ipc::pipe_name_for_pid(std::process::id());
+        match kumo_computer::ipc::write_nonce_file(&nonce_file, &nonce) {
+            Ok(()) => {
+                let handler = Arc::new(kumo_server::DaemonComputerEngineHandler::new(
+                    state.db.clone(),
+                    state.mcp_manager.clone(),
+                    state.approval_gate.clone(),
+                    state.computer_sessions.clone(),
+                    state.computer_control.clone(),
+                    Arc::clone(&clocks_sink),
+                    state.event_tx.clone(),
+                ));
+                let (ipc_shutdown_tx, ipc_shutdown_rx) = tokio::sync::watch::channel(false);
+                match kumo_computer::ipc::spawn_ipc_server(
+                    pipe_name.clone(),
+                    nonce,
+                    handler,
+                    ipc_shutdown_rx,
+                ) {
+                    Ok(_handle) => {
+                        static IPC_SHUTDOWN_KEEPALIVE: std::sync::OnceLock<
+                            std::sync::Mutex<Vec<tokio::sync::watch::Sender<bool>>>,
+                        > = std::sync::OnceLock::new();
+                        if let Ok(mut guard) = IPC_SHUTDOWN_KEEPALIVE
+                            .get_or_init(|| std::sync::Mutex::new(Vec::new()))
+                            .lock()
+                        {
+                            guard.push(ipc_shutdown_tx);
+                        }
+                        kumo_mcp::proxy::publish_daemon_ipc_target(pipe_name.clone(), nonce_file);
+                        info!(pipe = %pipe_name, "started computer-engine IPC server");
+                    }
+                    Err(err) => {
+                        warn!(
+                            pipe = %pipe_name,
+                            error = %err,
+                            "failed to bind computer-engine IPC server"
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                warn!(
+                    path = %nonce_file.display(),
+                    error = %err,
+                    "failed to write computer-engine IPC nonce file"
+                );
+            }
+        }
+    }
 
     let swept = kumo_server::cleanup_unbound_uploads(&state).await;
     if swept > 0 {

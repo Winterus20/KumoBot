@@ -9,13 +9,13 @@ use serde_json::{json, Map, Value};
 use super::visibility::{check_click_offscreen, execute_get_window_state};
 use super::win_focus::{self, ForegroundOutcome};
 use super::{
-    caption_for_publish, explicit_foreground_requested, insert_default_screenshot_bounds,
-    is_background_unavailable, is_error_result, is_foreground_unavailable, is_sensitive_form_element,
-    prepend_text_note, publish_caption, result_text_joined, rewrite_result_revisions,
-    tool_error_payload, translate_outgoing_revision, ComputerMiddlewareState, RawDriverInvoker,
-    BATCH_ALLOWED_TOOLS, DEFAULT_BATCH_STEP_DELAY_MS, DEFAULT_SCROLL_REPEAT_DELAY_MS,
-    FOREGROUND_RETRY_SETTLE_MS, MAX_BATCH_EXPANDED_ACTIONS, MAX_BATCH_STEPS, MAX_REPEAT_COUNT,
-    MAX_STEP_DELAY_MS,
+    caption_for_publish, explicit_foreground_requested, filter_list_windows_result,
+    insert_default_screenshot_bounds, is_background_unavailable, is_error_result,
+    is_foreground_unavailable, is_sensitive_form_element, prepend_text_note, publish_caption,
+    result_text_joined, rewrite_result_revisions, tool_error_payload, translate_outgoing_revision,
+    ComputerMiddlewareState, RawDriverInvoker, BATCH_ALLOWED_TOOLS, DEFAULT_BATCH_STEP_DELAY_MS,
+    DEFAULT_SCROLL_REPEAT_DELAY_MS, FOREGROUND_RETRY_SETTLE_MS, MAX_BATCH_EXPANDED_ACTIONS,
+    MAX_BATCH_STEPS, MAX_REPEAT_COUNT, MAX_STEP_DELAY_MS,
 };
 
 fn extract_pid_and_wid(val: &Value) -> (Option<u32>, Option<i64>) {
@@ -171,7 +171,8 @@ pub(super) async fn execute_launch_app(
                 .or_else(|| args.get("name"))
                 .or_else(|| args.get("path"))
                 .and_then(Value::as_str);
-            if let Ok(list_res) = invoker.invoke_raw("list_windows", json!({})).await {
+            if let Ok(mut list_res) = invoker.invoke_raw("list_windows", json!({})).await {
+                filter_list_windows_result(&mut list_res);
                 if let Some((found_pid, found_wid)) =
                     find_window_in_list_windows(&list_res, pid, app_hint)
                 {
@@ -1137,10 +1138,11 @@ async fn batch_step_guard(
     // so the counter is bumped before the payload is judged.
     let probe_result = invoker.invoke_raw("list_windows", json!({})).await;
     state.note_light_poll();
-    let Ok(result) = probe_result else {
+    let Ok(mut result) = probe_result else {
         guard.degraded = true;
         return None;
     };
+    filter_list_windows_result(&mut result);
     if is_error_result(&result) {
         guard.degraded = true;
         return None;
