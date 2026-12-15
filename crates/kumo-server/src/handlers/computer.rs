@@ -862,6 +862,9 @@ mod tests {
             server_limits: ServerLimits::default(),
             computer_control: None,
             computer_sessions: crate::computer::ComputerSessionManager::new(None),
+            clocks_sink: Arc::new(kumo_computer::clocks::SixClocksSink::new(
+                temp_dir.join("clocks"),
+            )),
         };
         TestState { state, temp_dir }
     }

@@ -257,7 +257,17 @@ pub async fn bootstrap_state(
     // same values in `start_daemon`); unspecified binds normalize to
     // loopback because the overlay always runs on this machine.
     computer_sessions.set_overlay_api_base(overlay_api_base(opts));
+    let clocks_sink = Arc::new(kumo_computer::clocks::SixClocksSink::new(
+        opts.data_dir.join("computer").join("clocks"),
+    ));
     agent_loop.set_computer_control(shared_computer_control);
+    agent_loop.set_six_clocks(Arc::clone(&clocks_sink));
+    {
+        let external_for_instant = external_agents.clone();
+        agent_loop.set_on_instant_action(Arc::new(move |bot_id, xml| {
+            external_for_instant.note_instant_action(bot_id, xml);
+        }));
+    }
     {
         let cc_for_mcp = Arc::clone(&computer_control);
         mcp_manager.set_computer_holder_guard(Arc::new(move |bot_id, tool_name| {
@@ -274,10 +284,6 @@ pub async fn bootstrap_state(
             sessions_for_mcp.note_caption(bot_id, caption);
         }));
     }
-
-    let clocks_sink = Arc::new(kumo_computer::clocks::SixClocksSink::new(
-        opts.data_dir.join("computer").join("clocks"),
-    ));
 
     let state = AppState {
         db,

@@ -707,9 +707,11 @@ impl ComputerSessionManager {
                 .spawn()
             {
                 Ok(child) => {
+                    let pid = child.id();
+                    kumo_mcp::computer_middleware::register_overlay_pid(pid);
                     info!(
                         bot_id = %bot_id,
-                        pid = child.id(),
+                        pid,
                         "spawned computer overlay process"
                     );
                     guard.insert(bot_id.to_string(), child);
@@ -741,6 +743,7 @@ impl ComputerSessionManager {
             guard.remove(bot_id)
         };
         if let Some(child) = child.as_mut() {
+            let pid = child.id();
             match child.try_wait() {
                 Ok(Some(_)) => {}
                 _ => {
@@ -754,7 +757,8 @@ impl ComputerSessionManager {
                     let _ = child.wait();
                 }
             }
-            info!(bot_id = %bot_id, "stopped computer overlay process");
+            kumo_mcp::computer_middleware::unregister_overlay_pid(pid);
+            info!(bot_id = %bot_id, pid, "stopped computer overlay process");
         }
     }
 

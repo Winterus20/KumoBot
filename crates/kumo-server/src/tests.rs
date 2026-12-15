@@ -140,6 +140,9 @@ async fn setup_test_app_with_limits(server_limits: ServerLimits) -> TestHarness 
         server_limits,
         computer_control: Some(computer_control.clone()),
         computer_sessions: ComputerSessionManager::new(Some(computer_control)),
+        clocks_sink: Arc::new(kumo_computer::clocks::SixClocksSink::new(
+            temp_dir.join("clocks"),
+        )),
     };
     // Exercise the API-only variant explicitly so existing tests
     // (including the non-API 404 case) are independent of any ambient

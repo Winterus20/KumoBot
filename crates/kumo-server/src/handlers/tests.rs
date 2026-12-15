@@ -133,6 +133,9 @@ async fn setup_state() -> TestState {
         server_limits: ServerLimits::default(),
         computer_control: Some(computer_control.clone()),
         computer_sessions: crate::computer::ComputerSessionManager::new(Some(computer_control)),
+        clocks_sink: Arc::new(kumo_computer::clocks::SixClocksSink::new(
+            temp_dir.join("clocks"),
+        )),
     };
     TestState { state, temp_dir }
 }

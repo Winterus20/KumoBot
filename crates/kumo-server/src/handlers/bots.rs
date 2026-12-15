@@ -1173,6 +1173,9 @@ mod browser_registration_tests {
             server_limits: ServerLimits::default(),
             computer_control: None,
             computer_sessions: crate::computer::ComputerSessionManager::new(None),
+            clocks_sink: Arc::new(kumo_computer::clocks::SixClocksSink::new(
+                root.join("clocks"),
+            )),
         };
         Harness { state, root }
     }
