@@ -109,6 +109,9 @@ const MAX_GOAL_CHARS: usize = 2_000;
 /// The driver read the decision layer observes through.
 const READ_TOOL: &str = "get_window_state";
 
+/// Window enumeration used to resolve the read target (list only, no tree).
+const LIST_TOOL: &str = "list_windows";
+
 /// The only mutation family this layer drives in this slice: a click on one
 /// element of the candidate set. Typing is not driven (a text write needs a
 /// value the decision layer has no business inventing).
@@ -208,12 +211,28 @@ impl DecisionDrive {
         if refs.is_empty() {
             // A screen with nothing this layer may press: paragraphs,
             // hard-class buttons, password fields. Normal, not an error.
+            let breakdown = element_breakdown(elements);
             self.bump(|stats| stats.fallbacks += 1);
+            tracing::debug!(
+                elements = breakdown.total,
+                sensitive = breakdown.sensitive,
+                unlabelled = breakdown.unlabelled,
+                hard_class = breakdown.hard_class,
+                kept = breakdown.kept,
+                reason = "no_pressable_element",
+                "decision step skipped"
+            );
             return StepOutcome::Fallback;
         }
         let candidates = decision_candidates(&refs);
         if candidates.is_empty() {
             self.bump(|stats| stats.fallbacks += 1);
+            tracing::debug!(
+                elements = elements.len(),
+                labelled = refs.len(),
+                reason = "no_click_candidate",
+                "decision step skipped"
+            );
             return StepOutcome::Fallback;
         }
         let excerpt = excerpt_from_elements(&refs);
@@ -247,6 +266,11 @@ impl DecisionDrive {
                     return StepOutcome::Fallback;
                 }
                 if !confidence.is_finite() || confidence < self.threshold {
+                    tracing::debug!(
+                        confidence,
+                        threshold = self.threshold,
+                        "decision answer below threshold"
+                    );
                     self.bump(|stats| stats.fallbacks += 1);
                     return StepOutcome::Fallback;
                 }
@@ -406,13 +430,13 @@ fn decision_server(bot: &BotProfile) -> Option<String> {
 /// The observation narrowed to what the decision layer may choose from.
 ///
 /// Dropped, in this order: elements with no readable label (the decision
-/// scores labels, so an unlabelled row is not an option), any sensitive form
-/// target ([`classify_form_target`], fail-closed on an unreported password
-/// flag) and any sert-sınıf name (send/delete/pay/confirm/identity…).
+/// scores labels, so an unlabelled row is not an option), any sensitive click
+/// target ([`click_sensitive`]) and any sert-sınıf name
+/// (send/delete/pay/confirm/identity…).
 fn decision_elements<'a>(elements: &'a [ElementMeta]) -> Vec<ShadowElementRef<'a>> {
     elements
         .iter()
-        .filter(|element| classify_form_target(element) == Sensitivity::Normal)
+        .filter(|element| !click_sensitive(element))
         .filter_map(|element| {
             let label = element.name.as_deref()?.trim();
             if label.is_empty() || hard_class_for_element_name(label).is_some() {
@@ -425,6 +449,99 @@ fn decision_elements<'a>(elements: &'a [ElementMeta]) -> Vec<ShadowElementRef<'a
             })
         })
         .collect()
+}
+
+/// Whether one element is off limits as a **click** candidate.
+///
+/// The gate's write classifier ([`classify_form_target`]) keeps an
+/// unreported `is_password` flag as sensitive, which is right for a text
+/// write — the write is what could land a secret. Reusing it verbatim here
+/// filtered every element of a real read: the driver carries `is_password`
+/// only on `Edit` rows, so each button/tab/menu row read as "unknown flag"
+/// and the candidate set was always empty (measured on a live ACP turn,
+/// 2026-12-15: 37 elements, 37 classified sensitive, 0 candidates).
+/// A click types nothing, and the approval gate re-checks the element it is
+/// about to press (name patterns, sert sınıf) before the driver sees it.
+fn click_sensitive(element: &ElementMeta) -> bool {
+    // A write-family target keeps the gate's fail-closed rule: a click into an
+    // unlabelled password field is the step *before* typing into it, so it
+    // stays out of the candidate set.
+    if is_write_family_role(&element.role) {
+        return classify_form_target(element) == Sensitivity::Sensitive;
+    }
+    // Every other row: the name patterns are the signal the driver's element
+    // row actually carries (§8 second signal), so ask with the flag cleared.
+    name_is_sensitive(element.name.as_deref())
+}
+
+/// Text-write role family (`Edit`, `Text`, `Document`, …), the roles the
+/// driver attaches `is_password` to. Mirrors the narrowing arm's mapping
+/// (`computer_shadow::kind_from_role`, private there) for the one branch this
+/// module needs.
+fn is_write_family_role(role: &str) -> bool {
+    let role = role.to_ascii_uppercase();
+    if role.contains("STATICTEXT") || role.contains("TEXTBLOCK") {
+        return false;
+    }
+    [
+        "EDIT", "TEXT", "DOCUMENT", "COMBO", "SEARCH", "FIELD", "TEXTAREA",
+    ]
+    .iter()
+    .any(|needle| role.contains(needle))
+}
+
+/// Whether a label alone makes the element sensitive, via the gate's own
+/// pattern list (never a second copy of it).
+fn name_is_sensitive(name: Option<&str>) -> bool {
+    let probe = ElementMeta {
+        element_token: String::new(),
+        role: String::new(),
+        name: name.map(str::to_string),
+        // The flag is cleared on purpose: this asks about the name only.
+        is_password: false,
+        value: None,
+    };
+    classify_form_target(&probe) == Sensitivity::Sensitive
+}
+
+/// Why an observation offered nothing: counts per drop reason, for the
+/// diagnostic line only. Never a label.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FilterBreakdown {
+    total: usize,
+    /// A sensitive click target (a password field, or a sensitive-looking
+    /// name).
+    sensitive: usize,
+    /// No label to score.
+    unlabelled: usize,
+    /// A sert-sınıf name (send/pay/delete/confirm/identity…).
+    hard_class: usize,
+    kept: usize,
+}
+
+fn element_breakdown(elements: &[ElementMeta]) -> FilterBreakdown {
+    let mut out = FilterBreakdown {
+        total: elements.len(),
+        ..FilterBreakdown::default()
+    };
+    for element in elements {
+        if click_sensitive(element) {
+            out.sensitive += 1;
+            continue;
+        }
+        let Some(label) = element.name.as_deref().map(str::trim) else {
+            out.unlabelled += 1;
+            continue;
+        };
+        if label.is_empty() {
+            out.unlabelled += 1;
+        } else if hard_class_for_element_name(label).is_some() {
+            out.hard_class += 1;
+        } else {
+            out.kept += 1;
+        }
+    }
+    out
 }
 
 /// The clickable subset of `refs`, capped at [`MAX_DECISION_CANDIDATES`].
@@ -440,18 +557,111 @@ fn decision_candidates(refs: &[ShadowElementRef<'_>]) -> Vec<ShadowCandidate> {
     candidates
 }
 
-/// Arguments for the decision read.
+/// Arguments for the drive's own observation read.
 ///
 /// `content_only` keeps a browser window at its content viewport (the
 /// middleware returns the full tree when the window carries no web document,
 /// so a desktop app is unaffected) and `compact` drops decorative rows:
 /// together they keep the payload small without dropping a control the
 /// decision may legitimately pick. No screenshot — the layer scores labels,
-/// so pixels would only cost a capture. No `pid`/`window_id` either: the
-/// driver's own default target (the window the user is looking at) is the
-/// frame a routine step is about.
-fn decision_read_args() -> serde_json::Value {
-    json!({ "content_only": true, "compact": true, "include_screenshot": false })
+/// so pixels would only cost a capture.
+///
+/// The driver refuses a read without a window (it answers "Missing required
+/// integer field pid"), so a step resolves the front window first and
+/// addresses it explicitly. Without that the whole arm fell back on every
+/// turn — measured on a live ACP turn, 2026-12-15.
+fn decision_read_args(pid: u32, window_id: i64) -> serde_json::Value {
+    json!({
+        "pid": pid,
+        "window_id": window_id,
+        "content_only": true,
+        "compact": true,
+        "include_screenshot": false,
+    })
+}
+
+/// A window the drive can address: `pid` plus the driver's `window_id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DriveTarget {
+    pid: u32,
+    window_id: i64,
+}
+
+/// The window one step works on, and how it was chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowPick {
+    target: DriveTarget,
+    /// The pick came from a goal-word match; `false` means the front window
+    /// was used because nothing matched.
+    goal_matched: bool,
+    /// On-screen windows the enumeration offered (a count, never a title).
+    windows: usize,
+}
+
+/// Parses the driver's `list_windows` markdown.
+///
+/// The tool answers prose, not JSON: one `- <exe> (pid 123) "<title>"
+/// [window_id: 456]` line per window, `[off-screen]` appended when it is not
+/// on the current space. Returns the topmost on-screen window that matches
+/// the goal's words when there is one, else the first on-screen window.
+fn parse_windows(text: &str, goal: &str) -> Option<WindowPick> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_start_matches(['>', ' ']);
+        if !line.starts_with("- ") || line.contains("[off-screen]") {
+            continue;
+        }
+        let Some(pid_at) = line.find("(pid ") else {
+            continue;
+        };
+        let digits: String = line[pid_at + 5..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let Ok(pid) = digits.parse::<u32>() else {
+            continue;
+        };
+        let Some(id_at) = line.find("[window_id: ") else {
+            continue;
+        };
+        let digits: String = line[id_at + 12..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let Ok(window_id) = digits.parse::<i64>() else {
+            continue;
+        };
+        if window_id == 0 {
+            continue;
+        }
+        out.push((
+            DriveTarget { pid, window_id },
+            line.to_ascii_lowercase(),
+        ));
+    }
+    let words: Vec<String> = goal
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 4)
+        .map(|w| w.to_lowercase())
+        .collect();
+    let windows = out.len();
+    if let Some((target, _)) = out
+        .iter()
+        .find(|(_, hay)| words.iter().any(|w| hay.contains(w)))
+    {
+        return Some(WindowPick {
+            target: *target,
+            goal_matched: true,
+            windows,
+        });
+    }
+    out.first().map(|(target, _)| WindowPick {
+        target: *target,
+        // No window-carrying word in the goal: the front window is the frame
+        // the step is about.
+        goal_matched: false,
+        windows,
+    })
 }
 
 /// Test-only drive registry, keyed by bot id.
@@ -544,6 +754,52 @@ impl AgentLoop {
             return Ok(DriveStep::Idle(StepOutcome::NotApplicable));
         }
 
+        // (0) Which window the step works on. The driver refuses a read without
+        // one, so the front window is resolved through the same tool path: no
+        // tree walk, one enumeration.
+        let windows_call = ToolCallDto {
+            id: decision_call_id("windows"),
+            name: format_mcp_tool_name(&server, LIST_TOOL),
+            arguments: json!({}),
+        };
+        let windows_out = self
+            .execute_single_tool_with_goal(ctx, &windows_call, None)
+            .await?;
+        let target = if windows_out.is_error {
+            None
+        } else {
+            parse_windows(&windows_out.text, goal)
+        };
+        let Some(WindowPick {
+            target: target_window,
+            goal_matched,
+            windows,
+        }) = target
+        else {
+            drive.note_error();
+            let head: String = windows_out.text.chars().take(300).collect::<String>().replace('\n', " ");
+            tracing::debug!(
+                bot_id = %ctx.bot_id,
+                turn_id = %ctx.turn_id,
+                driver = "decision",
+                reason = "target_unresolved",
+                head = head.as_str(),
+                "decision step fell back"
+            );
+            return Ok(DriveStep::Idle(StepOutcome::Fallback));
+        };
+        let (pid, window_id) = (target_window.pid, target_window.window_id);
+        tracing::debug!(
+            bot_id = %ctx.bot_id,
+            turn_id = %ctx.turn_id,
+            driver = "decision",
+            pid,
+            window_id,
+            windows,
+            goal_matched,
+            "decision step target resolved"
+        );
+
         // (1) The observation, through the ordinary read path: the gate
         // records it as this bot's last read, which is also what the click
         // below resolves its `element_token` against.
@@ -554,16 +810,23 @@ impl AgentLoop {
         let read = ToolCallDto {
             id: decision_call_id("read"),
             name: format_mcp_tool_name(&server, READ_TOOL),
-            arguments: decision_read_args(),
+            arguments: decision_read_args(pid, window_id),
         };
         let read_outcome = self.execute_single_tool_with_goal(ctx, &read, None).await?;
         if read_outcome.is_error {
             drive.note_error();
+            let detail: String = read_outcome
+                .text
+                .chars()
+                .take(160)
+                .collect::<String>()
+                .replace('\n', " ");
             tracing::debug!(
                 bot_id = %ctx.bot_id,
                 turn_id = %ctx.turn_id,
                 driver = "decision",
                 reason = "observation_read_failed",
+                detail = detail.as_str(),
                 "decision step fell back"
             );
             return Ok(DriveStep::Idle(StepOutcome::Fallback));
@@ -571,8 +834,22 @@ impl AgentLoop {
 
         let Some(observation) = control.observation(&ctx.bot_id) else {
             drive.note_error();
+            tracing::debug!(
+                bot_id = %ctx.bot_id,
+                turn_id = %ctx.turn_id,
+                driver = "decision",
+                reason = "observation_absent",
+                "decision step fell back"
+            );
             return Ok(DriveStep::Idle(StepOutcome::Fallback));
         };
+        tracing::debug!(
+            bot_id = %ctx.bot_id,
+            turn_id = %ctx.turn_id,
+            driver = "decision",
+            elements = observation.elements.len(),
+            "decision step observation"
+        );
 
         // (2) The decision itself.
         let outcome = drive.try_step(goal, &observation.elements).await;
@@ -697,8 +974,17 @@ mod tests {
         })
     }
 
-    /// The computer-side driver double: answers the read with an element table
-    /// and a click with a success payload, and records every call it saw.
+    /// The window enumeration the double answers, in the driver's own prose
+    /// shape: `list_windows` is markdown, never JSON, and a step resolves its
+    /// read target through it before any tree walk. Without this row the step
+    /// falls back as `target_unresolved` — which is exactly what a harness
+    /// that skipped this call produced when the target-resolution step was
+    /// added (the workspace gate, 2026-12-15).
+    const LIST_WINDOWS_TEXT: &str = "> - Calculator.exe (pid 100) \"Calculator\" [window_id: 42]";
+
+    /// The computer-side driver double: answers the window list, the read with
+    /// an element table and a click with a success payload, and records every
+    /// call it saw.
     struct Surface {
         calls: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
         elements: Vec<serde_json::Value>,
@@ -749,6 +1035,12 @@ mod tests {
                 .collect()
         }
 
+        /// Tool names in the order the double saw them, so a test can hold the
+        /// chain (list → read → click) instead of only its parts.
+        fn call_names(&self) -> Vec<String> {
+            self.calls().into_iter().map(|(name, _)| name).collect()
+        }
+
         fn reads(&self) -> usize {
             self.calls()
                 .into_iter()
@@ -780,6 +1072,16 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push((name.to_string(), args));
+            // The enumeration comes first on the real chain: a step cannot read
+            // a tree before it knows which window it is reading.
+            if name.ends_with("__list_windows") {
+                return Ok(ToolCallPayload {
+                    text: LIST_WINDOWS_TEXT.to_string(),
+                    is_error: false,
+                    images: Vec::new(),
+                    structured: None,
+                });
+            }
             if name.ends_with("__get_window_state") {
                 if self.read_fails {
                     return Ok(ToolCallPayload {
@@ -795,8 +1097,8 @@ mod tests {
                     is_error: false,
                     images: Vec::new(),
                     structured: Some(json!({
-                        "pid": 42,
-                        "window_id": 1001,
+                        "pid": 100,
+                        "window_id": 42,
                         "ui_tree_revision": revision,
                         "snapshot_id": "s1",
                         "elements": self.elements.clone(),
@@ -809,8 +1111,8 @@ mod tests {
                 is_error: false,
                 images: Vec::new(),
                 structured: Some(json!({
-                    "pid": 42,
-                    "window_id": 1001,
+                    "pid": 100,
+                    "window_id": 42,
                     "ui_tree_revision": revision,
                     "snapshot_id": "s1",
                     "elements": self.elements.clone(),
@@ -1018,6 +1320,28 @@ mod tests {
             panic!("a confident decision acts: {step:?}");
         };
         assert!(!is_error, "the click itself succeeded");
+        let names = surface.call_names();
+        assert_eq!(
+            names.len(),
+            4,
+            "one step is list → read → click → the gate's post-read: {names:?}"
+        );
+        assert!(
+            names[0].ends_with("__list_windows"),
+            "the enumeration resolves the window first: {names:?}"
+        );
+        assert!(
+            names[1].ends_with("__get_window_state"),
+            "the read follows the enumeration, on the window it named: {names:?}"
+        );
+        assert!(
+            names[2].ends_with("__click"),
+            "the action is the third call: {names:?}"
+        );
+        assert!(
+            names[3].ends_with("__get_window_state"),
+            "the gate takes its single post-read last: {names:?}"
+        );
         assert_eq!(
             surface.clicks().len(),
             1,
@@ -1205,6 +1529,80 @@ mod tests {
         assert_eq!(silent.stats().errors, 0);
     }
 
+    /// The driver contract (`03-describe-get_window_state`): `is_password` is
+    /// carried on `Edit` rows only, so the gate's fail-closed projection marks
+    /// every button as "unknown flag" — sensitive. Measured on a live ACP turn
+    /// (2026-12-15, 37 elements): reusing the write classifier verbatim left
+    /// the candidate set empty forever. A click does not type, so the flag is
+    /// asked only where the driver carries it.
+    #[test]
+    fn a_button_from_a_real_read_is_still_a_candidate() {
+        let read_projection = [
+            ElementMeta {
+                element_token: "s1:4".into(),
+                role: "Button".into(),
+                name: Some("Yedi".into()),
+                // What the gate records for a row the driver did not flag.
+                is_password: true,
+                value: None,
+            },
+            ElementMeta {
+                element_token: "s1:5".into(),
+                role: "Edit".into(),
+                name: Some("Search".into()),
+                is_password: true,
+                value: None,
+            },
+            ElementMeta {
+                element_token: "s1:6".into(),
+                role: "Button".into(),
+                name: Some("Show password".into()),
+                is_password: false,
+                value: None,
+            },
+        ];
+        let refs = decision_elements(&read_projection);
+        assert_eq!(refs.len(), 1, "only the ordinary button survives: {refs:?}");
+        assert_eq!(refs[0].token, "s1:4");
+        assert_eq!(decision_candidates(&refs).len(), 1);
+        let breakdown = element_breakdown(&read_projection);
+        assert_eq!(breakdown.total, 3);
+        assert_eq!(breakdown.sensitive, 2, "the Edit and the named button");
+        assert_eq!(breakdown.kept, 1);
+    }
+
+    #[test]
+    fn the_window_list_markdown_resolves_the_goal_window_and_skips_off_screen() {
+        // The driver answers prose with a `> ` prefix per line and an
+        // `[off-screen]` suffix; the previous window of a live turn printed
+        // exactly this and the parser dropped every row.
+        let text = "<untrusted_content source=\"computer:list_windows\">\n\
+                    > Found 3 window(s) across 3 app(s); 2 on-screen.\n\
+                    > - msedge.exe (pid 16564) \"Hesap Makinesi - Edge\" [window_id: 983812] [off-screen]\n\
+                    > - OpenCode.exe (pid 4596) \"Computer use\" [window_id: 131390]\n\
+                    > - win32calc.exe (pid 23732) \"Hesap Makinesi\" [window_id: 3213132]\n\
+                    </untrusted_content>";
+        let pick = parse_windows(text, "Hesap Makinesi penceresinde 7 tusuna tikla")
+            .expect("an on-screen window resolves");
+        assert_eq!(pick.target.pid, 23732, "the goal's words pick the calculator");
+        assert_eq!(pick.target.window_id, 3213132);
+        assert!(pick.goal_matched);
+        assert_eq!(pick.windows, 2, "the off-screen row never competes");
+
+        // No goal word matches any title: the front on-screen window is used.
+        let pick = parse_windows(text, "save the quarterly report").expect("front window");
+        assert_eq!(pick.target.pid, 4596);
+        assert!(!pick.goal_matched);
+
+        // Nothing on screen parses: no target, and the caller falls back.
+        assert!(parse_windows("> Found 1 window(s).", "open it").is_none());
+        assert!(parse_windows(
+            "> - msedge.exe (pid 1) \"X\" [window_id: 9] [off-screen]",
+            "open it"
+        )
+        .is_none());
+    }
+
     // ---- (e) the per-turn cap hands the turn back to the model ----------
 
     #[tokio::test]
@@ -1309,8 +1707,7 @@ mod tests {
     }
 
     #[test]
-    fn the_goal_is_the_turn_text_capped_and_a_blank_one_is_absent() {
-        assert_eq!(decision_goal("open the settings page").as_deref(), Some("open the settings page"));
+    fn the_goal_is_the_turn_text_capped_and_a_blank_one_is_absent() {        assert_eq!(decision_goal("open the settings page").as_deref(), Some("open the settings page"));
         assert_eq!(decision_goal("   \n\t "), None);
         let long = "x".repeat(MAX_GOAL_CHARS + 40);
         assert_eq!(

@@ -1,5 +1,6 @@
 //! External-agent (ACP/Copilot) turns and their terminal persistence.
 
+use super::decision_drive::{decision_goal, DriveStep, MAX_DECISION_STEPS_PER_TURN};
 use super::reroute::rail_target_for_bot;
 use super::support::{estimate_tokens, turn_usage_json};
 use super::turn_loop::turn_completed_usage;
@@ -24,6 +25,32 @@ impl AgentLoop {
     ) -> AgentResult<String> {
         if ctx.cancel.is_cancelled() {
             return self.handle_cancellation(&ctx).await;
+        }
+
+        // Decision-layer drive for external runtimes (ACP / Copilot SDK /
+        // Codex AppServer): the external agent owns its own loop, so the only
+        // place a routine step can be taken is before it starts. The persisted
+        // tool results then ride the conversation history the runtime replays
+        // below, which is what keeps the agent's own turn from repeating them.
+        if let Some(goal) = decision_goal(initial_user_text) {
+            // The drive is built once: an absent arm must cost no driver call,
+            // and a present one must not pay for a second Vault read.
+            let drive = self.decision_drive(&ctx.bot);
+            if drive.is_some() {
+                self.ensure_computer_bootstrapped(&ctx.bot_id, &mut ctx.bot)
+                    .await;
+                if let Some(drive) = drive {
+                    let mut taken = 0u32;
+                    while taken < MAX_DECISION_STEPS_PER_TURN && !ctx.cancel.is_cancelled() {
+                        match self.decision_step(&ctx, &drive, &goal).await? {
+                            DriveStep::Acted { .. } => {
+                                taken = taken.saturating_add(1);
+                            }
+                            DriveStep::Idle(_) => break,
+                        }
+                    }
+                }
+            }
         }
 
         let mgr = self
