@@ -1824,27 +1824,6 @@ pub(crate) mod tests {
                 bot_id,
             }
         }
-
-        /// Replaces the persisted bot's computer configuration (mode,
-        /// permission level, allowlist, decision drive) without rebuilding the
-        /// harness. The turn loop reads `computer` from the turn-start DB
-        /// snapshot, so a test changes it here and the next turn sees it.
-        pub(crate) async fn set_computer(&self, computer: kumo_proto::ComputerConfig) {
-            let updated = self
-                .agent
-                .inner
-                .bot_manager
-                .update_bot(
-                    &self.bot_id,
-                    kumo_proto::UpdateBotRequest {
-                        computer: Some(computer),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .expect("bot update");
-            assert!(updated.is_some(), "the harness bot exists");
-        }
     }
 
     #[tokio::test]

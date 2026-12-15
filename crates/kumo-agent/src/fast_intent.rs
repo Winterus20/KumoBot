@@ -678,7 +678,14 @@ mod tests {
             FastStep::NotApplicable => panic!("expected instant command to act"),
         }
 
-        assert_eq!(tools.calls.lock().unwrap().len(), 1);
+        let recorded_calls = tools.calls.lock().unwrap();
+        assert_eq!(
+            recorded_calls.len(),
+            2,
+            "scroll mutation + automatic computer_gate post-read"
+        );
+        assert_eq!(recorded_calls[0].0, "mcp__computer-win__scroll");
+        assert_eq!(recorded_calls[1].0, "mcp__computer-win__get_desktop_state");
         let hooks = captured.lock().unwrap();
         assert_eq!(hooks.len(), 1);
         assert_eq!(hooks[0].0, bot.id);

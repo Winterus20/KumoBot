@@ -1071,12 +1071,12 @@ mod tests {
             assert!(denial.contains(hidden), "the refusal names the tool: {denial}");
             assert!(!denial.contains('\n'), "one line: {denial}");
         }
-        // Exactly the 28 remaining names are shown and callable.
+        // Exactly the 27 remaining names are shown and callable.
         let visible = kumo_proto::model_visible_computer_tools();
         assert_eq!(
             visible.len(),
-            28,
-            "22 driver names + 6 synthetics (17 driver-internal names withheld)"
+            27,
+            "22 driver names + 5 synthetics (17 driver-internal names withheld)"
         );
         for name in visible {
             let fqn = format_mcp_tool_name("computer-ccddeeff", name);
