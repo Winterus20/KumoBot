@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use super::control::apply_route_overlay;
-use super::fast_intent::{fast_reply_text, parse_fast_intent, FastStep};
+use super::fast_intent::FastStep;
 use super::support::{estimate_tokens, journal_step_index, tool_batch_signature, turn_usage_json};
 use super::usage_meter::{MeterSource, TurnUsage};
 use super::{AgentError, AgentLoop, AgentResult, InterruptCause, TurnContext};
@@ -527,115 +527,95 @@ impl AgentLoop {
                 self.ensure_computer_bootstrapped(&ctx.bot_id, &mut ctx.bot)
                     .await;
             }
-            if is_external_provider(ctx.bot.provider) {
-                // The route switched to an external rail mid-turn. The native
-                // ModelProvider path cannot run it, so finish the turn on the
-                // external runtime (which replays recent history into its
-                // prompt) instead of failing provider resolution next step.
-                return self.execute_external_turn(ctx, initial_user_text).await;
-            }
 
             // Deterministic instant commands (`AgentConfig::fast_intent`, on by
-            // default): an exact utterance like "scroll down 2" or "again"
-            // runs one closed tool call through the same approval gate, sert
-            // sınıf baseline, fresh-read rule and audit row a model call
-            // takes, and the turn closes on a line derived from that action —
-            // no provider round-trip is paid for. Anything that is not the
-            // whole command, or that cannot run here (no computer surface, no
-            // driver, no previous scroll for `again`), falls through to the
-            // main model with the state untouched.
-            //
-            // User text only: `initial_user_text` is the user's own words at
-            // depth 0. A delegated sub-turn's text is model-authored, so the
-            // depth gate is what keeps model prose out of this parser.
+            // default): runs BEFORE the external-provider split so BOTH Native
+            // and ACP/Copilot/Codex bots execute single-intent commands in ~1 ms
+            // with 0 LLM calls. Anything not applicable falls through untouched
+            // to either `execute_external_turn` or the Native model loop.
             if iteration == 0
                 && ctx.delegation_depth == 0
                 && !closing_turn
                 && self.inner.config.fast_intent
                 && !ctx.cancel.is_cancelled()
             {
-                if let Some(intent) = parse_fast_intent(initial_user_text) {
-                    let fast_started = Instant::now();
-                    let acted = self.fast_step(&ctx, &intent).await?;
-                    if let FastStep::Acted {
-                        action,
-                        is_error,
-                        text,
-                        ..
-                    } = acted
-                    {
-                        // Timed and counted like any dispatch: the synthetic
-                        // call really ran through the tool path.
-                        timing.add_tool_call(elapsed_ms(fast_started));
-                        let reply = fast_reply_text(&intent, &action, is_error, &text);
-                        let assistant_msg = self
-                            .inner
-                            .db
-                            .append_message(NewMessage {
-                                id: None,
-                                bot_id: ctx.bot_id.clone(),
-                                role: MessageRole::Assistant,
-                                content_text: reply.clone(),
-                                tool_calls: Vec::new(),
-                                tool_call_id: None,
-                                token_count: estimate_tokens(&reply),
-                                raw_artifact_path: None,
-                            })
-                            .await?;
-                        let quota = self
-                            .inner
-                            .db
-                            .latest_quota_observation(&ctx.bot_id)
-                            .await
-                            .ok()
-                            .flatten()
-                            .map(|obs| QuotaView::from(&obs));
-                        // No model call happened, so the usage buckets are the
-                        // empty turn's own (`turn_completed_usage` reports
-                        // `None` rather than a measured zero).
-                        let turn_end_payload = serde_json::json!({
-                            "bot_id": ctx.bot_id,
-                            "turn_id": ctx.turn_id,
-                            "response_text": reply,
-                            "assistant_message": assistant_msg,
-                            "usage": turn_usage_json(&turn_usage),
-                            "quota": quota.as_ref().map(|q| json!({
-                                "remaining_percentage": q.remaining_pct,
-                                "used": q.used,
-                                "size": q.size,
-                                "reset_at": q.reset_at,
-                                "is_unlimited": q.unlimited,
-                            })),
-                        });
-                        let _ = self
-                            .inner
-                            .plugin_manager
-                            .invoke_hook_pipeline(HookPoint::OnTurnEnd, turn_end_payload, |_p| async {
-                                Ok(HookDecision::Continue)
-                            })
-                            .await;
-
-                        let _ = self.inner.memory.maybe_compact(&ctx.bot_id).await;
-
-                        self.emit_persisted_event(
-                            Some(&ctx.bot_id),
-                            &EventKind::TurnCompleted {
-                                turn_id: ctx.turn_id.clone(),
-                                message: assistant_msg,
-                                usage: turn_completed_usage(&turn_usage),
-                            },
-                        )
+                let fast_started = Instant::now();
+                if let FastStep::Acted { reply, kind, .. } =
+                    self.fast_step(&ctx, initial_user_text).await?
+                {
+                    timing.add_tool_call(elapsed_ms(fast_started));
+                    let assistant_msg = self
+                        .inner
+                        .db
+                        .append_message(NewMessage {
+                            id: None,
+                            bot_id: ctx.bot_id.clone(),
+                            role: MessageRole::Assistant,
+                            content_text: reply.clone(),
+                            tool_calls: Vec::new(),
+                            tool_call_id: None,
+                            token_count: estimate_tokens(&reply),
+                            raw_artifact_path: None,
+                        })
+                        .await?;
+                    let quota = self
+                        .inner
+                        .db
+                        .latest_quota_observation(&ctx.bot_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|obs| QuotaView::from(&obs));
+                    let turn_end_payload = serde_json::json!({
+                        "bot_id": ctx.bot_id,
+                        "turn_id": ctx.turn_id,
+                        "response_text": reply,
+                        "assistant_message": assistant_msg,
+                        "usage": turn_usage_json(&turn_usage),
+                        "quota": quota.as_ref().map(|q| json!({
+                            "remaining_percentage": q.remaining_pct,
+                            "used": q.used,
+                            "size": q.size,
+                            "reset_at": q.reset_at,
+                            "is_unlimited": q.unlimited,
+                        })),
+                    });
+                    let _ = self
+                        .inner
+                        .plugin_manager
+                        .invoke_hook_pipeline(HookPoint::OnTurnEnd, turn_end_payload, |_p| async {
+                            Ok(HookDecision::Continue)
+                        })
                         .await;
 
-                        tracing::debug!(
-                            bot_id = %ctx.bot_id,
-                            turn_id = %ctx.turn_id,
-                            kind = intent.kind(),
-                            "fast intent closed the turn"
-                        );
-                        return Ok(reply);
-                    }
+                    let _ = self.inner.memory.maybe_compact(&ctx.bot_id).await;
+
+                    self.emit_persisted_event(
+                        Some(&ctx.bot_id),
+                        &EventKind::TurnCompleted {
+                            turn_id: ctx.turn_id.clone(),
+                            message: assistant_msg,
+                            usage: turn_completed_usage(&turn_usage),
+                        },
+                    )
+                    .await;
+
+                    tracing::debug!(
+                        bot_id = %ctx.bot_id,
+                        turn_id = %ctx.turn_id,
+                        kind,
+                        "fast intent closed the turn"
+                    );
+                    return Ok(reply);
                 }
+            }
+
+            if is_external_provider(ctx.bot.provider) {
+                // The route switched to an external rail mid-turn. The native
+                // ModelProvider path cannot run it, so finish the turn on the
+                // external runtime (which replays recent history into its
+                // prompt) instead of failing provider resolution next step.
+                return self.execute_external_turn(ctx, initial_user_text).await;
             }
 
             // Queue the computer-status block before the drain so the cold first

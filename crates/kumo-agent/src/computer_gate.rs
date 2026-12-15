@@ -1996,6 +1996,7 @@ fn forwardable_images(
 /// measurement arm ([`note_shadow_observation`]). It never reaches the
 /// driver arguments, the approval path, the audit row or a persisted
 /// message, and `None` simply leaves the observation unmeasured.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_computer_tool_call(
     provider: &dyn ExternalToolProvider,
@@ -2011,7 +2012,47 @@ pub(crate) async fn execute_computer_tool_call(
     flight: Option<ComputerFlightConfig>,
     visual_policy: VisualPolicy,
     tool_timeout: Duration,
+    goal: Option<&str>,
+) -> ToolCallOutcome {
+    execute_computer_tool_call_with_clocks(
+        provider,
+        control,
+        cancel,
+        bot_id,
+        None,
+        action_id,
+        server_id,
+        raw_tool,
+        exposed_name,
+        args,
+        mode,
+        flight,
+        visual_policy,
+        tool_timeout,
+        goal,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_computer_tool_call_with_clocks(
+    provider: &dyn ExternalToolProvider,
+    control: &dyn ComputerControlPort,
+    cancel: &CancelToken,
+    bot_id: &str,
+    turn_id: Option<&str>,
+    action_id: &str,
+    server_id: &str,
+    raw_tool: &str,
+    exposed_name: &str,
+    args: Value,
+    mode: ComputerMode,
+    flight: Option<ComputerFlightConfig>,
+    visual_policy: VisualPolicy,
+    tool_timeout: Duration,
     _goal: Option<&str>,
+    six_clocks: Option<&kumo_computer::clocks::SixClocksSink>,
 ) -> ToolCallOutcome {
     // §7 mode rule, re-checked fail-closed (already enforced before
     // approval in `tool_exec`; `control` here is wired by definition).
@@ -2482,6 +2523,33 @@ pub(crate) async fn execute_computer_tool_call(
         driver_wiring = driver_wiring_label(),
         "computer action timing"
     );
+
+    if let Some(sink) = six_clocks {
+        let total_ms = park_started.elapsed().as_millis() as u64;
+        let flight_mode = if flight.as_ref().is_some_and(|f| f.is_dry_run()) {
+            "dry_run"
+        } else {
+            "live"
+        };
+        sink.record(&kumo_computer::clocks::SixClocksEntry {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            bot_id: bot_id.to_string(),
+            turn_id: turn_id.map(str::to_string),
+            action_id: action_id.to_string(),
+            tool_name: raw_tool.to_string(),
+            driver_wiring: kumo_computer::clocks::DriverWiring::InProcess,
+            flight_mode: flight_mode.to_string(),
+            outcome: outcome.log_label().to_string(),
+            observe_ms: post_read_ms,
+            transport_ms: None,
+            infer_ms: None,
+            dispatch_ms: Some(action_ms),
+            settle_ms: None,
+            feedback_ms: None,
+            approval_ms: None,
+            total_ms: Some(total_ms),
+        });
+    }
 
     let mut text = format!("{capped_text}\npost-state: {} ({reason})", outcome.label());
     if outcome == ControlOutcome::Unverified {

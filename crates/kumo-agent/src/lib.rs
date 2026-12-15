@@ -188,6 +188,10 @@ pub enum AgentError {
 
 pub type AgentResult<T> = Result<T, AgentError>;
 
+/// Callback invoked after an instant command executes on an external-provider bot,
+/// receiving `(bot_id, formatted_system_update)`.
+pub type InstantActionHook = Arc<dyn Fn(&str, String) + Send + Sync>;
+
 #[derive(Clone, Default)]
 pub(crate) struct CancelToken {
     pub(crate) flag: Arc<AtomicBool>,
@@ -268,6 +272,8 @@ pub(crate) struct AgentLoopInner {
     /// the tools stay advertised.
     pub(crate) computer_control: RwLock<Option<Arc<dyn ComputerControlPort>>>,
     pub(crate) computer_lifecycle: RwLock<Option<Arc<dyn ComputerSessionLifecycle>>>,
+    pub(crate) six_clocks: RwLock<Option<Arc<kumo_computer::clocks::SixClocksSink>>>,
+    pub(crate) on_instant_action: RwLock<Option<InstantActionHook>>,
     pub(crate) external_agents: RwLock<Option<ExternalAgentManager>>,
     pub(crate) custom_providers: RwLock<HashMap<String, Arc<dyn ModelProvider>>>,
     pub(crate) system_updates: Mutex<HashMap<String, VecDeque<String>>>,
