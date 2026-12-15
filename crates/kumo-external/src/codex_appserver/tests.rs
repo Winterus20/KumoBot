@@ -3,8 +3,9 @@ use serde_json::{json, Value};
 use std::ffi::OsString;
 
 use super::client::{
-    classify_message, codex_app_server_args, encode_message, filtered_child_env,
-    initialize_params, parse_line, sanitize_log_text, CodexAppServerClient, MessageKind,
+    classify_message, codex_app_server_args, codex_app_server_args_with_mcp,
+    codex_mcp_override_args, encode_message, filtered_child_env, initialize_params, parse_line,
+    sanitize_log_text, CodexAppServerClient, MessageKind,
 };
 use super::events::{
     completed_agent_text, map_notification, parse_codex_models, parse_next_cursor,
@@ -431,4 +432,35 @@ async fn codex_binary_smoke_initialize_and_model_list() {
         .expect("model/list should answer after initialize");
     let _models = parse_codex_models(&result);
     client.terminate().await;
+}
+
+#[test]
+fn codex_mcp_override_args_emits_command_and_args_and_skips_env_secrets() {
+    use std::collections::HashMap;
+    use kumo_proto::McpServerConfig;
+
+    let mut env = HashMap::new();
+    env.insert("API_TOKEN".to_string(), "super-secret-token".to_string());
+    let server = McpServerConfig {
+        id: "computer-bot1".to_string(),
+        name: "Computer".to_string(),
+        command: "C:\\Program Files\\kumod.exe".to_string(),
+        args: vec![
+            "computer-proxy".to_string(),
+            "--bot-id".to_string(),
+            "bot1".to_string(),
+        ],
+        env,
+        enabled: true,
+        auto_approve_read: false,
+    };
+
+    let args = codex_app_server_args_with_mcp(&[server]);
+    let joined = args.join(" ");
+    assert!(joined.contains("mcp_servers.\"computer-bot1\".command="), "{joined}");
+    assert!(joined.contains("computer-proxy"), "{joined}");
+    assert!(!joined.contains("super-secret-token"), "env secret leaked into argv: {joined}");
+    assert!(!joined.contains("API_TOKEN"), "env key leaked into argv: {joined}");
+    assert!(args.ends_with(&codex_app_server_args()));
+    assert!(codex_mcp_override_args(&[]).is_empty());
 }

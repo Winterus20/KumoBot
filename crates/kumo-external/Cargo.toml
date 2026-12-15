@@ -11,6 +11,7 @@ kumo-store = { workspace = true }
 kumo-security = { workspace = true }
 kumo-provider = { workspace = true }
 kumo-mcp = { workspace = true }
+kumo-computer = { workspace = true }
 tokio = { workspace = true }
 reqwest = { workspace = true }
 thiserror = { workspace = true }

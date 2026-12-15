@@ -19,7 +19,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use kumo_proto::{BotProfile, ProviderModelInfo, ProviderTestResponse};
+use kumo_proto::{BotProfile, McpServerConfig, ProviderModelInfo, ProviderTestResponse};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tracing::warn;
@@ -277,8 +277,15 @@ impl CodexAppServerManager {
     async fn fresh_client(
         cwd: Option<&Path>,
     ) -> ExternalResult<Arc<CodexAppServerClient>> {
+        Self::fresh_client_with_mcp(cwd, &[]).await
+    }
+
+    async fn fresh_client_with_mcp(
+        cwd: Option<&Path>,
+        mcp_servers: &[McpServerConfig],
+    ) -> ExternalResult<Arc<CodexAppServerClient>> {
         let binary = codex_binary()?;
-        let client = CodexAppServerClient::spawn(&binary, cwd).await?;
+        let client = CodexAppServerClient::spawn_with_mcp(&binary, cwd, mcp_servers).await?;
         if let Err(err) = client.initialize().await {
             client.terminate().await;
             return Err(err);
@@ -294,6 +301,19 @@ impl CodexAppServerManager {
         working_dir: Option<&Path>,
         tx: mpsc::Sender<ExternalAgentEvent>,
     ) -> ExternalResult<()> {
+        self.run_turn_with_mcp(bot, kumo_bot_id, prompt, working_dir, &[], tx)
+            .await
+    }
+
+    pub async fn run_turn_with_mcp(
+        &self,
+        bot: &BotProfile,
+        kumo_bot_id: &str,
+        prompt: &str,
+        working_dir: Option<&Path>,
+        mcp_servers: &[McpServerConfig],
+        tx: mpsc::Sender<ExternalAgentEvent>,
+    ) -> ExternalResult<()> {
         // A missing working directory is a hard setup error, never a
         // silent fall-back to the daemon cwd (MINOR-9): the child
         // process cwd and the thread cwd must stay the same directory.
@@ -305,7 +325,7 @@ impl CodexAppServerManager {
                 )));
             }
         }
-        let client = Self::fresh_client(working_dir).await?;
+        let client = Self::fresh_client_with_mcp(working_dir, mcp_servers).await?;
         // Armed from the first moment the child exists: even an abort
         // during initialize/thread-start (before any active record)
         // still terminates the process tree on drop (BLOCKER-2).

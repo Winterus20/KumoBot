@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use kumo_proto::McpServerConfig;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
@@ -61,6 +62,56 @@ pub(super) fn codex_app_server_args() -> Vec<String> {
         "--listen".to_string(),
         "stdio://".to_string(),
     ]
+}
+
+/// Escape a string as a TOML basic string literal (`"..."`).
+fn toml_quote(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Build `-c` TOML config override flags for scoped MCP servers.
+/// Only `command` and `args` are emitted; `env` is deliberately skipped so
+/// no secret ever crosses argv.
+pub(super) fn codex_mcp_override_args(servers: &[McpServerConfig]) -> Vec<String> {
+    let mut out = Vec::new();
+    for server in servers {
+        let id = server.id.trim();
+        let command = server.command.trim();
+        if id.is_empty() || command.is_empty() {
+            continue;
+        }
+        let key_prefix = format!("mcp_servers.{}", toml_quote(id));
+        out.push("-c".to_string());
+        out.push(format!("{key_prefix}.command={}", toml_quote(command)));
+        if !server.args.is_empty() {
+            let quoted_args: Vec<String> = server.args.iter().map(|a| toml_quote(a)).collect();
+            out.push("-c".to_string());
+            out.push(format!("{key_prefix}.args=[{}]", quoted_args.join(", ")));
+        }
+    }
+    out
+}
+
+/// Spawn arguments for the stdio app-server with scoped MCP `-c` overrides
+/// placed before the `app-server` subcommand.
+pub(super) fn codex_app_server_args_with_mcp(servers: &[McpServerConfig]) -> Vec<String> {
+    let mut args = codex_mcp_override_args(servers);
+    args.extend(codex_app_server_args());
+    args
 }
 
 /// The initialize handshake params. Only clientInfo identification is
@@ -339,8 +390,17 @@ impl std::fmt::Debug for CodexAppServerClient {
 }
 
 impl CodexAppServerClient {
+    #[cfg(test)]
     pub(super) async fn spawn(binary: &Path, cwd: Option<&Path>) -> ExternalResult<Self> {
-        let args = codex_app_server_args();
+        Self::spawn_with_mcp(binary, cwd, &[]).await
+    }
+
+    pub(super) async fn spawn_with_mcp(
+        binary: &Path,
+        cwd: Option<&Path>,
+        mcp_servers: &[McpServerConfig],
+    ) -> ExternalResult<Self> {
+        let args = codex_app_server_args_with_mcp(mcp_servers);
         let mut child = spawn_codex_child(binary, &args, cwd).map_err(|e| {
             process_failed(format!("failed to spawn 'codex app-server': {e}"))
         })?;

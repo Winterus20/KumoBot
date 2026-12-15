@@ -195,6 +195,11 @@ pub struct ExternalAgentManager {
     /// [`ModelFallbackLedger`]). Shared through the `Arc` so every clone of
     /// the manager (the agent loop holds one) sees the same record.
     model_fallbacks: Arc<ModelFallbackLedger>,
+    /// Queued `<system-update type="instant_action">` lines per bot id,
+    /// drained once and appended to the tail of the next external turn's
+    /// prompt so persistent ACP/Copilot/Codex sessions stay in sync with
+    /// instant commands without breaking prompt cache prefix.
+    pending_instant_updates: Arc<StdMutex<HashMap<String, Vec<String>>>>,
     concurrency_limit: Arc<Semaphore>,
 }
 
@@ -269,6 +274,7 @@ impl ExternalAgentManager {
             bot_locks: Arc::new(StdMutex::new(HashMap::new())),
             ensure_locks: Arc::new(StdMutex::new(HashMap::new())),
             model_fallbacks: Arc::new(ModelFallbackLedger::default()),
+            pending_instant_updates: Arc::new(StdMutex::new(HashMap::new())),
             concurrency_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_EXTERNAL_TURNS)),
         }
     }
@@ -303,6 +309,49 @@ impl ExternalAgentManager {
 
     pub fn codex_app_server(&self) -> &CodexAppServerManager {
         &self.codex
+    }
+
+    /// Queue an `<system-update type="instant_action">` payload for `bot_id`
+    /// so the next external turn (ACP/Copilot/Codex) receives it appended at
+    /// the tail of the prompt.
+    pub fn note_instant_action(&self, bot_id: &str, system_update_xml: String) {
+        let trimmed = system_update_xml.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .pending_instant_updates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry(bot_id.to_string())
+            .or_default()
+            .push(trimmed.to_string());
+    }
+
+    /// Drain all queued instant-action updates for `bot_id`, joining them
+    /// with newlines (empty string if none).
+    fn drain_instant_updates(&self, bot_id: &str) -> String {
+        let mut guard = self
+            .pending_instant_updates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .remove(bot_id)
+            .map(|items| items.join("\n"))
+            .unwrap_or_default()
+    }
+
+    /// Append any queued instant-action updates to the tail of `prompt`.
+    fn prompt_with_instant_updates(&self, bot_id: &str, prompt: &str) -> String {
+        let updates = self.drain_instant_updates(bot_id);
+        if updates.is_empty() {
+            prompt.to_string()
+        } else if prompt.is_empty() {
+            updates
+        } else {
+            format!("{prompt}\n\n{updates}")
+        }
     }
 
     /// Returns (creating on first use) the FIFO lock serializing one bot's turns.
@@ -978,19 +1027,22 @@ impl ExternalAgentManager {
                     Some(mcp) => (mcp.enabled_configs().await, mcp.list_servers().await),
                     None => (Vec::new(), Vec::new()),
                 };
-                if let Some(target) = self.computer_proxy_target(kumo_bot_id) {
-                    for candidate in &mut mcp_candidates {
-                        if candidate.id.starts_with("computer-") {
-                            *candidate =
-                                kumo_mcp::proxy::proxy_config_for_driver(&target, candidate);
+                if bot_owned.computer.mode != kumo_proto::ComputerMode::Vm {
+                    if let Some(target) = self.computer_proxy_target(kumo_bot_id) {
+                        for candidate in &mut mcp_candidates {
+                            if candidate.id.starts_with("computer-") {
+                                *candidate =
+                                    kumo_mcp::proxy::proxy_config_for_driver(&target, candidate);
+                            }
                         }
                     }
                 }
+                let prompt_with_updates = self.prompt_with_instant_updates(kumo_bot_id, prompt);
                 self.copilot
                     .run_turn_with_mcp_configs(
                         &bot_owned,
                         kumo_bot_id,
-                        prompt,
+                        &prompt_with_updates,
                         Some(&working_dir),
                         &mcp_candidates,
                         &mcp_discovered,
@@ -1017,8 +1069,37 @@ impl ExternalAgentManager {
                 }
                 let bot_lock = self.bot_lock(kumo_bot_id);
                 let _bot_guard = bot_lock.lock().await;
+                let mut computer_cfg = bot.computer.clone();
+                if let Some(server_id) = self
+                    .ensure_computer_for_turn(kumo_bot_id, &bot.computer)
+                    .await
+                {
+                    augment_allowlist_once(&mut computer_cfg, &server_id);
+                }
+                let relay_target = self.computer_proxy_target(kumo_bot_id);
+                let active_mcp = match &self.mcp {
+                    Some(mcp) => {
+                        let candidates = mcp.enabled_configs_for_bot(&computer_cfg).await;
+                        let discovered = mcp.list_servers().await;
+                        scope_mcp_configs_for_external(
+                            &computer_cfg,
+                            &candidates,
+                            &discovered,
+                            relay_target.as_ref(),
+                        )
+                    }
+                    None => Vec::new(),
+                };
+                let prompt_with_updates = self.prompt_with_instant_updates(kumo_bot_id, prompt);
                 self.codex
-                    .run_turn(bot, kumo_bot_id, prompt, Some(&working_dir), tx)
+                    .run_turn_with_mcp(
+                        bot,
+                        kumo_bot_id,
+                        &prompt_with_updates,
+                        Some(&working_dir),
+                        &active_mcp,
+                        tx,
+                    )
                     .await
             }
             ProviderKind::AcpExternal => {
@@ -1120,7 +1201,20 @@ impl ExternalAgentManager {
                     }
                     None => Vec::new(),
                 };
-                let computer_sig = computer_signature(bot.computer.permission_level, &active_mcp);
+                // ComputerEngine reads live `bot.computer.permission_level` on
+                // every `computer-*` relay call, so toggling permission_level
+                // no longer needs to evict/cold-spawn the live ACP process
+                // unless a `browser-*` server (which still uses spawn-time
+                // permission_level) is active.
+                let needs_level_eviction = active_mcp
+                    .iter()
+                    .any(|c| c.id.starts_with("browser-"));
+                let sig_level = if needs_level_eviction {
+                    bot.computer.permission_level
+                } else {
+                    kumo_proto::ComputerPermissionLevel::AskAll
+                };
+                let computer_sig = computer_signature(sig_level, &active_mcp);
                 let mcp_servers = mcp_configs_to_acp_json(&active_mcp);
                 let params = SessionNewParams {
                     cwd: working_dir.clone(),
@@ -1129,7 +1223,8 @@ impl ExternalAgentManager {
                 };
 
                 let effort = cfg.and_then(|c| c.acp_effort.as_deref());
-                let effective_prompt = acp_effective_prompt(&bot.system_prompt, prompt);
+                let prompt_with_updates = self.prompt_with_instant_updates(kumo_bot_id, prompt);
+                let effective_prompt = acp_effective_prompt(&bot.system_prompt, &prompt_with_updates);
 
                 // Fast path: reuse the persistent client and its live session
                 // when the MCP signature, preset, cwd and profile all match.
@@ -1166,8 +1261,8 @@ impl ExternalAgentManager {
                     // path would fail on a change anyway; the explicit check
                     // is what keeps the resume branch below from re-attaching
                     // the stale permission context in-process.
-                    let same_permission_level =
-                        cached.permission_level == bot.computer.permission_level;
+                    let same_permission_level = !needs_level_eviction
+                        || cached.permission_level == bot.computer.permission_level;
                     if cached.computer_mcp_signature == computer_sig
                         && same_process_context
                         && same_permission_level
@@ -2660,5 +2755,27 @@ rl.on("line", (line) => {
         client.set_event_sink(None);
         client.terminate().await;
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn instant_updates_drain_once_and_append_at_tail() {
+        let dir = std::env::temp_dir().join(format!("kumo-ext-instant-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("test.db")).unwrap();
+        let vault = Vault::open_or_create(&dir.join("vault.json"), &dir.join("vault.key")).unwrap();
+        let gate = ApprovalGate::new(db.clone());
+        let mgr = ExternalAgentManager::new(vault, gate, &dir, db);
+
+        mgr.note_instant_action("bot1", "<system-update type=\"instant_action\">opened calc</system-update>".into());
+        mgr.note_instant_action("bot1", "<system-update type=\"instant_action\">clicked 10,20</system-update>".into());
+
+        let first = mgr.prompt_with_instant_updates("bot1", "continue");
+        assert!(first.starts_with("continue\n\n<system-update type=\"instant_action\">opened calc</system-update>"));
+        assert!(first.contains("clicked 10,20"));
+
+        // Second drain is empty — updates are delivered once.
+        let second = mgr.prompt_with_instant_updates("bot1", "next");
+        assert_eq!(second, "next");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

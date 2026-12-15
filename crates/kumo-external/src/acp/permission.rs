@@ -186,15 +186,28 @@ pub(super) async fn handle_permission_request(
     // explicit-none at the gate.
     let policy_tool = policy_tool_name(tool_call, kind_str);
 
-    // Computer-surface requests are explicit-none here too, and stricter:
-    // the session grant cache must never cover them, and at `AskAll`
-    // every such action is re-asked at the gate (never auto-allowed from an
-    // earlier click in this session) and raised as a `ComputerAction`, the
-    // hard no-grant kind. At `Open` the native parity rule applies instead
+    // Single-authority pass-through for verified `computer-*` relay calls:
+    // `kumod computer-proxy` routes these over Named Pipe directly into
+    // `ComputerEngine`, which owns `AskAll`/`Automatic`/`Open`, `HardClass`,
+    // tri-state `PasswordFlag`, and durable v22 audit. Passing through with
+    // `allow_once` (NEVER `allow_always`) avoids duplicate approval cards and
+    // duplicate `hard_class: None` audit rows.
+    if is_verified_computer_relay(tool_call, &title, &policy_tool) {
+        info!(
+            session_id = session_id.as_str(),
+            policy_tool = policy_tool.as_str(),
+            "verified computer-* relay call passed through (single authority in ComputerEngine)"
+        );
+        return choose_permission_outcome(&options, true, false, true);
+    }
+
+    // Computer-surface requests (e.g. `browser-*`) are explicit-none here too,
+    // and stricter: the session grant cache must never cover them, and at
+    // `AskAll` every such action is re-asked at the gate (never auto-allowed
+    // from an earlier click in this session) and raised as a `ComputerAction`,
+    // the hard no-grant kind. At `Open` the native parity rule applies instead
     // (see the auto-allow branch below): no gate row and no cache entry, one
-    // durable audit row. ACP carries no trusted server identity, so detection
-    // reads the tool-name fields and title tokens; a false positive at
-    // `AskAll` only costs a re-prompt, never a skipped one.
+    // durable audit row.
     let computer_surface = is_computer_surface_permission(tool_call, &title, &policy_tool);
     let approval_kind = if computer_surface {
         ApprovalKind::ComputerAction
@@ -414,20 +427,57 @@ pub(super) async fn handle_permission_request(
 /// kind, may take the session cache, and may honor `allow_always`. No
 /// title/name heuristic can prove that negative; this layer only shrinks
 /// the miss set.
-fn is_computer_surface_permission(tool_call: &Value, title: &str, policy_tool: &str) -> bool {
+/// Whether this permission request names a verified KumoBot `computer-*` relay
+/// server (`computer-<id>` or `mcp__computer-<id>__<tool>`).
+///
+/// Only verified `computer-*` relay calls are passed through to
+/// `ComputerEngine` (single authority for approval + v22 audit). Ordinary
+/// bash/file tools and `browser-*` servers are never matched here.
+fn is_verified_computer_relay(tool_call: &Value, title: &str, policy_tool: &str) -> bool {
     let mut candidates: Vec<&str> = vec![policy_tool, title];
     for key in ["name", "toolName", "tool_name", "tool"] {
         if let Some(value) = tool_call.get(key).and_then(Value::as_str) {
             candidates.push(value);
         }
     }
-    if candidates
+    candidates.iter().any(|candidate| {
+        candidate.split_whitespace().any(|token| {
+            let token = token.trim_matches(|c: char| {
+                !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+            });
+            if token.is_empty() {
+                return false;
+            }
+            let lower = token.to_ascii_lowercase();
+            if let Some(server_id) = mcp_server_id_from_tool_name(&lower) {
+                if server_id.starts_with("computer-") && server_id.len() > "computer-".len() {
+                    return true;
+                }
+            }
+            if let Some(claim) = mcp_surface_claim_from_tool_name(&lower) {
+                if claim.starts_with("computer-") && claim.len() > "computer-".len() {
+                    return true;
+                }
+            }
+            lower.starts_with("computer-") && lower.len() > "computer-".len()
+        })
+    })
+}
+
+fn is_computer_surface_permission(tool_call: &Value, title: &str, policy_tool: &str) -> bool {
+    let mut tool_candidates: Vec<&str> = vec![policy_tool];
+    for key in ["name", "toolName", "tool_name", "tool"] {
+        if let Some(value) = tool_call.get(key).and_then(Value::as_str) {
+            tool_candidates.push(value);
+        }
+    }
+    if tool_candidates
         .iter()
         .any(|candidate| candidate_is_computer_surface_with_bare_tools(candidate))
     {
         return true;
     }
-    if title_has_surface_verb(title) {
+    if candidate_is_computer_surface(title) {
         return true;
     }
     for key in ["rawInput", "raw_input", "content"] {
@@ -503,56 +553,6 @@ fn candidate_is_computer_surface(candidate: &str) -> bool {
 fn bare_surface_tool_prefix(segment: &str) -> bool {
     (segment.starts_with("browser_") && segment.len() > "browser_".len())
         || (segment.starts_with("computer_") && segment.len() > "computer_".len())
-}
-
-/// Surface verbs that, alone in a human title, mark a probable computer
-/// action. Deliberately UI-action shaped (`run`/`create`/`open` stay out:
-/// they are ordinary shell/file titles and would re-prompt everything).
-const SURFACE_TITLE_VERBS: &[&str] = &[
-    "navigate",
-    "click",
-    "type",
-    "press",
-    "scroll",
-    "drag",
-    "hover",
-    "tap",
-    "swipe",
-    "screenshot",
-    "snapshot",
-];
-
-fn title_has_surface_verb(title: &str) -> bool {
-    title.split_whitespace().any(|raw| {
-        let token = raw.trim_matches(|c: char| {
-            !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
-        });
-        let token = token.to_ascii_lowercase();
-        token.split(['_', '-', '.', ':']).any(verb_part_matches)
-    })
-}
-
-/// Whole-word verb match with light suffix stemming (`navigating` →
-/// `navigate`, `clicked` → `click`, `typed` → `type`): the stem compares
-/// equal to the verb or to the verb minus a trailing `e`, never a prefix —
-/// so `typical` does not match `type`.
-fn verb_part_matches(part: &str) -> bool {
-    if part.is_empty() {
-        return false;
-    }
-    let stems = [
-        part,
-        part.strip_suffix("ing").unwrap_or(part),
-        part.strip_suffix("ed").unwrap_or(part),
-        part.strip_suffix("es").unwrap_or(part),
-        part.strip_suffix('s').unwrap_or(part),
-    ];
-    SURFACE_TITLE_VERBS.iter().any(|verb| {
-        let verb_stem = verb.strip_suffix('e').unwrap_or(verb);
-        stems
-            .iter()
-            .any(|stem| *stem == *verb || *stem == verb_stem)
-    })
 }
 
 /// Whether any string leaf under `value` names a computer surface. Only

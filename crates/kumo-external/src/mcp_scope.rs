@@ -53,8 +53,8 @@ use std::hash::{Hash, Hasher};
 use kumo_mcp::proxy::{proxy_config_for_driver, ComputerProxyTarget, PROXY_ARG0};
 use kumo_proto::{
     computer_surface_allowed, computer_surface_forbidden_tool, is_computer_surface_server,
-    single_line_echo, ComputerConfig, ComputerPermissionLevel, McpServerConfig, McpServerStatus,
-    McpServerSummary, FORBIDDEN_TOOL_UNVERIFIABLE_NAME,
+    single_line_echo, ComputerConfig, ComputerMode, ComputerPermissionLevel, McpServerConfig,
+    McpServerStatus, McpServerSummary, FORBIDDEN_TOOL_UNVERIFIABLE_NAME,
 };
 use tracing::debug;
 
@@ -121,6 +121,13 @@ pub(crate) fn scope_mcp_configs_for_external(
     let mut selected = Vec::new();
     for config in scope_mcp_configs(computer, candidates) {
         if is_computer_driver_server(&config.id) {
+            if computer.mode == ComputerMode::Vm {
+                debug!(
+                    server = %single_line_echo(&config.id),
+                    "dropping host computer- relay in Vm mode (fail-closed)"
+                );
+                continue;
+            }
             if discovery_for_server(discovered, &config.id).is_none() {
                 debug!(
                     server = %single_line_echo(&config.id),

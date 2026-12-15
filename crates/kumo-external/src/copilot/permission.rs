@@ -101,6 +101,37 @@ pub fn copilot_approval_kind(data: &PermissionRequestData, summary: &str) -> App
 /// the exact id (`browser-ccddeeff`) back to us. The title/tool-name fields
 /// are consulted too because the SDK host must not depend on one CLI
 /// version's payload shape.
+/// Whether this Copilot permission request names a verified KumoBot
+/// `computer-*` relay server (`computer-<id>` or `mcp__computer-<id>__<tool>`).
+///
+/// Verified `computer-*` relay calls are passed through with `approve_once()`
+/// because `kumod computer-proxy` routes them directly into `ComputerEngine`,
+/// which owns single-authority approval and durable v22 audit.
+pub fn is_verified_computer_relay_request(data: &PermissionRequestData, summary: &str) -> bool {
+    permission_candidates(data, summary).iter().any(|candidate| {
+        candidate.split_whitespace().any(|token| {
+            let token = token.trim_matches(|c: char| {
+                !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+            });
+            if token.is_empty() {
+                return false;
+            }
+            let lower = token.to_ascii_lowercase();
+            if let Some(server_id) = mcp_server_id_from_tool_name(&lower) {
+                if server_id.starts_with("computer-") && server_id.len() > "computer-".len() {
+                    return true;
+                }
+            }
+            if let Some(claim) = mcp_surface_claim_from_tool_name(&lower) {
+                if claim.starts_with("computer-") && claim.len() > "computer-".len() {
+                    return true;
+                }
+            }
+            lower.starts_with("computer-") && lower.len() > "computer-".len()
+        })
+    })
+}
+
 pub fn is_computer_surface_permission_request(data: &PermissionRequestData, summary: &str) -> bool {
     permission_candidates(data, summary)
         .iter()
@@ -278,6 +309,17 @@ impl PermissionHandler for KumoCopilotPermissionHandler {
         data: PermissionRequestData,
     ) -> PermissionResult {
         let summary = summarize_copilot_permission(&data);
+        // Single-authority pass-through for verified `computer-*` relay calls:
+        // `kumod computer-proxy` routes them directly into `ComputerEngine`,
+        // which owns approval (`AskAll`/`Automatic`/`Open`) and v22 audit.
+        if is_verified_computer_relay_request(&data, &summary) {
+            tracing::info!(
+                bot_id = self.bot_id.as_str(),
+                session_id = session_id.as_str(),
+                "verified computer-* relay call passed through (single authority in ComputerEngine)"
+            );
+            return PermissionResult::approve_once();
+        }
         // B4: a computer-surface request is raised as the hard no-grant kind
         // (`ComputerAction`), never as the generic `Custom` bucket, and it
         // is never cached for this session.
