@@ -36,6 +36,7 @@ kumo-mcp = { path = "crates/kumo-mcp" }
 kumo-hooks = { path = "crates/kumo-hooks" }
 kumo-memory = { path = "crates/kumo-memory" }
 kumo-external = { path = "crates/kumo-external" }
+kumo-computer = { path = "crates/kumo-computer" }
 kumo-agent = { path = "crates/kumo-agent" }
 kumo-server = { path = "crates/kumo-server" }
 
