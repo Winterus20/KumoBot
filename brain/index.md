@@ -52,7 +52,8 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. **Oturum başında tam m
 
 <!-- BEGIN GENERATED:research -->
 - [research/README.md](research/README.md) — araştırma standardı ve kök docs/ köprüsü; tam harita ve docs listesi orada.
-Toplam 105 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+Toplam 106 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+- [Freefall (walidboulanouar/freefall) — mimari incelemesi](research/2026-12-15-freefall-mimarisi.md)
 - [Tur-tabanlı döngü vs sürekli video akışı — ölçülmüş gecikme muhasebesi (2026-12…](research/2026-12-14-turn-based-vs-streaming.md)
 - [Dexter-1 0.8B — System 1 yürütücü, ölçülmüş sonuç (2026-12-14 notu)](research/2026-12-14-dexter-1-08b.md)
 - [Karar katmanı örüntüleri — literatür/ürün taraması (2026-12-14)](research/2026-12-14-karar-katmani-oruntuleri.md)
@@ -62,7 +63,6 @@ Toplam 105 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En 
 - [Computer use'a decision model (eylem kararı veren küçük/hızlı model veya karar …](research/2026-12-14-computer-use-decision-model-dis.md)
 - [Computer-Use Maliyet Haritası (2026-12-14, kod kanıtlı)](research/2026-12-14-computer-use-decision-model-repo.md)
 - [Ayarlar Paneli — Sağlayıcı Gömme + Panel Cilasası Planı (ONAYLANDI)](research/2026-12-14-ayarlar-paneli-plan.md)
-- [Ayarlar Paneli + Sağlayıcılar Ekranı - Mevcut Durum Haritası](research/2026-12-14-ayarlar-paneli-mevcut-durum.md)
 <!-- END GENERATED:research -->
 
 ---
