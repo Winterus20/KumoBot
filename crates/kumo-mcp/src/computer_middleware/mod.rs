@@ -2,9 +2,73 @@
 //! the external relay (`kumod computer-proxy`) and the native `McpManager`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{OnceLock, RwLock as StdRwLock};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
+
+static OVERLAY_PIDS: OnceLock<StdRwLock<Vec<u32>>> = OnceLock::new();
+
+fn overlay_pids_store() -> &'static StdRwLock<Vec<u32>> {
+    OVERLAY_PIDS.get_or_init(|| StdRwLock::new(Vec::new()))
+}
+
+/// Register a spawned `computer-overlay` process ID so `list_windows` outputs
+/// strip KumoBot's own overlay windows by PID as well as class/title.
+pub fn register_overlay_pid(pid: u32) {
+    if let Ok(mut guard) = overlay_pids_store().write() {
+        if !guard.contains(&pid) {
+            guard.push(pid);
+        }
+    }
+}
+
+/// Unregister a stopped `computer-overlay` process ID.
+pub fn unregister_overlay_pid(pid: u32) {
+    if let Ok(mut guard) = overlay_pids_store().write() {
+        guard.retain(|&p| p != pid);
+    }
+}
+
+/// Returns the current daemon/proxy PID plus any registered overlay PIDs.
+pub fn own_and_overlay_pids() -> Vec<u32> {
+    let mut pids = vec![std::process::id()];
+    if let Ok(guard) = overlay_pids_store().read() {
+        for &p in guard.iter() {
+            if !pids.contains(&p) {
+                pids.push(p);
+            }
+        }
+    }
+    pids
+}
+
+/// Filters KumoBot's own overlay windows out of a `list_windows` MCP result
+/// (both markdown `content` text blocks and `structuredContent` JSON arrays).
+pub(crate) fn filter_list_windows_result(result: &mut Value) {
+    let pids = own_and_overlay_pids();
+    filter_list_windows_result_with_pids(result, &pids);
+}
+
+pub(crate) fn filter_list_windows_result_with_pids(result: &mut Value, own_pids: &[u32]) {
+    if let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) {
+        for item in content.iter_mut() {
+            if item.get("type").and_then(Value::as_str) == Some("text") {
+                if let Some(text) = item.get("text").and_then(Value::as_str) {
+                    let filtered =
+                        kumo_computer::overlay_filter::filter_list_windows_markdown(text, own_pids);
+                    item["text"] = Value::String(filtered);
+                }
+            }
+        }
+    }
+    if let Some(sc) = result.get_mut("structuredContent") {
+        let _ = kumo_computer::overlay_filter::filter_list_windows_json(sc, own_pids);
+        if let Some(state_val) = sc.get_mut("state") {
+            let _ = kumo_computer::overlay_filter::filter_list_windows_json(state_val, own_pids);
+        }
+    }
+}
 
 mod actions;
 mod schema;
@@ -1326,6 +1390,12 @@ async fn dispatch_computer_tool(
         "wait_for_window" => {
             execute_wait_for_window(state, invoker, args, strip_injected_elements).await
         }
+        "list_windows" => {
+            let mut result =
+                invoke_with_foreground_recovery(state, invoker, tool_name, args).await?;
+            filter_list_windows_result(&mut result);
+            Ok(result)
+        }
         "list_screens" => Ok(screens::execute_list_screens(&args)),
         "scroll_into_view" => {
             execute_scroll_into_view(state, invoker, args, strip_injected_elements).await
@@ -1368,6 +1438,50 @@ async fn dispatch_computer_tool(
             augment_clipboard_text_layer(&mut result, clipboard_ask);
             Ok(result)
         }
+    }
+}
+
+#[cfg(test)]
+mod overlay_filter_middleware_tests {
+    use super::*;
+
+    #[test]
+    fn list_windows_filter_strips_overlay_and_own_pids_preserving_real_windows() {
+        let mut payload = json!({
+            "content": [{
+                "type": "text",
+                "text": "\
+- Notepad — Notes (pid 1010)
+  bounds: 0,0,800,600
+- KumoComputerOverlay (pid 2020)
+  bounds: 0,0,1920,1080
+- Internal Overlay (pid 4040)
+  bounds: 10,10,200,50
+- Browser — Docs (pid 3030)
+"
+            }],
+            "structuredContent": {
+                "windows": [
+                    { "title": "Notepad — Notes", "class_name": "Notepad", "pid": 1010, "window_id": 1 },
+                    { "title": "Overlay", "class_name": "KumoComputerOverlay", "pid": 2020, "window_id": 2 },
+                    { "title": "Internal Overlay", "class_name": "AppWindow", "pid": 4040, "window_id": 3 },
+                    { "title": "Browser — Docs", "class_name": "Chrome_WidgetWin_1", "pid": 3030, "window_id": 4 }
+                ]
+            }
+        });
+
+        filter_list_windows_result_with_pids(&mut payload, &[4040]);
+
+        let text = payload["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Notepad — Notes"));
+        assert!(text.contains("Browser — Docs"));
+        assert!(!text.contains("KumoComputerOverlay"));
+        assert!(!text.contains("Internal Overlay"));
+
+        let windows = payload["structuredContent"]["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0]["pid"], 1010);
+        assert_eq!(windows[1]["pid"], 3030);
     }
 }
 

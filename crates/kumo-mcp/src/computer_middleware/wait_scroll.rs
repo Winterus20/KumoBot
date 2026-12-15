@@ -9,9 +9,9 @@ use serde_json::{json, Value};
 use super::actions::{collect_observe_images, execute_scroll};
 use super::visibility::execute_get_window_state;
 use super::{
-    insert_default_screenshot_bounds, is_error_result, result_text_joined, tool_error_payload,
-    CachedElement, CachedSnapshot, ComputerMiddlewareState, RawDriverInvoker,
-    FULL_READ_POLL_MS_FLOOR, LIGHT_POLL_MS_DEFAULT, LIGHT_POLL_MS_FLOOR,
+    filter_list_windows_result, insert_default_screenshot_bounds, is_error_result,
+    result_text_joined, tool_error_payload, CachedElement, CachedSnapshot, ComputerMiddlewareState,
+    RawDriverInvoker, FULL_READ_POLL_MS_FLOOR, LIGHT_POLL_MS_DEFAULT, LIGHT_POLL_MS_FLOOR,
 };
 
 fn clamp_u64_arg(args: &Value, key: &str, default: u64, min: u64, max: u64) -> u64 {
@@ -264,9 +264,10 @@ async fn light_poll(
             })),
         ));
     }
-    let Ok(result) = invoker.invoke_raw("list_windows", json!({})).await else {
+    let Ok(mut result) = invoker.invoke_raw("list_windows", json!({})).await else {
         return Ok(LightProbe::Unavailable);
     };
+    filter_list_windows_result(&mut result);
     if is_error_result(&result) {
         return Ok(LightProbe::Unavailable);
     }
@@ -724,7 +725,8 @@ pub(super) async fn execute_wait_for_window(
                 })),
             ));
         }
-        let res = invoker.invoke_raw("list_windows", json!({})).await?;
+        let mut res = invoker.invoke_raw("list_windows", json!({})).await?;
+        filter_list_windows_result(&mut res);
         if is_error_result(&res) {
             return Ok(res);
         }

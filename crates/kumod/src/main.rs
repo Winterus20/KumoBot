@@ -131,6 +131,14 @@ struct ComputerProxyArgs {
     /// under `--home` itself (pinned candidates → PATH, version-probed).
     #[arg(long, value_name = "PATH")]
     driver: Option<PathBuf>,
+
+    /// Daemon Named-Pipe / UDS endpoint for unified IPC relay mode.
+    #[arg(long)]
+    pipe: Option<String>,
+
+    /// Path to the daemon IPC nonce file (never passed via environment variables).
+    #[arg(long, value_name = "PATH")]
+    nonce_file: Option<PathBuf>,
 }
 
 /// Arguments of the `computer-overlay` subcommand (values are baked
@@ -161,6 +169,11 @@ async fn main() -> Result<()> {
                 .with_env_filter(filter)
                 .with_writer(std::io::stderr)
                 .init();
+            if let (Some(pipe), Some(nonce_file)) = (proxy.pipe.as_deref(), proxy.nonce_file.as_deref()) {
+                return kumo_mcp::proxy::run_ipc_proxy(&proxy.bot_id, pipe, nonce_file)
+                    .await
+                    .map_err(|err| anyhow::anyhow!("{err}"));
+            }
             return kumo_mcp::proxy::run_computer_proxy_stdio(
                 &proxy.bot_id,
                 &proxy.home,

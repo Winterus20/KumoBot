@@ -8,11 +8,7 @@ description = "Standard MCP stdio JSON-RPC 2.0 client and isolated process manag
 [dependencies]
 kumo-proto = { workspace = true }
 kumo-provider = { workspace = true }
-# The relay's decision channel is an HTTP client for kumod, i.e. exactly
-# kumo-client (the same crate the UI uses). Path entry mirrors
-# apps/kumo-rune: kumo-client is not a workspace.dependencies member, and the
-# root manifest is owned elsewhere.
-kumo-client = { path = "../kumo-client" }
+kumo-computer = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 serde_json = { workspace = true }
