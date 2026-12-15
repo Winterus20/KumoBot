@@ -6,6 +6,7 @@ pub mod computer_gate;
 pub mod computer_shadow;
 mod computer_status;
 mod control;
+pub mod decision_drive;
 pub mod decision_shadow;
 mod delegation;
 mod external_turn;

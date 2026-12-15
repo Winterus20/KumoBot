@@ -326,6 +326,7 @@ impl AppState {
             vault_saved_note: None,
             vault_saving: false,
             vault_loading: false,
+            vault_keys_loaded: false,
             vault_delete_confirm: None,
             tool_policies: Vec::new(),
             tool_policies_bot: None,

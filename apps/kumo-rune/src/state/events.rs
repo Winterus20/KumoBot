@@ -549,22 +549,38 @@ impl AppState {
                     Ok(list) => {
                         self.vault_keys = list;
                         self.vault_error = None;
+                        self.vault_keys_loaded = true;
                     }
                     Err(e) => self.vault_error = Some(e),
                 }
             }
             ClientEvent::VaultKeySaved(result) => {
                 self.vault_saving = false;
+                // Whichever surface asked, the decision block's own flight
+                // ends here: a success wipes its secret draft (the value is
+                // never stored again), a failure lands as that block's own
+                // error line — the Settings pane's note and error slots
+                // describe its own form, not this block's request.
+                let decision_in_flight = std::mem::take(&mut self.bot_edit.decision_key_saving);
                 match result {
                     Ok(entry) => {
-                        let name = entry.key_name.clone();
-                        self.vault_saved_note = Some(format!("Kaydedildi: {}", name));
                         self.vault_error = None;
                         clear_edit(&mut self.vault_secret_edit);
+                        if decision_in_flight {
+                            self.bot_edit.decision_api_key_edit.replace_text("");
+                            self.bot_edit.decision_error = None;
+                        } else {
+                            self.vault_saved_note =
+                                Some(format!("Kaydedildi: {}", entry.key_name));
+                        }
                     }
                     Err(e) => {
-                        self.vault_saved_note = None;
-                        self.vault_error = Some(e);
+                        if decision_in_flight {
+                            self.bot_edit.decision_error = Some(e);
+                        } else {
+                            self.vault_saved_note = None;
+                            self.vault_error = Some(e);
+                        }
                     }
                 }
             }
@@ -695,6 +711,10 @@ impl AppState {
                     if let Some(prev) = self.bot_edit.computer_rollback.take() {
                         self.bot_edit.computer = prev;
                     }
+                    // The decision block's bound text drafts follow the
+                    // rolled-back draft: the rejected id must stop looking
+                    // saved under the switch that refused it.
+                    self.sync_decision_edits();
                 }
                 if key == "appearance" {
                     self.appearance_error = Some(message.clone());

@@ -96,6 +96,127 @@ pub(crate) const AUDIT_EMPTY_LINE: &str =
 pub(crate) const AUDIT_LIMITED_LINE: &str =
     "En yeni {count} karar gösteriliyor; daha eskileri bu listede yok.";
 
+// -- Karar modeli (opt-in decision layer) --------------------------------
+//
+// Wording only: the default model id, the threshold bounds and the
+// default vault key name are the proto's (`ComputerDecisionConfig`),
+// and the tests at the bottom pin the placeholders to those defaults
+// so the panel can never advertise a value the runtime does not use.
+
+/// Heading of the decision block (the expander title).
+pub(crate) const DECISION_TITLE: &str = "Karar modeli";
+
+/// The two states the closed summary reads. "Açık"/"Kapalı" are the
+/// section's own words for every switch, not new names for this one.
+pub(crate) const DECISION_ON_WORD: &str = "Açık";
+pub(crate) const DECISION_OFF_WORD: &str = "Kapalı";
+
+/// The fact that makes an "Açık" line untrue while it applies: the
+/// switch is on but no Vault key backs it, so the layer cannot run.
+/// Lowercase on purpose — it rides a summary row, not a sentence.
+pub(crate) const DECISION_KEY_MISSING_SHORT: &str = "anahtar yok";
+
+/// Closed-header summary: state, model and threshold on one line (a
+/// closed section that hides its own setting is a black box), plus the
+/// missing-key fact when it applies. An empty model reads as its own
+/// honest word instead of a blank gap.
+pub(crate) fn decision_summary(
+    enabled: bool,
+    model: &str,
+    threshold_pct: u8,
+    key_missing: bool,
+) -> String {
+    let state = if enabled {
+        DECISION_ON_WORD
+    } else {
+        DECISION_OFF_WORD
+    };
+    let model = model.trim();
+    let model = if model.is_empty() {
+        DECISION_MODEL_MISSING
+    } else {
+        model
+    };
+    let key_note = if key_missing {
+        format!(" · {DECISION_KEY_MISSING_SHORT}")
+    } else {
+        String::new()
+    };
+    format!("{state} · {model} · eşik %{threshold_pct}{key_note}")
+}
+
+/// What the layer is for, in one line: what may be handed to it and what
+/// never is (the approval gate and the hard-class floor are untouched).
+pub(crate) const DECISION_SCOPE_NOTE: &str = "Hızlı karar modeli rutin adımları seçer; her eylem onay kapısından ve sert sınıf filtresinden geçer, güven eşiğinin altında kalan adımı ana model sürer.";
+
+/// The switch row's label and description. The description states the
+/// cost of turning it off too, so neither side is a guess.
+pub(crate) const DECISION_SWITCH_LABEL: &str = "Karar modelini kullan";
+pub(crate) const DECISION_SWITCH_DESC: &str = "Kapalıyken her adımı ana model sürer. Açıkken rutin adımları hızlı karar modeli seçer; onay kapısı ve sert sınıf filtresi aynen çalışır.";
+
+/// Field labels of the block.
+pub(crate) const DECISION_MODEL_FIELD: &str = "Model";
+pub(crate) const DECISION_THRESHOLD_FIELD: &str = "Güven eşiği";
+pub(crate) const DECISION_KEY_NAME_FIELD: &str = "Vault anahtar adı";
+pub(crate) const DECISION_API_KEY_FIELD: &str = "API anahtarı";
+
+/// Empty-model word the summary falls back to (the proto needs a model
+/// for `is_usable`, so the field is never stored empty).
+pub(crate) const DECISION_MODEL_MISSING: &str = "model yok";
+
+/// Placeholders carry the proto's defaults so a fresh bot shows the id
+/// the runtime actually serves (never an invented one).
+pub(crate) const DECISION_MODEL_PLACEHOLDER: &str = "gemini-decision-1";
+pub(crate) const DECISION_KEY_NAME_PLACEHOLDER: &str = "gemini_decision";
+
+/// What the key field invites the user to do (the value itself is never
+/// shown, so the placeholder carries the action, not a sample value).
+pub(crate) const DECISION_API_KEY_PLACEHOLDER: &str = "API anahtarını yapıştır";
+
+/// One line under the threshold: what the number does and where it sits.
+pub(crate) const DECISION_THRESHOLD_NOTE: &str =
+    "Güven bu eşiğin altında kalırsa adımı ana model sürer.";
+
+/// The threshold's value as the user reads it (a percentage, not a
+/// probability: the stored field is a whole percent).
+pub(crate) fn decision_threshold_value_text(pct: u8) -> String {
+    format!("%{pct}")
+}
+
+/// Save button of the API-key field (the saving state is its own word,
+/// the Settings Vault pane's pattern).
+pub(crate) const DECISION_SAVE: &str = "Kaydet";
+pub(crate) const DECISION_SAVING: &str = "Kaydediliyor…";
+
+/// The honest line while the switch is on and no key backs it: the layer
+/// cannot run, so the block says so instead of letting the switch promise
+/// something it cannot deliver.
+pub(crate) const DECISION_KEY_MISSING_LINE: &str =
+    "Anahtar yok — karar modeli çalışmaz. API anahtarını gir ve kaydet.";
+
+/// The key exists: the server's masked preview, never the value.
+pub(crate) fn decision_key_saved_line(masked: &str) -> String {
+    format!("Kayıtlı: {masked}")
+}
+
+/// The list is on its way (first answer or an explicit refresh).
+pub(crate) const DECISION_KEY_LOADING_LINE: &str = "Anahtar listesi yükleniyor…";
+
+/// Where the value goes and what this field will never do again.
+pub(crate) const DECISION_KEY_STORAGE_NOTE: &str =
+    "Anahtar Vault'ta şifreli saklanır; kaydedildikten sonra değeri burada bir daha görünmez.";
+
+/// The key state could not be read: the list request failed.
+pub(crate) fn decision_key_failed_line(message: &str) -> String {
+    format!("Anahtar listesi alınamadı: {message}")
+}
+
+/// Field-level refusals (recorded in the block's own error slot; nothing
+/// is sent when one of them applies).
+pub(crate) const DECISION_MODEL_EMPTY: &str = "Model boş olamaz.";
+pub(crate) const DECISION_KEY_NAME_EMPTY: &str = "Vault anahtar adı boş olamaz.";
+pub(crate) const DECISION_KEY_EMPTY: &str = "API anahtarı boş olamaz.";
+
 /// The mode token the gate stored (`ask_all` / `automatic` / `open`) as its
 /// pick text. An unknown token stays visible verbatim: a mode this build
 /// does not know yet is still a stored fact.
@@ -817,6 +938,63 @@ mod tests {
     }
 
     #[test]
+    fn decision_block_wording_names_the_proto_defaults_and_the_missing_key() {
+        // The placeholders are the proto's defaults, not this file's
+        // opinion: a fresh bot must show the id and key name the runtime
+        // actually serves.
+        let defaults = kumo_proto::ComputerDecisionConfig::default();
+        assert_eq!(DECISION_MODEL_PLACEHOLDER, defaults.model);
+        assert_eq!(DECISION_KEY_NAME_PLACEHOLDER, defaults.vault_key);
+
+        // The closed summary carries state, model and threshold — and the
+        // one fact that makes "Açık" untrue when it applies.
+        assert_eq!(
+            decision_summary(false, "gemini-decision-1", 85, false),
+            "Kapalı · gemini-decision-1 · eşik %85"
+        );
+        assert_eq!(
+            decision_summary(true, "gemini-decision-1", 85, false),
+            "Açık · gemini-decision-1 · eşik %85"
+        );
+        assert_eq!(
+            decision_summary(true, "gemini-decision-1", 85, true),
+            "Açık · gemini-decision-1 · eşik %85 · anahtar yok"
+        );
+        // An empty model is said, not left as a gap.
+        assert_eq!(
+            decision_summary(true, "   ", 85, false),
+            "Açık · model yok · eşik %85"
+        );
+
+        // The missing-key warning is the promise the switch cannot keep.
+        assert!(
+            DECISION_KEY_MISSING_LINE
+                .to_lowercase()
+                .contains("anahtar yok — karar modeli çalışmaz"),
+            "an enabled switch with no key says the layer cannot run"
+        );
+        assert!(
+            DECISION_SCOPE_NOTE.contains("onay kapısından"),
+            "the opt-in never claims to bypass the approval gate"
+        );
+        assert!(
+            DECISION_SCOPE_NOTE.contains("sert sınıf filtresinden"),
+            "the hard-class floor stays stated on the opt-in itself"
+        );
+        assert!(DECISION_SWITCH_DESC.contains("ana model"));
+        assert_eq!(decision_threshold_value_text(85), "%85");
+        assert_eq!(decision_key_saved_line("sk-••••1c3f"), "Kayıtlı: sk-••••1c3f");
+        assert_eq!(
+            decision_key_failed_line("bağlantı yok"),
+            "Anahtar listesi alınamadı: bağlantı yok"
+        );
+        assert_eq!(DECISION_SAVE, "Kaydet");
+        assert_ne!(DECISION_SAVING, DECISION_SAVE);
+        assert!(DECISION_KEY_STORAGE_NOTE.contains("şifreli saklanır"));
+        assert_eq!(DECISION_TITLE, "Karar modeli");
+    }
+
+    #[test]
     fn frame_labels_say_freshness_in_plain_words() {        assert_eq!(
             frame_label(ComputerFrameState::Waiting),
             "İlk kare bekleniyor…",
@@ -891,6 +1069,41 @@ mod tests {
         lines.push(frame_reason_label("no bound window"));
         lines.push(frame_reason_label("timeout"));
         lines.push(frame_reason_label("frame too large"));
+        // The "Karar modeli" block's wording joins the same sweep: a
+        // repeated label or a banned synonym there is the same bug.
+        lines.extend(
+            [
+                DECISION_TITLE,
+                DECISION_ON_WORD,
+                DECISION_OFF_WORD,
+                DECISION_SCOPE_NOTE,
+                DECISION_SWITCH_LABEL,
+                DECISION_SWITCH_DESC,
+                DECISION_MODEL_FIELD,
+                DECISION_THRESHOLD_FIELD,
+                DECISION_KEY_NAME_FIELD,
+                DECISION_API_KEY_FIELD,
+                DECISION_API_KEY_PLACEHOLDER,
+                DECISION_MODEL_MISSING,
+                DECISION_KEY_MISSING_SHORT,
+                DECISION_THRESHOLD_NOTE,
+                DECISION_SAVE,
+                DECISION_SAVING,
+                DECISION_KEY_MISSING_LINE,
+                DECISION_KEY_LOADING_LINE,
+                DECISION_KEY_STORAGE_NOTE,
+                DECISION_MODEL_EMPTY,
+                DECISION_KEY_NAME_EMPTY,
+                DECISION_KEY_EMPTY,
+            ]
+            .into_iter()
+            .map(str::to_string),
+        );
+        lines.push(decision_summary(true, "gemini-decision-1", 85, true));
+        lines.push(decision_summary(false, "gemini-decision-1", 85, false));
+        lines.push(decision_key_saved_line("sk-••••1c3f"));
+        lines.push(decision_key_failed_line("transport error"));
+        lines.push(decision_threshold_value_text(85));
         lines
     }
 

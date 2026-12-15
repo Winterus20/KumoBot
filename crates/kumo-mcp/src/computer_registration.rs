@@ -2280,7 +2280,9 @@ if (process.env.KUMO_MOCK_DIE_AFTER_LIST === "1") {
         mcp.shutdown_all().await;
     }
 
-    #[tokio::test]
+    // Thread-local tracing subscriber: keep the future on this thread so the
+    // captured WARN cannot land on a worker without the capture installed.
+    #[tokio::test(flavor = "current_thread")]
     async fn registration_warns_but_registers_when_driver_advertises_gated_tools() {
         // The real pinned driver advertises run_script & friends. Contract
         // §1.7 audit item 3: WARN loudly, register, and keep every call

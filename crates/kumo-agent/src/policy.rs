@@ -3522,7 +3522,9 @@ mod tests {
         fn exit(&self, _span: &tracing::span::Id) {}
     }
 
-    #[tokio::test]
+    // Thread-local tracing subscriber: the audit line must be emitted on
+    // the thread that installed the capture.
+    #[tokio::test(flavor = "current_thread")]
     async fn auto_allow_writes_a_durable_audit_row_and_keeps_the_tracing_line() {
         let approve = Arc::new(AtomicBool::new(false));
         let env = ComputerGateEnv::new("audit", approve).await;
