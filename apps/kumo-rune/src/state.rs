@@ -59,7 +59,7 @@ mod tick;
 mod types;
 
 pub use header::{PickerRow, PickerStateKind};
-pub use computer::COMPUTER_AUDIT_LIMIT;
+pub use computer::{DecisionKeyState, COMPUTER_AUDIT_LIMIT};
 pub use helpers::{
     avatar_done_pulse, day_label, fold_tr, human_model_label, human_model_name,
     model_capability_label, model_capability_suffix, model_context_label, model_context_suffix,
@@ -456,6 +456,12 @@ pub struct AppState {
     pub vault_saved_note: Option<String>,
     pub vault_saving: bool,
     pub vault_loading: bool,
+    /// The Vault list has landed at least once this run. `vault_keys`
+    /// being empty is not the same fact as "no key exists": a surface
+    /// that has never asked (the bot panel's decision block before its
+    /// first open) must not claim a key is missing, so it reads this
+    /// flag before it says anything.
+    pub vault_keys_loaded: bool,
     pub vault_delete_confirm: Option<String>,
     /// Settings > İzinler: durable `allow always` grants of the bot the
     /// list belongs to (`tool_policies_bot` is the bot the rows were

@@ -731,6 +731,7 @@ mod tests {
             mcp_servers: vec!["playwright".into(), "vision".into()],
             visual_input: true,
             approval_timeout_secs: Some(120),
+            decision: None,
         }
     }
 
@@ -764,6 +765,7 @@ mod tests {
                 mcp_servers: Vec::new(),
                 visual_input: false,
                 approval_timeout_secs: None,
+                decision: None,
             }
         );
 

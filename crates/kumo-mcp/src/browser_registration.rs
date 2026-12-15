@@ -943,7 +943,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    #[tokio::test]
+    // Thread-local tracing subscriber: the WARN is emitted from the task's
+    // polling thread, so the future must stay on this thread (a multi-thread
+    // runtime can emit it on a worker where the capture is not installed).
+    #[tokio::test(flavor = "current_thread")]
     async fn isolated_dir_error_points_at_profile_dir_and_warns_with_profile_kind() {
         // For an Isolated profile the daemon creates the profile dir first,
         // so a blocked profile dir must be named in the DirError and in the

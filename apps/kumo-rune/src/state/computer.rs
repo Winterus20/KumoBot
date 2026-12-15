@@ -11,8 +11,9 @@
 //! for a frame the server has not freshly backed.
 
 use super::*;
-use kumo_proto::{ComputerControlHolder, ComputerMode, ComputerSessionState};
+use kumo_proto::{ComputerControlHolder, ComputerDecisionConfig, ComputerMode, ComputerSessionState};
 
+use crate::computer_labels;
 use crate::computer_labels::{frame_state_for_age, ComputerFrameState};
 
 /// Session snapshot poll cadence (poll seconds): state transitions also
@@ -39,6 +40,12 @@ pub const COMPUTER_AUDIT_LIMIT: u32 = 20;
 /// made appears without the user pressing anything, at a pace that cannot
 /// be mistaken for live streaming.
 const COMPUTER_AUDIT_POLL_SECS: f64 = 5.0;
+
+/// Field slugs of the decision block's bound text drafts. They also ride
+/// `BotEditState::focused_field`, so `sync_decision_edits` never rewrites
+/// a field the user is typing in.
+const DECISION_MODEL_FIELD: &str = "decision_model";
+const DECISION_VAULT_KEY_FIELD: &str = "decision_vault_key";
 
 fn frame_mime(bytes: &[u8]) -> &'static str {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -446,6 +453,253 @@ impl AppState {
             return;
         }
         self.request_computer_audit_load(true);
+    }
+}
+
+/// What the Vault list says about the decision block's key name. The
+/// block never guesses: `Missing` is only reachable once the list has
+/// answered for this run, and the open action asks for it before the
+/// block claims anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecisionKeyState {
+    /// The list has never landed this run and nothing is in flight: the
+    /// block knows nothing yet and says nothing.
+    Unknown,
+    /// A `SetVaultKey` from this block is in flight.
+    Saving,
+    /// The list is on its way.
+    Loading,
+    /// The key exists; the preview is the server's masked one.
+    Saved { masked: String },
+    /// A landed list answered and the key name is not in it.
+    Missing,
+    /// The list request failed before any list ever landed.
+    Failed { message: String },
+}
+
+/// The decision layer's confidence gate, clamped to the band the proto
+/// runtime accepts (`ComputerDecisionConfig::threshold` clamps the same
+/// way, so a mis-stored value can never make the layer act on noise).
+fn clamp_decision_threshold_pct(pct: u8) -> u8 {
+    pct.clamp(50, 99)
+}
+
+impl AppState {
+    /// The decision block's config as the section reads it: the stored
+    /// `Some(..)`, or the proto defaults when the bot has never configured
+    /// it (a fresh bot shows `gemini-decision-1` / `%85` / `gemini_decision`
+    /// instead of empty fields).
+    pub fn decision_config_draft(&self) -> ComputerDecisionConfig {
+        self.bot_edit.computer.decision.clone().unwrap_or_default()
+    }
+
+    /// Seed the block's two bound text drafts from the stored config.
+    /// Called by `sync_bot_edit`; a field the user is typing in keeps its
+    /// text (its edit is the source of truth until the commit).
+    pub(crate) fn sync_decision_edits(&mut self) {
+        let config = self.decision_config_draft();
+        if self.bot_edit.focused_field.as_deref() != Some(DECISION_MODEL_FIELD) {
+            seed_decision_edit(&mut self.bot_edit.decision_model_edit, &config.model);
+        }
+        if self.bot_edit.focused_field.as_deref() != Some(DECISION_VAULT_KEY_FIELD) {
+            seed_decision_edit(
+                &mut self.bot_edit.decision_vault_key_edit,
+                &config.vault_key,
+            );
+        }
+    }
+
+    /// The model draft is now the field being typed in.
+    pub fn decision_model_typed(&mut self) {
+        self.bot_edit.focused_field = Some(DECISION_MODEL_FIELD.to_string());
+    }
+
+    /// The vault-key-name draft is now the field being typed in.
+    pub fn decision_vault_key_typed(&mut self) {
+        self.bot_edit.focused_field = Some(DECISION_VAULT_KEY_FIELD.to_string());
+    }
+
+    /// Commit the model draft (Enter/blur). An empty id is refused with
+    /// the dictionary's line and nothing is sent: `is_usable` needs a
+    /// model, so storing an empty one would be a switch that cannot work.
+    pub fn commit_decision_model(&mut self) {
+        self.bot_edit.focused_field = None;
+        let model = self.bot_edit.decision_model_edit.text.trim().to_string();
+        if model.is_empty() {
+            self.bot_edit.decision_error = Some(computer_labels::DECISION_MODEL_EMPTY.to_string());
+            self.sync_decision_edits();
+            return;
+        }
+        if self.decision_config_draft().model != model {
+            self.bot_edit.decision_error = None;
+            self.update_decision_config(|d| d.model = model);
+            return;
+        }
+        self.bot_edit.decision_error = None;
+        self.sync_decision_edits();
+    }
+
+    /// Commit the vault-key-name draft (Enter/blur), same rule as
+    /// [`Self::commit_decision_model`].
+    pub fn commit_decision_vault_key(&mut self) {
+        self.bot_edit.focused_field = None;
+        let key_name = self
+            .bot_edit
+            .decision_vault_key_edit
+            .text
+            .trim()
+            .to_string();
+        if key_name.is_empty() {
+            self.bot_edit.decision_error =
+                Some(computer_labels::DECISION_KEY_NAME_EMPTY.to_string());
+            self.sync_decision_edits();
+            return;
+        }
+        if self.decision_config_draft().vault_key != key_name {
+            self.bot_edit.decision_error = None;
+            self.update_decision_config(|d| d.vault_key = key_name);
+            return;
+        }
+        self.bot_edit.decision_error = None;
+        self.sync_decision_edits();
+    }
+
+    /// Master switch. Writing through `update_decision_config`
+    /// materialises the config on first use (proto: `None` behaves exactly
+    /// like `enabled: false`), so the user's model/threshold picks survive
+    /// a later off/on instead of being rebuilt from the defaults.
+    pub fn set_decision_enabled(&mut self, enabled: bool) {
+        if self.decision_config_draft().enabled == enabled {
+            return;
+        }
+        self.update_decision_config(|d| d.enabled = enabled);
+    }
+
+    /// Confidence-gate pick (state seam; the slider quantises 50..=99).
+    /// A no-op value sends nothing, so a cancelled drag is silent.
+    pub fn set_decision_threshold_pct(&mut self, pct: u8) {
+        let clamped = clamp_decision_threshold_pct(pct);
+        if self.decision_config_draft().threshold_pct == clamped {
+            return;
+        }
+        self.update_decision_config(|d| d.threshold_pct = clamped);
+    }
+
+    /// The kit slider's seam (`f32` value, `done` on release/keyboard):
+    /// rounds, clamps and ignores a non-finite or no-op value.
+    pub fn set_decision_threshold_from_slider(&mut self, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
+        let pct = value.round().clamp(50.0, 99.0) as u8;
+        self.set_decision_threshold_pct(pct);
+    }
+
+    /// Open/close the "Karar modeli" sub-block. Opening asks the Vault
+    /// list — the block's key state is the server's list, never a local
+    /// guess — and a closed block asks nothing.
+    pub fn toggle_decision_block(&mut self) {
+        self.bot_edit.decision_open = !self.bot_edit.decision_open;
+        if self.bot_edit.decision_open {
+            self.request_vault_keys();
+        }
+    }
+
+    /// Ask the worker for the Vault key list (single-flight through
+    /// `vault_loading`, the flag the Settings pane's own load uses).
+    pub fn request_vault_keys(&mut self) {
+        if self.vault_loading {
+            return;
+        }
+        self.vault_loading = true;
+        self.send_command(UiCommand::LoadVaultKeys);
+    }
+
+    /// Save the block's API key into the Vault under the draft's key name.
+    /// The value goes straight from the text draft into the one command
+    /// and nowhere else: it never enters the profile, the audit log or the
+    /// rendered tree (the field stays masked), and the landed save wipes
+    /// the draft (`replace_text`, which also zeroes the old allocation).
+    pub fn save_decision_api_key(&mut self) {
+        if self.bot_edit.decision_key_saving {
+            return;
+        }
+        // A name typed but not blurred yet commits first: the key must
+        // land under the name the user is looking at, and the block's
+        // saved-state lookup reads the stored draft.
+        self.commit_decision_vault_key();
+        let key_name = self.decision_config_draft().vault_key.trim().to_string();
+        // A pasted key often carries a trailing newline; trimming here is
+        // the only place the value is touched before it reaches the wire.
+        let secret = self.bot_edit.decision_api_key_edit.text.trim().to_string();
+        if key_name.is_empty() {
+            self.bot_edit.decision_error =
+                Some(computer_labels::DECISION_KEY_NAME_EMPTY.to_string());
+            return;
+        }
+        if secret.is_empty() {
+            self.bot_edit.decision_error = Some(computer_labels::DECISION_KEY_EMPTY.to_string());
+            return;
+        }
+        self.bot_edit.decision_error = None;
+        self.bot_edit.decision_key_saving = true;
+        self.send_command(UiCommand::SetVaultKey {
+            key_name,
+            secret_value: secret,
+        });
+    }
+
+    /// The Vault list's verdict on the block's key name. Absence is only
+    /// claimed from a list that landed: an empty `vault_keys` before the
+    /// first answer is not the same fact as "no such key".
+    pub fn decision_key_state(&self) -> DecisionKeyState {
+        if self.bot_edit.decision_key_saving {
+            return DecisionKeyState::Saving;
+        }
+        let key_name = self.decision_config_draft().vault_key.trim().to_string();
+        if !key_name.is_empty() {
+            if let Some(entry) = self.vault_keys.iter().find(|k| k.key_name == key_name) {
+                return DecisionKeyState::Saved {
+                    masked: entry.masked_preview.clone(),
+                };
+            }
+        }
+        if self.vault_loading {
+            return DecisionKeyState::Loading;
+        }
+        if !self.vault_keys_loaded {
+            // Nothing has answered yet: an error is the only fact, and
+            // "no key" would be an invented one.
+            return match &self.vault_error {
+                Some(message) => DecisionKeyState::Failed {
+                    message: message.clone(),
+                },
+                None => DecisionKeyState::Unknown,
+            };
+        }
+        // A landed list proved presence or absence; a later refresh
+        // failing does not un-prove it (its error line belongs to the
+        // Settings Vault pane's list).
+        DecisionKeyState::Missing
+    }
+
+    /// One clamp-mutate-commit for the decision sub-struct, on the same
+    /// whole-config draft path as every other pick in the section.
+    fn update_decision_config(&mut self, change: impl FnOnce(&mut ComputerDecisionConfig)) {
+        let mut cfg = self.computer_config_draft();
+        let decision = cfg
+            .decision
+            .get_or_insert_with(ComputerDecisionConfig::default);
+        change(decision);
+        self.commit_computer_config(cfg);
+    }
+}
+
+/// Rewrite one bound draft only when it actually differs (a same-value
+/// seed must not reset the caret under a rebuild).
+fn seed_decision_edit(edit: &mut TextEdit, value: &str) {
+    if edit.text != value {
+        edit.replace_text(value);
     }
 }
 
@@ -1135,5 +1389,430 @@ mod tests {
                 "{state} must not be stoppable"
             );
         }
+    }
+
+    /// A demo state with one selected bot, so the decision block's draft
+    /// path (profile -> draft -> commit) runs exactly as the panel drives it.
+    fn decision_state() -> AppState {
+        let mut s = AppState::new();
+        s.load_demo();
+        s
+    }
+
+    fn decision_draft(s: &AppState) -> kumo_proto::ComputerDecisionConfig {
+        s.decision_config_draft()
+    }
+
+    #[test]
+    fn the_decision_switch_commits_through_the_computer_draft_path() {
+        let mut s = decision_state();
+        let computer_before = s.computer_config_draft();
+        assert!(
+            computer_before.decision.is_none(),
+            "a bot nobody configured carries no decision struct"
+        );
+        // The block still reads the proto defaults, so a fresh bot shows
+        // the id, threshold and key name the runtime serves.
+        let defaults = kumo_proto::ComputerDecisionConfig::default();
+        assert_eq!(decision_draft(&s).model, defaults.model);
+        assert_eq!(decision_draft(&s).threshold_pct, 85);
+        assert_eq!(decision_draft(&s).vault_key, defaults.vault_key);
+        assert!(!decision_draft(&s).enabled);
+
+        s.set_decision_enabled(true);
+        let draft = s.computer_config_draft();
+        let decision = draft.decision.clone().expect("first pick materialises it");
+        assert!(decision.enabled, "the switch's value lands in the draft");
+        assert_eq!(decision.model, defaults.model);
+        assert_eq!(decision.threshold_pct, defaults.threshold_pct);
+        assert_eq!(decision.vault_key, defaults.vault_key);
+        // Every other field of the section rides along untouched: the
+        // decision layer is one sub-struct, not a second config path.
+        assert_eq!(draft.mode, computer_before.mode);
+        assert_eq!(draft.permission_level, computer_before.permission_level);
+        assert_eq!(draft.browser_profile, computer_before.browser_profile);
+        assert_eq!(draft.captcha_policy, computer_before.captcha_policy);
+        assert_eq!(draft.approval_timeout_secs, computer_before.approval_timeout_secs);
+        assert_eq!(draft.mcp_servers, computer_before.mcp_servers);
+        assert_eq!(
+            s.bot_edit.bot_pending_field.as_deref(),
+            Some("computer"),
+            "the commit rides the section's one pending key"
+        );
+
+        // Off keeps the picks: turning the layer back on later must not
+        // silently rebuild it from the defaults.
+        s.set_decision_threshold_pct(92);
+        s.set_decision_enabled(false);
+        let kept = s.computer_config_draft().decision.expect("still stored");
+        assert!(!kept.enabled);
+        assert_eq!(kept.threshold_pct, 92, "an off switch keeps the threshold");
+    }
+
+    #[test]
+    fn decision_model_and_key_name_drafts_commit_only_real_values() {
+        let mut s = decision_state();
+        assert_eq!(
+            s.bot_edit.decision_model_edit.text,
+            kumo_proto::ComputerDecisionConfig::default().model,
+            "the draft is seeded from the stored config"
+        );
+
+        s.bot_edit.decision_model_edit.replace_text(" gemini-decision-2 ");
+        s.commit_decision_model();
+        assert_eq!(
+            decision_draft(&s).model, "gemini-decision-2",
+            "a typed id commits trimmed"
+        );
+        assert!(s.bot_edit.decision_error.is_none());
+        assert!(
+            s.bot_edit.focused_field.is_none(),
+            "the blur that commits releases the field for the next sync"
+        );
+
+        // An empty id is refused: `is_usable` needs a model, so storing
+        // one would be a switch that cannot work.
+        let kept = decision_draft(&s).model;
+        s.bot_edit.decision_model_edit.replace_text("   ");
+        s.commit_decision_model();
+        assert_eq!(decision_draft(&s).model, kept, "nothing is committed");
+        assert_eq!(
+            s.bot_edit.decision_error.as_deref(),
+            Some(computer_labels::DECISION_MODEL_EMPTY),
+            "the refusal names the field in the dictionary's words"
+        );
+        assert_eq!(
+            s.bot_edit.decision_model_edit.text, kept,
+            "the empty draft is reseeded from the stored id"
+        );
+
+        s.bot_edit.decision_vault_key_edit.replace_text("kumo_decision");
+        s.commit_decision_vault_key();
+        assert_eq!(decision_draft(&s).vault_key, "kumo_decision");
+        let kept_name = decision_draft(&s).vault_key;
+        s.bot_edit.decision_vault_key_edit.replace_text("");
+        s.commit_decision_vault_key();
+        assert_eq!(decision_draft(&s).vault_key, kept_name);
+        assert_eq!(
+            s.bot_edit.decision_error.as_deref(),
+            Some(computer_labels::DECISION_KEY_NAME_EMPTY)
+        );
+    }
+
+    #[test]
+    fn the_threshold_stays_inside_the_proto_band() {
+        let mut s = decision_state();
+        // The slider is clamped before it can reach the draft: below 50
+        // acts on noise, above 99 never acts (the proto's own words).
+        s.set_decision_threshold_from_slider(49.0);
+        assert_eq!(decision_draft(&s).threshold_pct, 50);
+        s.set_decision_threshold_from_slider(120.0);
+        assert_eq!(decision_draft(&s).threshold_pct, 99);
+        s.set_decision_threshold_from_slider(84.6);
+        assert_eq!(decision_draft(&s).threshold_pct, 85, "the slider rounds");
+        // A non-finite value and a no-op pick send nothing.
+        let before = s.computer_config_draft();
+        s.set_decision_threshold_from_slider(f32::NAN);
+        assert_eq!(s.computer_config_draft(), before);
+        s.set_decision_threshold_pct(85);
+        assert_eq!(s.computer_config_draft(), before);
+
+        // Our clamp and the proto's runtime clamp agree: a value stored
+        // from anywhere else cannot make the layer act on noise.
+        for stored in [1_u8, 49, 50, 85, 99, 100, 255] {
+            let config = kumo_proto::ComputerDecisionConfig {
+                threshold_pct: stored,
+                ..Default::default()
+            };
+            let ours = kumo_proto::ComputerDecisionConfig {
+                threshold_pct: clamp_decision_threshold_pct(stored),
+                ..Default::default()
+            };
+            assert_eq!(
+                ours.threshold(),
+                config.threshold(),
+                "{stored} clamps to the same probability the runtime uses"
+            );
+        }
+    }
+
+    #[test]
+    fn the_decision_block_asks_the_vault_list_only_when_opened() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut s = decision_state();
+        s.cmd_tx = Some(tx);
+        assert!(!s.bot_edit.decision_open);
+        // Closed: nothing is asked and nothing is claimed.
+        assert_eq!(
+            s.decision_key_state(),
+            DecisionKeyState::Unknown,
+            "an unasked list proves nothing"
+        );
+        assert!(rx.try_recv().is_err(), "a closed block asks nothing");
+
+        s.toggle_decision_block();
+        assert!(s.bot_edit.decision_open);
+        match rx.try_recv().expect("opening asks the list") {
+            UiCommand::LoadVaultKeys => {}
+            _ => panic!("expected LoadVaultKeys"),
+        }
+        assert!(s.vault_loading, "the flight is marked");
+        assert_eq!(
+            s.decision_key_state(),
+            DecisionKeyState::Loading,
+            "an unanswered list is loading, never 'missing'"
+        );
+
+        // A second open gesture does not double the request.
+        s.toggle_decision_block();
+        assert!(!s.bot_edit.decision_open);
+        s.toggle_decision_block();
+        assert!(rx.try_recv().is_err(), "single-flight through vault_loading");
+    }
+
+    #[test]
+    fn the_key_state_reads_the_vault_list_not_a_local_guess() {
+        let mut s = decision_state();
+        // Before any list ever landed, an error is the only fact — and
+        // the block does not turn an empty local list into "no key".
+        assert_eq!(s.decision_key_state(), DecisionKeyState::Unknown);
+        s.apply_client_event(crate::state::ClientEvent::VaultKeysLoaded(Err(
+            "bağlantı yok".to_string()
+        )));
+        assert_eq!(
+            s.decision_key_state(),
+            DecisionKeyState::Failed {
+                message: "bağlantı yok".to_string()
+            },
+            "a failed first ask says it could not ask, not that the key is gone"
+        );
+
+        s.apply_client_event(crate::state::ClientEvent::VaultKeysLoaded(Ok(Vec::new())));
+        assert_eq!(
+            s.decision_key_state(),
+            DecisionKeyState::Missing,
+            "an answered empty list proves the key is absent"
+        );
+
+        let entry = kumo_proto::VaultKeyEntry {
+            key_name: kumo_proto::ComputerDecisionConfig::default().vault_key,
+            provider_hint: None,
+            masked_preview: "AIza••••7c1f".to_string(),
+            updated_at: "2026-12-15T09:00:00Z".to_string(),
+        };
+        s.apply_client_event(crate::state::ClientEvent::VaultKeysLoaded(Ok(vec![
+            entry.clone()
+        ])));
+        assert_eq!(
+            s.decision_key_state(),
+            DecisionKeyState::Saved {
+                masked: "AIza••••7c1f".to_string()
+            },
+            "the block shows the server's masked preview, never the value"
+        );
+
+        // A later refresh failing does not un-prove a landed list: the
+        // last answer still stands (its error belongs to Settings' list).
+        s.apply_client_event(crate::state::ClientEvent::VaultKeysLoaded(Err(
+            "bağlantı yok".to_string()
+        )));
+        assert_eq!(
+            s.decision_key_state(),
+            DecisionKeyState::Saved {
+                masked: "AIza••••7c1f".to_string()
+            },
+            "the landed presence survives a failed refresh"
+        );
+    }
+
+    #[test]
+    fn the_api_key_goes_to_the_vault_command_and_nowhere_else() {
+        const SECRET: &str = "AIzaSyD-secret-value-9f1";
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut s = decision_state();
+        s.cmd_tx = Some(tx);
+        s.bot_edit.decision_api_key_edit.replace_text(SECRET);
+        // The key name is what the profile stores; the value never is.
+        let stored = serde_json::to_string(&s.computer_config_draft()).expect("draft serializes");
+        assert!(
+            !stored.contains(SECRET),
+            "the secret never enters ComputerConfig"
+        );
+        assert!(
+            !stored.contains("secret-value"),
+            "not even a fragment of the key reaches the DTO"
+        );
+        assert_eq!(
+            decision_draft(&s).vault_key,
+            kumo_proto::ComputerDecisionConfig::default().vault_key
+        );
+
+        // Enter/Kaydet: one SetVaultKey carrying the name and the value —
+        // the single place the value is allowed to travel.
+        s.save_decision_api_key();
+        match rx.try_recv().expect("the save asks the vault") {
+            UiCommand::SetVaultKey {
+                key_name,
+                secret_value,
+            } => {
+                assert_eq!(
+                    key_name,
+                    kumo_proto::ComputerDecisionConfig::default().vault_key
+                );
+                assert_eq!(secret_value, SECRET);
+            }
+            _ => panic!("expected SetVaultKey"),
+        }
+        assert!(s.bot_edit.decision_key_saving);
+        assert_eq!(
+            s.decision_key_state(),
+            DecisionKeyState::Saving,
+            "the block says it is saving, not that the key exists"
+        );
+
+        // A second press while the first is in flight sends nothing.
+        s.save_decision_api_key();
+        assert!(rx.try_recv().is_err(), "single-flight");
+
+        // The landed save wipes the draft: a secret is not kept in RAM
+        // once the vault owns it.
+        s.apply_client_event(crate::state::ClientEvent::VaultKeySaved(Ok(
+            kumo_proto::VaultKeyEntry {
+                key_name: kumo_proto::ComputerDecisionConfig::default().vault_key,
+                provider_hint: None,
+                masked_preview: "AIza••••7c1f".to_string(),
+                updated_at: "2026-12-15T09:00:00Z".to_string(),
+            },
+        )));
+        assert_eq!(s.bot_edit.decision_api_key_edit.text, "");
+        assert!(!s.bot_edit.decision_key_saving);
+        assert!(s.bot_edit.decision_error.is_none());
+
+        // A refused save is that block's error line, and the draft stays
+        // so the user can retry without pasting the key again.
+        s.bot_edit.decision_api_key_edit.replace_text(SECRET);
+        s.save_decision_api_key();
+        match rx.try_recv().expect("the retry asks the vault again") {
+            UiCommand::SetVaultKey {
+                key_name,
+                secret_value,
+            } => {
+                assert_eq!(key_name, "gemini_decision");
+                assert_eq!(secret_value, SECRET);
+            }
+            _ => panic!("expected SetVaultKey for the retry"),
+        }
+        s.apply_client_event(crate::state::ClientEvent::VaultKeySaved(Err(
+            "vault yazılamadı".to_string()
+        )));
+        assert_eq!(
+            s.bot_edit.decision_error.as_deref(),
+            Some("vault yazılamadı")
+        );
+        assert!(!s.bot_edit.decision_key_saving);
+        assert_eq!(
+            s.bot_edit.decision_api_key_edit.text, SECRET,
+            "a failed save keeps the draft for the retry (still one slot only)"
+        );
+
+        // Empty input is refused before any command exists.
+        s.bot_edit.decision_api_key_edit.replace_text("   ");
+        s.save_decision_api_key();
+        assert!(rx.try_recv().is_err(), "nothing to save sends nothing");
+        assert_eq!(
+            s.bot_edit.decision_error.as_deref(),
+            Some(computer_labels::DECISION_KEY_EMPTY)
+        );
+    }
+
+    #[test]
+    fn a_key_name_typed_before_saving_is_the_name_the_key_lands_under() {
+        const SECRET: &str = "AIzaSyD-secret-value-9f1";
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut s = decision_state();
+        s.cmd_tx = Some(tx);
+        s.bot_edit.decision_vault_key_edit.replace_text("kumo_decision");
+        s.bot_edit.decision_api_key_edit.replace_text(SECRET);
+        // The name field is still mid-typing (never blurred): the save
+        // commits it first, so the key lands under the name on screen —
+        // and the block's saved-state lookup reads the same stored name.
+        s.save_decision_api_key();
+        assert_eq!(decision_draft(&s).vault_key, "kumo_decision");
+        // The name commit is one UpdateBot, the save one SetVaultKey.
+        let mut saved_name = None;
+        while let Ok(cmd) = rx.try_recv() {
+            if let UiCommand::SetVaultKey { key_name, .. } = cmd {
+                saved_name = Some(key_name);
+            }
+        }
+        assert_eq!(
+            saved_name.as_deref(),
+            Some("kumo_decision"),
+            "the typed name wins over the previously stored one"
+        );
+        assert!(s.bot_edit.decision_key_saving);
+        with_key_named(&mut s, "kumo_decision", "AIza••••7c1f");
+        assert_eq!(
+            s.decision_key_state(),
+            DecisionKeyState::Saving,
+            "the flight still owns the state until it lands"
+        );
+        s.apply_client_event(crate::state::ClientEvent::VaultKeySaved(Ok(
+            kumo_proto::VaultKeyEntry {
+                key_name: "kumo_decision".to_string(),
+                provider_hint: None,
+                masked_preview: "AIza••••7c1f".to_string(),
+                updated_at: "2026-12-15T09:00:00Z".to_string(),
+            },
+        )));
+        assert_eq!(
+            s.decision_key_state(),
+            DecisionKeyState::Saved {
+                masked: "AIza••••7c1f".to_string()
+            },
+            "the saved key is found under the same stored name"
+        );
+    }
+
+    fn with_key_named(s: &mut AppState, name: &str, masked: &str) {
+        s.apply_client_event(crate::state::ClientEvent::VaultKeysLoaded(Ok(vec![
+            kumo_proto::VaultKeyEntry {
+                key_name: name.to_string(),
+                provider_hint: None,
+                masked_preview: masked.to_string(),
+                updated_at: "2026-12-15T09:00:00Z".to_string(),
+            },
+        ])));
+    }
+
+    #[test]
+    fn a_rejected_computer_commit_rewinds_the_decision_drafts() {
+        // The typed id shows before the server confirms it; a refusal must
+        // put the stored id back in the field, not leave the rejected text
+        // looking saved under a switch that refused it.
+        let mut s = decision_state();
+        s.bot_edit.decision_model_edit.replace_text("gemini-refused-1");
+        s.commit_decision_model();
+        let rejected = decision_draft(&s).model;
+        assert_eq!(rejected, "gemini-refused-1");
+        s.apply_client_event(crate::state::ClientEvent::BotUpdateFailed {
+            field: Some("computer".to_string()),
+            message: "model desteklenmiyor".to_string(),
+        });
+        assert_eq!(
+            decision_draft(&s).model,
+            kumo_proto::ComputerDecisionConfig::default().model,
+            "the draft rolled back"
+        );
+        assert_eq!(
+            s.bot_edit.decision_model_edit.text,
+            kumo_proto::ComputerDecisionConfig::default().model,
+            "and the field follows it"
+        );
+        assert_eq!(
+            s.bot_edit.field_errors.get("computer").map(String::as_str),
+            Some("model desteklenmiyor"),
+            "the section's own error line carries the refusal"
+        );
     }
 }

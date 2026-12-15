@@ -5,6 +5,10 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use super::control::apply_route_overlay;
+use super::decision_drive::{
+    decision_goal, is_computer_surface_tool, DriveStep, StepOutcome,
+    MAX_DECISION_STEPS_PER_TURN,
+};
 use super::support::{estimate_tokens, journal_step_index, tool_batch_signature, turn_usage_json};
 use super::usage_meter::{MeterSource, TurnUsage};
 use super::{AgentError, AgentLoop, AgentResult, InterruptCause, TurnContext};
@@ -262,7 +266,11 @@ pub(crate) fn turn_leaves_verifiable_state(result: &AgentResult<String>) -> bool
 /// construction (Faz D §4.2). Ephemeral images live solely in the
 /// turn-local side table below and never enter `NewMessage`, so the
 /// next turn rebuilds the message without pixels.
-fn tool_result_message(bot_id: &str, tc: &ToolCallDto, outcome: &ToolCallOutcome) -> NewMessage {
+pub(crate) fn tool_result_message(
+    bot_id: &str,
+    tc: &ToolCallDto,
+    outcome: &ToolCallOutcome,
+) -> NewMessage {
     NewMessage {
         id: None,
         bot_id: bot_id.to_string(),
@@ -509,6 +517,21 @@ impl AgentLoop {
         // a later turn sees the text (and the post-state line) only.
         let mut turn_images: HashMap<String, ToolImageBlock> = HashMap::new();
         let mut seen_frame_fingerprints: HashSet<u64> = HashSet::new();
+        // Decision-layer drive (opt-in, `ComputerDecisionConfig`): absent
+        // unless the bot turned it on *and* a Vault key exists, so a bot
+        // without it runs this loop exactly as before. `decision_steps`
+        // counts the attempts that paid for a driver call (an absent arm
+        // costs nothing and is not counted), and `served_computer` records
+        // that this turn really is a computer turn — which is what keeps a
+        // chat turn on a computer-enabled bot from reading the screen before
+        // every model call.
+        let decision_drive = self.decision_drive(&ctx.bot);
+        let mut decision_steps: u32 = 0;
+        let mut served_computer = false;
+        // Set when a decided action came back as a refusal (a denied approval,
+        // a takeover, a driver error): retrying the same decision would just
+        // hammer the gate, so the rest of this turn belongs to the model.
+        let mut decision_stopped = false;
 
         // Report this bot's background jobs once, at the top of the turn. Doing it per
         // iteration would repeat the same line every step and waste context.
@@ -564,6 +587,52 @@ impl AgentLoop {
                 // prompt) instead of failing provider resolution next step.
                 return self.execute_external_turn(ctx, initial_user_text).await;
             }
+
+            // Decision-layer drive (opt-in): before paying for a main-model
+            // call, let the fast closed-set decision model take one routine
+            // step when it is sure enough. A step that acted is already
+            // persisted as an ordinary tool result, so this iteration simply
+            // loops: no model call, and the next request sees the outcome.
+            // Everything else (no candidate, below threshold, a failed
+            // read) leaves the state untouched and falls through to the main
+            // model exactly as before.
+            if let Some(drive) = decision_drive.as_deref() {
+                let may_attempt = !closing_turn
+                    && !decision_stopped
+                    && !ctx.cancel.is_cancelled()
+                    && decision_steps < MAX_DECISION_STEPS_PER_TURN
+                    && (iteration == 0 || served_computer || decision_steps > 0);
+                if may_attempt {
+                    if let Some(goal) = decision_goal(initial_user_text) {
+                        let decision_started = Instant::now();
+                        match self.decision_step(&ctx, drive, &goal).await? {
+                            DriveStep::Acted { tool_call, is_error } => {
+                                // Timed and counted like any dispatch: the
+                                // click really ran through the tool path.
+                                timing.add_tool_call(elapsed_ms(decision_started));
+                                non_progress.record(&tool_call, is_error);
+                                decision_steps = decision_steps.saturating_add(1);
+                                if is_error {
+                                    // A refused action is never retried by
+                                    // this layer: the model reads the refusal
+                                    // and decides what to do instead.
+                                    decision_stopped = true;
+                                }
+                                continue;
+                            }
+                            // An arm that cannot run here issued no driver
+                            // call, so it costs no step; an attempt that
+                            // already read the screen is counted even when
+                            // it fell back.
+                            DriveStep::Idle(StepOutcome::NotApplicable) => {}
+                            DriveStep::Idle(_) => {
+                                decision_steps = decision_steps.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+            }
+
             // Queue the computer-status block before the drain so the cold first
             // call already carries it. This is the single push site: the block is
             // refreshed here each iteration with replace semantics (at most one
@@ -1042,6 +1111,15 @@ impl AgentLoop {
             // Execute each tool call sequentially in this turn step.
             let mut tool_results: Vec<NewMessage> = Vec::with_capacity(tool_calls.len());
             let mut interrupted: Option<InterruptCause> = None;
+            // A computer-surface call is what makes this turn a computer turn,
+            // which is the condition the decision drive attempts on after its
+            // first iteration (a chat turn must not read the screen per step).
+            if tool_calls
+                .iter()
+                .any(|tc| is_computer_surface_tool(&tc.name))
+            {
+                served_computer = true;
+            }
             // Shadow measurement (decision-layer P0): the goal is this turn's
             // own request text, resolved once from the request just sent and
             // handed down to the computer gate. It is computed only when the
@@ -1873,6 +1951,27 @@ pub(crate) mod tests {
                 agent,
                 bot_id,
             }
+        }
+
+        /// Replaces the persisted bot's computer configuration (mode,
+        /// permission level, allowlist, decision drive) without rebuilding the
+        /// harness. The turn loop reads `computer` from the turn-start DB
+        /// snapshot, so a test changes it here and the next turn sees it.
+        pub(crate) async fn set_computer(&self, computer: kumo_proto::ComputerConfig) {
+            let updated = self
+                .agent
+                .inner
+                .bot_manager
+                .update_bot(
+                    &self.bot_id,
+                    kumo_proto::UpdateBotRequest {
+                        computer: Some(computer),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("bot update");
+            assert!(updated.is_some(), "the harness bot exists");
         }
     }
 
