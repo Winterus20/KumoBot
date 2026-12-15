@@ -50,8 +50,10 @@
 //! JSON-RPC responses. Diagnostics go to stderr (`eprintln!`); the caller
 //! (`kumod computer-proxy`) routes tracing to stderr as well.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -135,6 +137,16 @@ pub fn proxy_config_for_driver(
     target: &ComputerProxyTarget,
     driver: &McpServerConfig,
 ) -> McpServerConfig {
+    // The decision channel rides in the engaged proxy's `env`: the daemon
+    // endpoint it may ask for a closed-set decision plus the in-memory
+    // bearer token that gate accepts. Both are written here, by the daemon
+    // side, because the external agent process holds neither the Vault nor
+    // a provider key. The driver child never sees them: the relay spawns the
+    // driver from the driver config's own overlay (`clone_config_for_bot`)
+    // through `sanitized_child_env`, whose allowlist drops every `KUMO_*`
+    // key.
+    let mut env = driver.env.clone();
+    env.extend(decision_channel_env());
     McpServerConfig {
         id: driver.id.clone(),
         name: driver.name.clone(),
@@ -148,9 +160,138 @@ pub fn proxy_config_for_driver(
             "--driver".to_string(),
             driver.command.clone(),
         ],
-        env: driver.env.clone(),
+        env,
         enabled: true,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Decision channel (external path)
+// ---------------------------------------------------------------------------
+//
+// The relay is the only thing the external (ACP) agent can reach; it has
+// stdio to the driver and nothing else. `POST /api/decision/next` on the
+// daemon is therefore the one way a relay can ask the cheap decision model
+// anything: the daemon holds the provider key (in the Vault), the relay
+// holds a per-process bearer token, and neither one is persisted.
+//
+// Ownership split: the *token* is minted here, once per daemon process, and
+// the kumo-server gate compares against [`decision_token`] too — same
+// process, one source of truth, no env mutation after startup. The
+// *endpoint* is published by the serving side
+// ([`publish_decision_endpoint`], called from `serve_with_shutdown` with the
+// real listener address) so a non-default `--port` is honoured; the env
+// override stays for operators and tests.
+
+/// Environment variable carrying the channel URL (written into every relay
+/// config by [`proxy_config_for_driver`]).
+pub const DECISION_URL_ENV: &str = kumo_client::decision::DECISION_URL_ENV;
+/// Environment variable carrying the in-memory bearer token. Never printed.
+pub const DECISION_TOKEN_ENV: &str = kumo_client::decision::DECISION_TOKEN_ENV;
+
+pub use kumo_client::decision::{
+    decision_url_for_base, DecisionCandidate, DecisionChannelClient, DecisionChannelError,
+    DecisionNextRequest, DecisionNextResponse, DECISION_CHANNEL_TIMEOUT, DECISION_NEXT_PATH,
+};
+
+/// Process-wide channel token. `KUMO_DECISION_TOKEN` (operator/test pinning)
+/// wins when set; otherwise the first reader mints a random one.
+static DECISION_TOKEN: OnceLock<String> = OnceLock::new();
+
+/// Endpoint published by the serving side; the latest publisher wins (a
+/// process can start more than one listener over its lifetime, tests
+/// included).
+static DECISION_ENDPOINT: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+
+/// The bearer token this daemon's gate accepts.
+///
+/// Minted on first use from this process's own entropy (a mix of
+/// `RandomState` keys and the clock), kept in memory only, and handed to
+/// relays through the config env. Never logged: [`Debug`] of the client and
+/// every error path in this module name no token.
+pub fn decision_token() -> &'static str {
+    DECISION_TOKEN.get_or_init(|| {
+        if let Ok(value) = std::env::var(DECISION_TOKEN_ENV) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        random_decision_token()
+    })
+}
+
+/// Publish the channel endpoint the daemon is actually serving (`http://…`).
+/// Called once per listener; a later listener replaces the earlier value.
+pub fn publish_decision_endpoint(url: impl Into<String>) {
+    let trimmed = url.into().trim().to_string();
+    if trimmed.is_empty() {
+        return;
+    }
+    let slot = DECISION_ENDPOINT.get_or_init(|| RwLock::new(None));
+    if let Ok(mut guard) = slot.write() {
+        *guard = Some(trimmed);
+    }
+}
+
+/// The channel endpoint relays should use: `KUMO_DECISION_URL` when set,
+/// else the address the daemon published, else kumod's default bind.
+pub fn decision_endpoint() -> String {
+    if let Ok(value) = std::env::var(DECISION_URL_ENV) {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Some(slot) = DECISION_ENDPOINT.get() {
+        if let Ok(guard) = slot.read() {
+            if let Some(url) = guard.as_ref() {
+                return url.clone();
+            }
+        }
+    }
+    kumo_client::decision::DEFAULT_DECISION_CHANNEL_URL.to_string()
+}
+
+/// The relay's channel client, built from the env it was spawned with.
+///
+/// Fail-closed by construction: a relay whose config carried no URL or no
+/// token gets `Err(NotConfigured)`. Callers must treat every `Err` as
+/// "no decision available" and hand the step to the main model; there is
+/// deliberately no fallback client here.
+pub fn decision_channel_from_env() -> Result<DecisionChannelClient, DecisionChannelError> {
+    DecisionChannelClient::from_env()
+}
+
+/// 192 bits of per-process randomness without adding a dependency:
+/// three `RandomState` instances are each keyed from the OS by the standard
+/// library, and the clock mixes in a per-boot component. Not a KDF — this
+/// authenticates loopback traffic inside one process lifetime.
+fn random_decision_token() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let mut out = String::with_capacity(48);
+    for round in 0u128..3 {
+        let state = RandomState::new();
+        let mut hasher = state.build_hasher();
+        hasher.write_u128(nanos ^ (round << 64));
+        out.push_str(&format!("{:016x}", hasher.finish()));
+    }
+    out
+}
+
+/// Env map a relay config carries for the channel (URL + token). Single
+/// helper so the config path and its test cannot drift apart.
+fn decision_channel_env() -> BTreeMap<String, String> {
+    BTreeMap::from([
+        (DECISION_URL_ENV.to_string(), decision_endpoint()),
+        (DECISION_TOKEN_ENV.to_string(), decision_token().to_string()),
+    ])
 }
 
 /// Whether `name` may be advertised/called through the relay for
@@ -1326,7 +1467,11 @@ mod tests {
                 "wait_for_change",
                 "scroll_into_view",
                 "wait_for_window",
-                "list_screens"
+                "list_screens",
+                // Announced only: `computer_goal_step` executes in the agent
+                // loop, so the middleware refuses a forwarded call
+                // (fail-closed) instead of spawning anything.
+                "computer_goal_step"
             ]
         );
         let gws = tools
@@ -1570,7 +1715,22 @@ mod tests {
                 r"C:\home\tools\cua-driver.exe",
             ]
         );
-        assert_eq!(proxy.env, driver.env, "the home env triple rides along");
+        assert_eq!(
+            proxy.env.get("CUA_DRIVER_RS_HOME"),
+            driver.env.get("CUA_DRIVER_RS_HOME"),
+            "the driver's home env triple still rides along"
+        );
+        assert_eq!(proxy.env.get("HOME"), driver.env.get("HOME"));
+        assert_eq!(
+            proxy.env.get(DECISION_URL_ENV).map(String::as_str),
+            Some(decision_endpoint().as_str()),
+            "the relay config carries the decision channel URL"
+        );
+        assert_eq!(
+            proxy.env.get(DECISION_TOKEN_ENV).map(String::as_str),
+            Some(decision_token()),
+            "the relay config carries the daemon's decision token"
+        );
         assert!(proxy.enabled);
     }
 
@@ -2014,5 +2174,24 @@ mod tests {
         assert!(write_caption_stamp_at(&home, "../escape", 1, "x").is_err());
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn minted_decision_tokens_are_long_random_hex() {
+        let first = random_decision_token();
+        let second = random_decision_token();
+        assert_eq!(first.len(), 48, "{first}");
+        assert!(first.chars().all(|c| c.is_ascii_hexdigit()), "{first}");
+        assert_ne!(first, second, "each mint is fresh entropy");
+        // The process token is stable and non-empty whatever the env holds.
+        assert!(!decision_token().is_empty());
+        assert_eq!(decision_token(), decision_token());
+    }
+
+    #[test]
+    fn decision_endpoint_is_an_absolute_gate_url() {
+        let url = decision_endpoint();
+        assert!(url.starts_with("http://"), "{url}");
+        assert!(url.ends_with(DECISION_NEXT_PATH), "{url}");
     }
 }

@@ -24,9 +24,10 @@ use kumo_provider::{ChatToolDef, ExternalToolProvider};
 use super::client::{call_output_from_result, McpClient};
 use super::computer_middleware::{
     augment_browser_tool_schema, augment_computer_tool_schema, execute_computer_tool,
-    synthetic_batch_actions_mcp_info, synthetic_list_screens_mcp_info,
-    synthetic_scroll_into_view_mcp_info, synthetic_wait_for_change_mcp_info,
-    synthetic_wait_for_window_mcp_info, ComputerMiddlewareState, RawDriverInvoker,
+    synthetic_batch_actions_mcp_info, synthetic_goal_step_mcp_info,
+    synthetic_list_screens_mcp_info, synthetic_scroll_into_view_mcp_info,
+    synthetic_wait_for_change_mcp_info, synthetic_wait_for_window_mcp_info,
+    ComputerMiddlewareState, RawDriverInvoker,
 };
 use super::{McpError, McpResult};
 
@@ -126,6 +127,7 @@ impl McpRegistry {
                     "scroll_into_view",
                     "wait_for_window",
                     "list_screens",
+                    "computer_goal_step",
                 ] {
                     let fqn = format_mcp_tool_name(server_id, synthetic);
                     self.tool_index
@@ -571,6 +573,7 @@ impl McpManager {
                     synthetic_scroll_into_view_mcp_info(server_id),
                     synthetic_wait_for_window_mcp_info(server_id),
                     synthetic_list_screens_mcp_info(server_id),
+                    synthetic_goal_step_mcp_info(server_id),
                 ] {
                     let fqn = format_mcp_tool_name(server_id, &info.name);
                     let description = match &info.description {
@@ -1826,13 +1829,14 @@ rl.on("line", (line) => {
             gws.input_schema["properties"].get("risk").is_none(),
             "a driver read must not advertise the claim: {gws:?}"
         );
-        // The five synthetics still land on a `computer-` server only.
+        // The six synthetics still land on a `computer-` server only.
         for synthetic in [
             "batch_actions",
             "wait_for_change",
             "scroll_into_view",
             "wait_for_window",
             "list_screens",
+            "computer_goal_step",
         ] {
             let fqn = format_mcp_tool_name("computer-eeff0011", synthetic);
             assert!(
@@ -1844,24 +1848,26 @@ rl.on("line", (line) => {
     }
 
     #[tokio::test]
-    async fn computer_server_advertises_all_five_synthetics() {
+    async fn computer_server_advertises_all_six_synthetics() {
         // The mock driver advertises 4 raw tools; a `computer-` server adds
-        // the five KumoBot synthetics to both the advertised defs and the
+        // the six KumoBot synthetics to both the advertised defs and the
         // routing index (4 raw + batch_actions + wait_for_change +
-        // scroll_into_view + wait_for_window + list_screens = 9 defs).
+        // scroll_into_view + wait_for_window + list_screens +
+        // computer_goal_step = 10 defs).
         let manager = McpManager::with_timeout(std::time::Duration::from_secs(5));
         manager
             .add_or_update_server(node_mock("computer-ccddeeff"))
             .await;
 
         let defs = manager.list_tool_defs().await;
-        assert_eq!(defs.len(), 9);
+        assert_eq!(defs.len(), 10);
         for synthetic in [
             "batch_actions",
             "wait_for_change",
             "scroll_into_view",
             "wait_for_window",
             "list_screens",
+            "computer_goal_step",
         ] {
             let fqn = format_mcp_tool_name("computer-ccddeeff", synthetic);
             assert!(
@@ -1876,6 +1882,7 @@ rl.on("line", (line) => {
             "scroll_into_view",
             "wait_for_window",
             "list_screens",
+            "computer_goal_step",
         ] {
             let fqn = format_mcp_tool_name("computer-ccddeeff", synthetic);
             assert_eq!(

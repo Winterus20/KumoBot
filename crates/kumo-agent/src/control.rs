@@ -55,6 +55,7 @@ impl AgentLoop {
                 active_cancels: Arc::new(Mutex::new(HashMap::new())),
                 active_external_turns: Arc::new(Mutex::new(HashMap::new())),
                 bot_locks: Mutex::new(HashMap::new()),
+                fast_slot: crate::fast_intent::FastSlot::new(),
             }),
         }
     }

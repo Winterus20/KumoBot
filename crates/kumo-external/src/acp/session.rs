@@ -523,7 +523,10 @@ impl AcpClient {
     /// warnings for settings the agent ignored. An explicitly requested
     /// model that the agent rejects through both `session/set_config_option`
     /// and `session/set_model` is fatal: the turn must not silently continue
-    /// on the session-default model the user did not ask for.
+    /// on the session-default model the user did not ask for. The refusal
+    /// is reported as [`ExternalError::ModelRejected`] so the manager can
+    /// retry once on `auto` instead of failing the turn (see
+    /// `ExternalAgentManager::run_acp_prompt_with_model_fallback`).
     pub async fn configure_session(
         &self,
         info: &AcpSessionInfo,
@@ -550,10 +553,10 @@ impl AcpClient {
                     )
                     .await
                 {
-                    return Err(ExternalError::ProcessFailed {
-                        code: None,
-                        message: format!(
-                            "ACP agent rejected model '{model_trimmed}' (session/set_config_option: {err}; session/set_model: {fallback_err}); refusing to continue on the session default model"
+                    return Err(ExternalError::ModelRejected {
+                        model: model_trimmed.to_string(),
+                        detail: format!(
+                            "session/set_config_option: {err}; session/set_model: {fallback_err}"
                         ),
                     });
                 }

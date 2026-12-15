@@ -20,6 +20,7 @@ export type { ComputerDecisionConfig } from "./ComputerDecisionConfig";
 export type { ComputerDriverSource } from "./ComputerDriverSource";
 export type { ComputerDriverStatus } from "./ComputerDriverStatus";
 export type { ComputerDriverUnavailableReason } from "./ComputerDriverUnavailableReason";
+export type { ComputerFlightConfig } from "./ComputerFlightConfig";
 export type { ComputerFrameInfo } from "./ComputerFrameInfo";
 export type { ComputerFrameSource } from "./ComputerFrameSource";
 export type { ComputerLastAction } from "./ComputerLastAction";

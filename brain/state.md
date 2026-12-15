@@ -2,9 +2,12 @@
 
 > **Canlı snapshot.** Bu dosya yalnız güncel durumu taşır; bütçe **≤20 KB**. Tarihli kayıtlar [archive/state-history-2026-12.md](archive/state-history-2026-12.md) ve [log/](log/) altındadır; buraya changelog maddesi eklenmez. Ayrıntı ilgili günlüğe yazılır, buradaki satır güncellenir.
 
-**Son güncelleme:** 2026-12-14 (birleştirme: `main` (`bd1852b`) + `feat/mcp-clone-idle-lifecycle` (`42da4ff`) — Ayarlar > Sağlayıcılar gömme, Sağ panel sadeleştirme, MCP klon tembel başlatma/boşta uyutma)
+**Son güncelleme:** 2026-12-15 (bilgisayar katmanı: `computer_goal_step` hedef aracı, anlık komutlar, dry-run, güvenilirlik, ACP karar kanalı; ADR 0007 `proposed`)
 
 ## Aktif Faz
+
+- **Hedef aracı + anlık komutlar (2026-12-15, yerel commit):** `computer_goal_step` (ajan hedef verir, içeride oku→küçük modele sor→tıkla→doğrula, ≤8 adım, eşik altı 0 tıklama, 1200 ms bütçe) **kablolu**; `fast_intent` (`scroll`/`again`/`click <ad>`/`press <tuş>`) model turu olmadan; `flight.dry_run` (plan-only); tek daemon + ACP `model not found`→`auto` tek deneme + `scripts/smoke.ps1`; ACP için `POST /api/decision/next` + `kumo-client` istemcisi. Kapı: **1437 test**, clippy+drift+build+wasm32 temiz. **Canlı koşulmadı** (goal_step yalnız sahte sürücü + sahte karar ucu ile kanıtlandı). Bkz. [günlük](log/2026-12-15-bilgisayar-katmani-goal-step.md) · [ADR 0007](decisions/0007-ekran-eylemi-tek-kapi-ve-iki-serit.md).
+- **Karar katmanı ölçümü (2026-12-15):** ACP botunda iç katman **`decision_steps=0`** — kurgu kazanç üretmiyor (tek atış + 12-13 tıklama tek `batch_actions`); browser'daki −%47 katmansız dalgalanma. Native botta aynı görev `batch_actions` ile 33 sn'de `777777` (küçük model devrede değil). Bkz. [A/B günlüğü](log/2026-12-15-karar-modeli-ab-olcumu.md).
 
 - **Computer Use Decision Model Araştırması (2026-12-14):** kod yok; darboğaz = adım sayısı × planlama turu (%75-94, OSWorld-Human). UFO2 chunking adım −%51,5 başarı aynı; PreAct replay sıcak tekrar 8,5-13×. Küçük politika/grounder hız iddiası ölçülmemiş. Öneri P0 ölçüm+chunking → P1 replay → P2 grounder. Bkz. [günlük](log/2026-12-14-computer-use-decision-model-arastirmasi.md) · [dış kanıt](research/2026-12-14-computer-use-decision-model-dis.md) · [repo keşfi](research/2026-12-14-computer-use-decision-model-repo.md) · [Gemini Decision 1 notu](research/2026-12-14-gemini-decision-1-uygunluk.md).
 - **Karar Modeli CANLI ÇALIŞIYOR (PR #40, `2f78050`, 2026-12-15):** ACP yolu kapsandı (harici tur öncesi adım), `list_windows` prose ayrıştırıcısı yazıldı, aday süzgeci onarıldı (37/37 "hassas" sanılıp küme boş kalıyordu). **Canlı kanıt:** 6 karar adımı, confidence 0.9999+, 6 audit satırı, ekranda **777777**, düşük güven (0.21) eylem yapmadı. Kapı: 2178 test / 0 kırık, clippy+drift temiz. Ayrıca antigravity `gemini-4-hydrogen`'ı reddediyor → bot `auto`. Bkz. [günlük](log/2026-12-15-computer-use-hiz-paketi.md).
@@ -20,16 +23,10 @@
 
 
 
-- **Computer Use Middleware & Senkron (2026-12-13):** Harici proxy (`kumod computer-proxy`) ve native `McpManager` için ortak `computer_middleware` (`mod.rs`/`schema.rs`/`visibility.rs`/`actions.rs`), küçük sayaç `ui_tree_revision`, `get_window_state` `content_only`/`exclude_offscreen` + `[offscreen:...]` tıklama koruması, `foreground_unavailable` tek tekrar `bring_to_front` kurtarması, `scroll` `repeat`/`foreground_fallback`, KumoBot-kapılı sentetik `batch_actions`, native `foreground` izni, `ApprovalDeclined` ayrımı ve `<system-update>` ön-bootstrap + `holder=none` senkronu tamamlandı. Doğrulama: 146/146 `kumo-proto`, 558/558 `nextest` (`kumo-mcp`/`kumo-external`/`kumo-agent`/`kumod`), `clippy -D warnings` + `fmt` temiz, canlı `cua-driver 0.73.7` Edge duman testi PASS. Bkz. [günlük](log/2026-12-13-computer-use-middleware-ve-senkron.md).
 
-- **UI/UX + Motion Overhaul (2026-12-13):** Obsidian Dark (`#0D0E11 → #141519 → #1C1E24 → #23262E`) ve Porcelain Light (`#F1F3F6 → #FAFBFD → #FFFFFF`) paleti; OpenBot/GrokBot/MausBot tarzı üstte balonsuz düşünme/araç izi + altta yumuşak `theme.raised` asistan balonu, `760pt` ortalı 2 satırlı composer, sol kenar aktif bot şeridi, ortalı karartmalı Command Palette, gölgesiz düz çerçeveli ikincil ekranlar, `mot.rs` Coucou/Family yayları (`press`/`popover`/`chip`/`expand`/`STAGGER_STEP`), kayan `matched` haplar ve `build.rs` MSVC 8 MB yığın koruması tamamlandı. Doğrulama: 429/429 nextest, 0 clippy uyarısı, `ramp.py --check` ve `measure.py --gates` 16/16 PASS (`K2=%52,59`). Bkz. [günlük](log/2026-12-13-ui-ux-motion-overhaul.md).
 
-- **pre-alpha, ağır geliştirme altında** — `v0.1.0-pre-alpha.9` yayımlandı (PR #26 squash merge'i `da55cbc`; anotasyonlu tag + pre-release; bkz. [günlük](log/2026-12-13-computer-use-devral-kilit-odak.md)).
-- **Sessiz hatalar paketi (2026-12-12):** pre-delta `TurnError` satır üretiyor, boş completion hata, ACP `authenticate` canlı, model reddi sessiz düşüş yerine hata, Cline/CommandCode host-bazlı eşleme, latest beslemesi 6 rail'e genişledi, çiftler tek ürün sunumunda. Bkz. [günlük](log/2026-12-12-sessiz-hatalar-provider-duzeltmeleri.md).
-- **Doğrulama:** PR #25 CI ilk koşuda Linux E0308 ile kırmızıydı (`reverse.rs` cfg(unix) fazladan noktalı virgül); fix `44cdeb8` sonrası ikinci koşuda clippy (2m41s) + test (3m17s) + wasm32 (17s) yeşil. Görsel onayların çoğu kullanıcıda bekliyor.
 - **Model seçici (2026-12-12):** sohbet başlığındaki model menüsü iki panelli — solda sağlayıcı rayı (sabitlenenler / arama sonuçları / sağlayıcılar; baş harf rozeti, satır sayısı, botun sağlayıcısında nokta), sağda seçili panelin modelleri (ad + ücretsiz/bağlam/fiyat/yetenek satırı); yetenek çipleri kalktı; kullanılamayan sağlayıcılar gizli; "free" araması is_free'e göre seçer; Tab/Alt+oklar ray, ↑↓ model; kart içeriğe göre boyutlanır. Doğrulama: `cargo test -p kumo-rune --lib` 190/190, clippy temiz, headless `--scene demo` üç anlık görüntü. Bkz. [iki panel günlüğü](log/2026-12-12-model-secici-iki-panel.md) ve [ilk tur](log/2026-12-12-model-secici-overhaul.md).
 - **Copilot model listesi (2026-12-12):** `list_models` artık önce HTTP kataloğunu (`api.githubcopilot.com/models`) deniyor, SDK runtime'ı yalnız yedek; 5 dk TTL kataloğu önbelleği + çıkış/yetki hatasında geçersizleştirme. HTTP turu ölçüldü ~0,78 s (yetkisiz 400); girişli uçtan uca süre doğrulanmadı. Bkz. [günlük](log/2026-12-12-copilot-model-listesi-hizi.md).
-- **GitHub:** push/PR/squash auto-merge/tag/release tamamlandı (PR #25 → `b0d3a0a`, anotasyonlu `v0.1.0-pre-alpha.8` pre-release); bekleyen GitHub onayı yok. Yeni işlerde kural aynı sürer ([AGENTS.md](../AGENTS.md) Otomatik Commit).
 
 ## Mevcut Gerçeklik (özet)
 
@@ -50,6 +47,7 @@
 
 ## Son Oturum Bağlantısı
 
+- [2026-12-15 — Bilgisayar katmanı: goal_step, anlık komutlar, güvenilirlik](log/2026-12-15-bilgisayar-katmani-goal-step.md): hedef aracı + iki şerit kararı (ADR 0007 `proposed`); ajan ilan/gövde/kablolama; kapı 1437 test + clippy + build + wasm32 temiz; canlı test sahipte.
 - [2026-12-14 — Kilo CLI güncelleme düzeltmesi](log/2026-12-14-kilo-cli-guncelleme-duzeltme.md): `kilo upgrade` scoop 404'ü canlı kök neden bulundu; güncelleme npm tarifini yeniden koşuyor, canlı 7.8.40.
 - [2026-12-14 — Konuşma silme ACP oturum sıfırlama](log/2026-12-14-konusma-silme-acp-oturum.md): kaçak 2 düzeltildi (harici oturum clear'da düşürülür, bot kilidi altında); hafıza/vault tasarımı aynı, UI metni dürüstleşti; kapı yeşil (2069 test), canlı harici tur kullanıcıda.
 - [2026-12-14 — Sağ panel sadeleştirme](log/2026-12-14-sag-panel-sadelestirme.md): Bot formu ~52→~10 ilk-görünüm etkileşimlisi (expander+özet), kimlik 156→44px, Görünüm avatar popover'ında; kapı 2089 test yeşil + canlı snap PASS. Açık: push/PR.

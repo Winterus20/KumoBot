@@ -35,6 +35,7 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. **Oturum başında tam m
 | [0004](decisions/0004-prompt-cache-integrity-and-sqlite-raw-memory.md) | Prompt Cache Prefix Bütünlüğü ve SQLite Ham Geçmiş Hafızası | `accepted` | 2026-12-07 | `memory`, `core`, `provider`, `bots` |
 | [0005](decisions/0005-react-ui-retirement-rune-single-ui.md) | React UI ve Tauri'nin Kalıcı Emekliliği: Tek UI Rune (Native + Wasm) | `accepted` | 2026-12-11 | `ui` |
 | [0006](decisions/0006-codex-app-server-stdout-exception.md) | Codex app-server için stdio MCP/ACP kuralına istisna | `` |  |  |
+| [0007](decisions/0007-ekran-eylemi-tek-kapi-ve-iki-serit.md) | 0007 - Ekran eylemi tek kapıdan; iki şeritli döngü | `` |  |  |
 <!-- END GENERATED:decisions -->
 
 ---
@@ -52,7 +53,8 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. **Oturum başında tam m
 
 <!-- BEGIN GENERATED:research -->
 - [research/README.md](research/README.md) — araştırma standardı ve kök docs/ köprüsü; tam harita ve docs listesi orada.
-Toplam 109 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+Toplam 110 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+- [TipTour (macOS) ↔ KumoBot bilgisayar katmanı karşılaştırması](research/2026-12-15-tiptour-karsilastirma.md)
 - [Modlar, gizlilik beyanı ve değiştirilebilir karar arka ucu - tasarım notu](research/2026-12-15-modlar-gizlilik-decider-plan.md)
 - [Akış (A) ve Anlık Komut Grameri (B): KumoBot için tasarım planı](research/2026-12-15-akis-ve-anlik-komut-plan.md)
 - [Altı saat ölçüm düzeni — bizim sayaçlara oturtma planı](research/2026-12-15-alti-saat-olcum-plan.md)
@@ -62,7 +64,6 @@ Toplam 109 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En 
 - [Karar katmanı örüntüleri — literatür/ürün taraması (2026-12-14)](research/2026-12-14-karar-katmani-oruntuleri.md)
 - [OpenAI Skydive — mimari çıkarımı ve KumoBot decision teziyle karşılaştırma](research/2026-12-14-skydive-mimarisi.md)
 - [Üretim Ajanlarının Runtime Loop'unda Hız Nereden Geliyor?](research/2026-12-14-uretim-ajan-runtime-hiz.md)
-- [Gemini Decision 1 + KumoBot computer use uygunluğu (2026-12-14 ek not)](research/2026-12-14-gemini-decision-1-uygunluk.md)
 <!-- END GENERATED:research -->
 
 ---
@@ -70,7 +71,8 @@ Toplam 109 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En 
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 219 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 220 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-15** — [2026-12-15 — Bilgisayar katmanı: `goal_step`, anlık komutlar, güvenilirlik, ölçüm](log/2026-12-15-bilgisayar-katmani-goal-step.md)
 - **2026-12-15** — [2026-12-15 — Karar modeli A/B ölçümü (ACP bot, canlı masaüstü)](log/2026-12-15-karar-modeli-ab-olcumu.md)
 - **2026-12-15** — [2026-12-15 — Computer Use hız paketi: ölçüm, chunk, tek yürüyüş, gölge karar katmanı](log/2026-12-15-computer-use-hiz-paketi.md)
 - **2026-12-14** — [2026-12-14 — Computer Use: decision model araştırması (kod değişikliği yok)](log/2026-12-14-computer-use-decision-model-arastirmasi.md)
@@ -85,7 +87,6 @@ Toplam 219 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-13** — [UI/UX ve Motion Overhaul (Dalga 1 + Dalga 2)](log/2026-12-13-ui-ux-motion-overhaul.md)
 - **2026-12-13** — [Ucuz doğrulama subagent'ta, ağır doğrulama görev sonunda tek ajanda](log/2026-12-13-ucuz-katman-subagent-agir-katman-tek-ajan.md)
 - **2026-12-13** — [Subagent doğrulaması yalnız `cargo check` — ağır kapı tek zincire taşındı](log/2026-12-13-subagent-check-only-kapisi.md)
-- **2026-12-13** — [2026-12-13 — Overlay görünmezliği + DPI tıklama düzeltmesi (canlı doğrulamalı)](log/2026-12-13-overlay-gorunmezlik-dpi-duzeltme.md)
 <!-- END GENERATED:log -->
 
 ---

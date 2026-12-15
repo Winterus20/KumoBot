@@ -364,6 +364,41 @@ impl AgentLoop {
                 }
             }
             "switch_model" => split_result(self.exec_switch_model(ctx, &effective_args).await),
+            other if super::goal_step::is_goal_step_tool(other) => {
+                // `computer_goal_step` is announced by the `computer-`
+                // surface and executed *here*, in the agent loop: the
+                // middleware/relay refuses to forward it to the driver. The
+                // surface verdicts still run first (an unexposed mode, a
+                // missing allowlist entry or a forbidden name refuses before
+                // anything else), then this layer's own gate — so the call
+                // itself is audited like any other surface action — and only
+                // then the run. Every click it fires comes back through this
+                // same dispatch as its own `click`, paying the approval gate,
+                // the sert-sınıf baseline, the audit row, the fresh-read rule
+                // and its single post-read.
+                if let Some(denial) =
+                    super::mcp_surface::computer_surface_denial(&ctx.bot.computer, other)
+                {
+                    (denial, true)
+                } else {
+                    match self
+                        .require_computer_action_approval(ctx, other, effective_args.clone())
+                        .await?
+                    {
+                        Ok(()) => split_result(
+                            // Boxed on purpose: this dispatch arm calls back
+                            // into `execute_single_tool_with_goal` for every
+                            // read and click of the run, so an unboxed future
+                            // would be infinitely sized. The recursion never
+                            // runs (the run's own calls are `list_windows`,
+                            // `get_window_state` and `click`), but the edge
+                            // has to be finite.
+                            Box::pin(self.exec_computer_goal_step(ctx, &effective_args)).await?,
+                        ),
+                        Err(denial) => (denial, true),
+                    }
+                }
+            }
             other => {
                 // Check dynamic Luau plugin tools first, then ExternalToolProvider (MCP).
                 let plugin_tools = self.inner.plugin_manager.list_plugin_tools().await;
@@ -427,7 +462,22 @@ impl AgentLoop {
                             driver_control.is_some(),
                         )
                     });
-                    if let Some(denial) = preflight_denial {
+                    // Plan-only flight (dry-run), checked on the same
+                    // pre-approval surface: a mutating driver call in a
+                    // dry-run bot returns here, so the user is never asked
+                    // to approve an action that will not run. Reads fall
+                    // through untouched (the plan needs the observation).
+                    // This refusal is deliberately outside the approval and
+                    // audit paths: nothing ran, so there is no action to
+                    // record; the transcript carries the refusal and the
+                    // model's plan.
+                    let flight_denial = driver_call.as_ref().and_then(|(_, raw_tool)| {
+                        super::computer_gate::computer_flight_denial(
+                            ctx.bot.computer.flight.as_ref(),
+                            raw_tool,
+                        )
+                    });
+                    if let Some(denial) = flight_denial.or(preflight_denial) {
                         (denial, true)
                     } else {
                         // Computer-action approval, after the forbidden/
@@ -454,13 +504,16 @@ impl AgentLoop {
                                         // Computer-driver surface (Faz C):
                                         // park + epoch + taze-okuma +
                                         // güvenli form + post-state all
-                                        // live in the gate; the approval
-                                        // above already ran (order:
-                                        // forbidden/allowlist -> mode/
-                                        // wired preflight -> approval ->
-                                        // park). The unwired arm stays as
-                                        // a fail-closed backstop (§4.2)
-                                        // even though preflight ran first.
+                                        // live in the gate. Order at this
+                                        // surface: forbidden/allowlist ->
+                                        // mode/wired/dry-run preflight ->
+                                        // approval -> park. The unwired
+                                        // arm stays as a fail-closed
+                                        // backstop (§4.2) even though
+                                        // preflight ran first, and the
+                                        // plan-only (dry-run) refusal is
+                                        // re-checked in the gate for the
+                                        // same reason.
                                         //
                                         // The model's own `risk` claim is
                                         // KumoBot's gate argument, not a
@@ -513,6 +566,12 @@ impl AgentLoop {
                                                             other,
                                                             driver_args,
                                                             ctx.bot.computer.mode,
+                                                            // Plan-only flight (dry-run):
+                                                            // a mutation that somehow
+                                                            // cleared the pre-approval
+                                                            // refusal still never
+                                                            // reaches the driver.
+                                                            ctx.bot.computer.flight,
                                                             super::computer_gate::VisualPolicy {
                                                                 enabled: ctx
                                                                     .bot

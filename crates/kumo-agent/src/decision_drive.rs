@@ -115,7 +115,7 @@ const LIST_TOOL: &str = "list_windows";
 /// The only mutation family this layer drives in this slice: a click on one
 /// element of the candidate set. Typing is not driven (a text write needs a
 /// value the decision layer has no business inventing).
-const CLICK_TOOL: &str = "click";
+pub(crate) const CLICK_TOOL: &str = "click";
 
 /// Counting prefix for this layer's synthetic tool-call ids, which is also
 /// how a decision step is told apart from a model step.
@@ -171,7 +171,17 @@ impl DecisionDrive {
     /// `None` when the configuration is not usable (switch off, blank model or
     /// key name) or when the key is blank: both are "no arm", not "an arm that
     /// fails on every call".
-    pub(crate) fn from_config(config: &ComputerDecisionConfig, api_key: &str) -> Option<Self> {
+    ///
+    /// `timeout` is a property of the *caller's* budget, not of the arm shape:
+    /// a single decision step answers within [`DECISION_STEP_TIMEOUT`], while
+    /// a multi-step goal run that measures the layer at 0.5-0.7 s per step
+    /// needs the wider bound its own module defines
+    /// (`goal_step::GOAL_STEP_DECISION_TIMEOUT`).
+    pub(crate) fn from_config_with_timeout(
+        config: &ComputerDecisionConfig,
+        api_key: &str,
+        timeout: Duration,
+    ) -> Option<Self> {
         if !config.is_usable() {
             return None;
         }
@@ -181,12 +191,17 @@ impl DecisionDrive {
         }
         let client = DecisionClient::new(api_key)
             .with_model(config.model.trim())
-            .with_timeout(DECISION_STEP_TIMEOUT);
+            .with_timeout(timeout);
         Some(Self {
             threshold: config.threshold(),
             arm: DecisionArm::Live(ShadowDecider::with_client(client)),
             stats: Mutex::new(DriveStats::default()),
         })
+    }
+
+    /// The confidence gate this arm acts at.
+    pub(crate) fn threshold(&self) -> f32 {
+        self.threshold
     }
 
     /// Snapshot of the counters.
@@ -324,6 +339,11 @@ enum DecisionArm {
         token: Option<String>,
         confidence: f32,
     },
+    /// Test-only: one answer per call, popped in order. A multi-step goal needs
+    /// a different pick for each step, which a single fixed answer cannot
+    /// express; an exhausted script answers "no opinion" (`Empty`).
+    #[cfg(test)]
+    Script(Mutex<std::collections::VecDeque<(Option<String>, f32)>>),
 }
 
 impl DecisionArm {
@@ -350,6 +370,17 @@ impl DecisionArm {
                 },
                 None => ArmAnswer::Empty,
             },
+            #[cfg(test)]
+            Self::Script(answers) => {
+                let next = answers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .pop_front();
+                match next {
+                    Some((Some(token), confidence)) => ArmAnswer::Pick { token, confidence },
+                    Some((None, _)) | None => ArmAnswer::Empty,
+                }
+            }
         }
     }
 
@@ -358,6 +389,8 @@ impl DecisionArm {
             Self::Live(_) => "decisions-api",
             #[cfg(test)]
             Self::Fixed { .. } => "fixed",
+            #[cfg(test)]
+            Self::Script(_) => "scripted",
         }
     }
 }
@@ -412,7 +445,14 @@ pub(crate) fn is_computer_surface_tool(name: &str) -> bool {
 /// Taken from the bot's own `computer.mcp_servers` allowlist so the synthetic
 /// call names can never address a server the bot was not given (the dispatch
 /// gate would refuse it, and refusing after a decision is wasted work).
-fn decision_server(bot: &BotProfile) -> Option<String> {
+pub(crate) fn decision_server(bot: &BotProfile) -> Option<String> {
+    // Plan-only flight (dry-run): the decision layer exists to act, and a
+    // dry-run bot acts on nothing. Closed here as well as in
+    // `decision_drive()` so a drive that was resolved anyway (a registered
+    // test drive, a future caller) still cannot read the screen.
+    if bot.computer.flight.is_some_and(|flight| flight.is_dry_run()) {
+        return None;
+    }
     if !matches!(
         bot.computer.mode,
         ComputerMode::Computer | ComputerMode::Vm
@@ -433,7 +473,7 @@ fn decision_server(bot: &BotProfile) -> Option<String> {
 /// scores labels, so an unlabelled row is not an option), any sensitive click
 /// target ([`click_sensitive`]) and any sert-sınıf name
 /// (send/delete/pay/confirm/identity…).
-fn decision_elements<'a>(elements: &'a [ElementMeta]) -> Vec<ShadowElementRef<'a>> {
+pub(crate) fn decision_elements<'a>(elements: &'a [ElementMeta]) -> Vec<ShadowElementRef<'a>> {
     elements
         .iter()
         .filter(|element| !click_sensitive(element))
@@ -549,7 +589,7 @@ fn element_breakdown(elements: &[ElementMeta]) -> FilterBreakdown {
 /// [`narrow_candidates`] owns the fixed rules (blank/duplicate drop, role
 /// family, hash ordering against position bias, cap), so this layer cannot
 /// drift from the measurement arm about what a candidate is.
-fn decision_candidates(refs: &[ShadowElementRef<'_>]) -> Vec<ShadowCandidate> {
+pub(crate) fn decision_candidates(refs: &[ShadowElementRef<'_>]) -> Vec<ShadowCandidate> {
     let mut candidates = narrow_candidates(CandidateKind::Click, refs);
     // Belt and braces: the narrowing arm owns its own cap, and this slice must
     // never offer more than the closed set it can act on.
@@ -581,21 +621,36 @@ fn decision_read_args(pid: u32, window_id: i64) -> serde_json::Value {
 }
 
 /// A window the drive can address: `pid` plus the driver's `window_id`.
+///
+/// `pub(crate)` because a multi-step goal pins one target for the whole run
+/// (`goal_step`): re-resolving every step would let a vanished window be
+/// replaced by whatever the enumeration offers next, which is the silent
+/// switch a goal run must never make.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DriveTarget {
-    pid: u32,
-    window_id: i64,
+pub(crate) struct DecisionTarget {
+    pub(crate) pid: u32,
+    pub(crate) window_id: i64,
 }
 
 /// The window one step works on, and how it was chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WindowPick {
-    target: DriveTarget,
+    target: DecisionTarget,
     /// The pick came from a goal-word match; `false` means the front window
     /// was used because nothing matched.
     goal_matched: bool,
     /// On-screen windows the enumeration offered (a count, never a title).
     windows: usize,
+}
+
+/// One observation read through the ordinary tool path, for a step that acts
+/// on it.
+///
+/// The element table is the whole payload a decision scores. Counts and tokens
+/// travel; screen text never does.
+pub(crate) struct DecisionObservation {
+    /// The element table of the read the gate just recorded.
+    pub(crate) elements: Vec<ElementMeta>,
 }
 
 /// Parses the driver's `list_windows` markdown.
@@ -635,7 +690,7 @@ fn parse_windows(text: &str, goal: &str) -> Option<WindowPick> {
             continue;
         }
         out.push((
-            DriveTarget { pid, window_id },
+            DecisionTarget { pid, window_id },
             line.to_ascii_lowercase(),
         ));
     }
@@ -700,13 +755,99 @@ mod fixed {
     }
 }
 
+/// Test-only arm construction for other in-crate test modules.
+///
+/// The arm types are private to this module, so a test that needs a *scripted*
+/// drive (a multi-step goal picks a different element per step) cannot build
+/// one from outside. The production path (`decision_drive`) is untouched: this
+/// registers a drive in the same per-bot test registry the module's own tests
+/// use.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use kumo_proto::ComputerDecisionConfig;
+    use kumo_provider::DecisionClient;
+
+    use super::{fixed, DecisionArm, DecisionDrive, DriveStats};
+    use crate::decision_shadow::ShadowDecider;
+
+    /// Registers a drive whose arm answers `answers` in order, one per call
+    /// (`None` = "no opinion" for that call; an exhausted script answers "no
+    /// opinion" too). Returns the registered drive so a test can read its
+    /// counters.
+    pub(crate) fn register_scripted(
+        bot_id: &str,
+        answers: Vec<(Option<&str>, f32)>,
+    ) -> Arc<DecisionDrive> {
+        let queue: VecDeque<(Option<String>, f32)> = answers
+            .into_iter()
+            .map(|(token, confidence)| (token.map(str::to_string), confidence))
+            .collect();
+        let drive = Arc::new(DecisionDrive {
+            threshold: ComputerDecisionConfig::default().threshold(),
+            arm: DecisionArm::Script(Mutex::new(queue)),
+            stats: Mutex::new(DriveStats::default()),
+        });
+        fixed::register(bot_id, drive.clone());
+        drive
+    }
+
+    /// Registers a **live** drive pointed at `endpoint` with `timeout`.
+    ///
+    /// The exact structure [`super::DecisionDrive::from_config_with_timeout`]
+    /// builds, so a test can hold the deadline and the arm's failure path
+    /// without an outbound API call.
+    pub(crate) fn register_live(
+        bot_id: &str,
+        endpoint: &str,
+        timeout: Duration,
+    ) -> Arc<DecisionDrive> {
+        let client = DecisionClient::new("test-key")
+            .with_endpoint(endpoint)
+            .with_timeout(timeout);
+        let drive = Arc::new(DecisionDrive {
+            threshold: ComputerDecisionConfig::default().threshold(),
+            arm: DecisionArm::Live(ShadowDecider::with_client(client)),
+            stats: Mutex::new(DriveStats::default()),
+        });
+        fixed::register(bot_id, drive.clone());
+        drive
+    }
+}
+
 impl AgentLoop {
     /// The decision drive this turn runs with, or `None`.
     ///
     /// `None` is the whole "feature off" story: no configuration, an
-    /// unusable configuration (switch off / blank model / blank key name), or
-    /// no key in the Vault under `vault_key`.
+    /// unusable configuration (switch off / blank model / blank key name),
+    /// no key in the Vault under `vault_key`, or a plan-only flight.
     pub(crate) fn decision_drive(&self, bot: &BotProfile) -> Option<Arc<DecisionDrive>> {
+        self.decision_drive_with_timeout(bot, DECISION_STEP_TIMEOUT)
+    }
+
+    /// [`Self::decision_drive`] with an explicit per-request deadline.
+    ///
+    /// The deadline belongs to the caller's budget, not to the arm shape: one
+    /// decision step answers within [`DECISION_STEP_TIMEOUT`], while a
+    /// multi-step goal run (`goal_step`) pays a read, a decision and a click
+    /// per step and uses its own wider bound.
+    pub(crate) fn decision_drive_with_timeout(
+        &self,
+        bot: &BotProfile,
+        timeout: Duration,
+    ) -> Option<Arc<DecisionDrive>> {
+        // Plan-only flight (dry-run): the arm's only verb is to click, and a
+        // dry-run bot's clicks are refused. Resolving the drive anyway would
+        // buy one screen read per turn, have the gate refuse the step, and
+        // count an `errors` entry for a turn that never wanted to act — so the
+        // layer is off, exactly like an unconfigured bot. Checked before the
+        // test registry for the same reason: no path may drive a dry-run bot.
+        if bot.computer.flight.is_some_and(|flight| flight.is_dry_run()) {
+            return None;
+        }
         #[cfg(test)]
         if let Some(drive) = fixed::drive_for(&bot.id) {
             return Some(drive);
@@ -721,7 +862,145 @@ impl AgentLoop {
             .get_secret(config.vault_key.trim())
             .ok()
             .flatten()?;
-        DecisionDrive::from_config(config, &api_key).map(Arc::new)
+        DecisionDrive::from_config_with_timeout(config, &api_key, timeout).map(Arc::new)
+    }
+
+    /// The window and its element table for one step that reads before it
+    /// decides, through the ordinary tool path.
+    ///
+    /// [`Self::decision_resolve_target`] picks the window, then
+    /// [`Self::decision_read_target`] reads it. The chain is the one a
+    /// model-issued step takes: `list_windows` resolves the window (the driver
+    /// refuses a tree read without one), then `get_window_state` — content
+    /// projected, compact, no screenshot — records the read as this bot's last
+    /// one, so the gate's fresh-read bookkeeping, its projection and the
+    /// `<untrusted_content>` envelope of a surface result are exactly the ones
+    /// the model path already uses. No second read shape exists here.
+    ///
+    /// `None` means the target or the read failed and is already traced
+    /// (reason only, never screen text); each caller decides what that costs
+    /// its own arm.
+    pub(crate) async fn decision_observe(
+        &self,
+        ctx: &TurnContext,
+        server: &str,
+        goal: &str,
+    ) -> AgentResult<Option<DecisionObservation>> {
+        let Some(target) = self.decision_resolve_target(ctx, server, goal).await? else {
+            return Ok(None);
+        };
+        self.decision_read_target(ctx, server, target).await
+    }
+
+    /// The window one step works on: one enumeration, goal words first, else
+    /// the front on-screen window.
+    ///
+    /// The driver refuses a read without a window, so a step resolves its read
+    /// target through the same tool path — no tree walk, one enumeration.
+    /// `None` means no on-screen window could be named, already traced.
+    pub(crate) async fn decision_resolve_target(
+        &self,
+        ctx: &TurnContext,
+        server: &str,
+        goal: &str,
+    ) -> AgentResult<Option<DecisionTarget>> {
+        let windows_call = ToolCallDto {
+            id: decision_call_id("windows"),
+            name: format_mcp_tool_name(server, LIST_TOOL),
+            arguments: json!({}),
+        };
+        let windows_out = self
+            .execute_single_tool_with_goal(ctx, &windows_call, None)
+            .await?;
+        let target = if windows_out.is_error {
+            None
+        } else {
+            parse_windows(&windows_out.text, goal)
+        };
+        let Some(WindowPick {
+            target: target_window,
+            goal_matched,
+            windows,
+        }) = target
+        else {
+            tracing::debug!(
+                bot_id = %ctx.bot_id,
+                turn_id = %ctx.turn_id,
+                driver = "decision",
+                reason = "target_unresolved",
+                "decision step fell back"
+            );
+            return Ok(None);
+        };
+        tracing::debug!(
+            bot_id = %ctx.bot_id,
+            turn_id = %ctx.turn_id,
+            driver = "decision",
+            pid = target_window.pid,
+            window_id = target_window.window_id,
+            windows,
+            goal_matched,
+            "decision step target resolved"
+        );
+        Ok(Some(target_window))
+    }
+
+    /// Reads the element table of one already-resolved window.
+    ///
+    /// The goal is `None` on every call on purpose: the shadow measurement arm
+    /// scores the *model's* picks, and feeding it this layer's synthetic calls
+    /// would corrupt that measurement.
+    ///
+    /// `None` means the read failed (or the gate recorded no observation), and
+    /// is already traced. A caller that pinned the window earlier can read
+    /// "target gone" into it — this layer only reports that the read did not
+    /// produce a table.
+    pub(crate) async fn decision_read_target(
+        &self,
+        ctx: &TurnContext,
+        server: &str,
+        target: DecisionTarget,
+    ) -> AgentResult<Option<DecisionObservation>> {
+        let Some(control) = self.computer_control() else {
+            return Ok(None);
+        };
+        let read = ToolCallDto {
+            id: decision_call_id("read"),
+            name: format_mcp_tool_name(server, READ_TOOL),
+            arguments: decision_read_args(target.pid, target.window_id),
+        };
+        let read_outcome = self.execute_single_tool_with_goal(ctx, &read, None).await?;
+        if read_outcome.is_error {
+            tracing::debug!(
+                bot_id = %ctx.bot_id,
+                turn_id = %ctx.turn_id,
+                driver = "decision",
+                reason = "observation_read_failed",
+                "decision step fell back"
+            );
+            return Ok(None);
+        }
+
+        let Some(observation) = control.observation(&ctx.bot_id) else {
+            tracing::debug!(
+                bot_id = %ctx.bot_id,
+                turn_id = %ctx.turn_id,
+                driver = "decision",
+                reason = "observation_absent",
+                "decision step fell back"
+            );
+            return Ok(None);
+        };
+        tracing::debug!(
+            bot_id = %ctx.bot_id,
+            turn_id = %ctx.turn_id,
+            driver = "decision",
+            elements = observation.elements.len(),
+            "decision step observation"
+        );
+        Ok(Some(DecisionObservation {
+            elements: observation.elements,
+        }))
     }
 
     /// One decision-layer step for this turn.
@@ -741,9 +1020,9 @@ impl AgentLoop {
         let Some(server) = decision_server(&ctx.bot) else {
             return Ok(DriveStep::Idle(StepOutcome::NotApplicable));
         };
-        let Some(control) = self.computer_control() else {
+        if self.computer_control().is_none() {
             return Ok(DriveStep::Idle(StepOutcome::NotApplicable));
-        };
+        }
         if self
             .inner
             .external_tools
@@ -754,102 +1033,15 @@ impl AgentLoop {
             return Ok(DriveStep::Idle(StepOutcome::NotApplicable));
         }
 
-        // (0) Which window the step works on. The driver refuses a read without
-        // one, so the front window is resolved through the same tool path: no
-        // tree walk, one enumeration.
-        let windows_call = ToolCallDto {
-            id: decision_call_id("windows"),
-            name: format_mcp_tool_name(&server, LIST_TOOL),
-            arguments: json!({}),
-        };
-        let windows_out = self
-            .execute_single_tool_with_goal(ctx, &windows_call, None)
-            .await?;
-        let target = if windows_out.is_error {
-            None
-        } else {
-            parse_windows(&windows_out.text, goal)
-        };
-        let Some(WindowPick {
-            target: target_window,
-            goal_matched,
-            windows,
-        }) = target
-        else {
+        // (0)+(1) The window and its observation, through the ordinary read
+        // path: [`Self::decision_observe`] owns the chain (`list_windows` →
+        // `get_window_state`) and the tracing, and the gate records the read
+        // as this bot's last one, which is also what the click below resolves
+        // its `element_token` against.
+        let Some(observation) = self.decision_observe(ctx, &server, goal).await? else {
             drive.note_error();
-            let head: String = windows_out.text.chars().take(300).collect::<String>().replace('\n', " ");
-            tracing::debug!(
-                bot_id = %ctx.bot_id,
-                turn_id = %ctx.turn_id,
-                driver = "decision",
-                reason = "target_unresolved",
-                head = head.as_str(),
-                "decision step fell back"
-            );
             return Ok(DriveStep::Idle(StepOutcome::Fallback));
         };
-        let (pid, window_id) = (target_window.pid, target_window.window_id);
-        tracing::debug!(
-            bot_id = %ctx.bot_id,
-            turn_id = %ctx.turn_id,
-            driver = "decision",
-            pid,
-            window_id,
-            windows,
-            goal_matched,
-            "decision step target resolved"
-        );
-
-        // (1) The observation, through the ordinary read path: the gate
-        // records it as this bot's last read, which is also what the click
-        // below resolves its `element_token` against.
-        //
-        // The goal is `None` on purpose even though the turn has one: the
-        // shadow arm measures the *model's* picks, and feeding it this layer's
-        // synthetic calls would corrupt that measurement.
-        let read = ToolCallDto {
-            id: decision_call_id("read"),
-            name: format_mcp_tool_name(&server, READ_TOOL),
-            arguments: decision_read_args(pid, window_id),
-        };
-        let read_outcome = self.execute_single_tool_with_goal(ctx, &read, None).await?;
-        if read_outcome.is_error {
-            drive.note_error();
-            let detail: String = read_outcome
-                .text
-                .chars()
-                .take(160)
-                .collect::<String>()
-                .replace('\n', " ");
-            tracing::debug!(
-                bot_id = %ctx.bot_id,
-                turn_id = %ctx.turn_id,
-                driver = "decision",
-                reason = "observation_read_failed",
-                detail = detail.as_str(),
-                "decision step fell back"
-            );
-            return Ok(DriveStep::Idle(StepOutcome::Fallback));
-        }
-
-        let Some(observation) = control.observation(&ctx.bot_id) else {
-            drive.note_error();
-            tracing::debug!(
-                bot_id = %ctx.bot_id,
-                turn_id = %ctx.turn_id,
-                driver = "decision",
-                reason = "observation_absent",
-                "decision step fell back"
-            );
-            return Ok(DriveStep::Idle(StepOutcome::Fallback));
-        };
-        tracing::debug!(
-            bot_id = %ctx.bot_id,
-            turn_id = %ctx.turn_id,
-            driver = "decision",
-            elements = observation.elements.len(),
-            "decision step observation"
-        );
 
         // (2) The decision itself.
         let outcome = drive.try_step(goal, &observation.elements).await;
@@ -932,7 +1124,7 @@ impl AgentLoop {
 /// A synthetic tool-call id. Prefixed so a decision step is recognisable in the
 /// timeline and the stored history, and unique so it can never collide with a
 /// model-issued id.
-fn decision_call_id(kind: &str) -> String {
+pub(crate) fn decision_call_id(kind: &str) -> String {
     format!(
         "{DECISION_CALL_PREFIX}{kind}_{}",
         uuid::Uuid::new_v4().simple()
@@ -947,8 +1139,8 @@ mod tests {
     use crate::AgentConfig;
     use kumo_provider::{ChatToolDef, ExternalToolProvider, MockProvider, MockTurn, ToolCallPayload};
     use kumo_proto::{
-        ApprovalDecision, ApprovalKind, ComputerConfig, ComputerPermissionLevel,
-        DecideApprovalRequest, SetVaultKeyRequest,
+        ApprovalDecision, ApprovalKind, ComputerConfig, ComputerFlightConfig,
+        ComputerPermissionLevel, DecideApprovalRequest, SetVaultKeyRequest,
     };
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::time::Duration;
@@ -1274,19 +1466,84 @@ mod tests {
 
         // And with a key, the live arm answers `Unavailable` for a blank key
         // only after the configuration is usable — still no turn failure.
-        assert!(DecisionDrive::from_config(&decision_config(), "").is_none());
-        assert!(DecisionDrive::from_config(
+        assert!(DecisionDrive::from_config_with_timeout(&decision_config(), "", DECISION_STEP_TIMEOUT).is_none());
+        assert!(DecisionDrive::from_config_with_timeout(
             &ComputerDecisionConfig {
                 enabled: false,
                 ..decision_config()
             },
             "live-key",
+            DECISION_STEP_TIMEOUT,
         )
         .is_none());
-        assert!(DecisionDrive::from_config(&decision_config(), "live-key").is_some());
+        assert!(DecisionDrive::from_config_with_timeout(&decision_config(), "live-key", DECISION_STEP_TIMEOUT).is_some());
     }
 
     // ---- (b) a confident decision clicks through the approval gate -------
+
+    #[tokio::test]
+    async fn a_plan_only_flight_keeps_the_decision_layer_off() {
+        // Dry-run: the arm's only verb is to click, and its clicks are
+        // refused. Resolving the drive would buy a screen read per turn and
+        // grow the `errors` counter for a turn that never wanted to act, so
+        // the layer is off exactly like an unconfigured bot.
+        let surface = Arc::new(Surface::new(&[("s1:1", "Button", "Settings page")]));
+        let (env, _prompted) = env_with(
+            "decision_dry_run",
+            ComputerPermissionLevel::AskAll,
+            Some(decision_config()),
+            surface.clone(),
+        )
+        .await;
+        env.set_computer(ComputerConfig {
+            flight: Some(ComputerFlightConfig { dry_run: true }),
+            ..computer_config(
+                ComputerPermissionLevel::AskAll,
+                Some(decision_config()),
+            )
+        })
+        .await;
+        store_key(&env, "gemini_decision", "test-key");
+        // A drive exists for this bot in the test registry; the dry-run gate
+        // must answer `None` anyway, so no path can drive a plan-only bot.
+        let drive = fixed_drive(Some("s1:1"), 0.99);
+        fixed::register(&env.bot_id, drive.clone());
+
+        let ctx = ctx_for(&env).await;
+        assert!(
+            env.agent.decision_drive(&ctx.bot).is_none(),
+            "dry-run resolves no drive, even with a usable config, a stored key \
+             and a registered arm"
+        );
+        let step = env
+            .agent
+            .decision_step(&ctx, &drive, "open the settings page")
+            .await
+            .expect("a dry-run step never fails the turn");
+        assert!(
+            matches!(step, DriveStep::Idle(StepOutcome::NotApplicable)),
+            "dry-run is 'not applicable', not a fallback: {step:?}"
+        );
+        assert!(
+            surface.calls().is_empty(),
+            "not one enumeration, read or click: {:?}",
+            surface.call_names()
+        );
+
+        // The turn itself is the model's, exactly like an unconfigured bot.
+        let mock = Arc::new(MockProvider::from_turns([MockTurn::text("plan: ...")]));
+        env.agent.register_provider(&env.bot_id, mock.clone());
+        let result = env
+            .agent
+            .run_turn(&env.bot_id, "open the settings page")
+            .await;
+        assert!(
+            result.is_ok(),
+            "the turn completes through the model: {result:?}"
+        );
+        assert_eq!(surface.calls().len(), 0, "dry-run: still no driver call");
+        assert_eq!(mock.recorded_requests().len(), 1);
+    }
 
     #[tokio::test]
     async fn a_confident_decision_clicks_through_the_approval_gate() {
@@ -1306,7 +1563,7 @@ mod tests {
         let drive = fixed_drive(Some("s1:1"), 0.93);
         fixed::register(&env.bot_id, drive.clone());
         assert!(
-            DecisionDrive::from_config(&decision_config(), "test-key").is_some(),
+            DecisionDrive::from_config_with_timeout(&decision_config(), "test-key", DECISION_STEP_TIMEOUT).is_some(),
             "the live arm builds from a usable configuration and a stored key"
         );
 

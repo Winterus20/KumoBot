@@ -24,11 +24,12 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kumo_proto::{
     format_mcp_tool_name, frame_fingerprint, is_model_visible_computer_tool,
-    mcp_server_id_from_tool_name, mcp_tool_segment_from_tool_name, ComputerMode,
+    mcp_server_id_from_tool_name, mcp_tool_segment_from_tool_name, ComputerFlightConfig,
+    ComputerMode,
 };
 use kumo_provider::{ExternalToolProvider, ToolCallOutcome, ToolCallPayload, ToolImageBlock};
 use serde_json::Value;
@@ -39,6 +40,14 @@ use super::CancelToken;
 
 /// Fail-closed refusal when no `ComputerControl` is wired (§4.2/§7).
 pub(crate) const CONTROL_UNWIRED_REFUSAL: &str = "computer control is not wired in this build";
+
+/// Refusal text for a mutating driver call in plan-only (dry-run) flight.
+///
+/// Written for the model, not the user: it names the reason, says the action
+/// did not run, and tells the model what the dry-run is for (the plan). The
+/// tool name is appended by [`computer_flight_denial`].
+pub(crate) const DRY_RUN_REFUSAL: &str =
+    "dry-run açık: bu araç çalıştırılmadı; planı yaz ve dur";
 
 /// İlk mutasyon ret metni (§4.4 step 3).
 const FRESH_READ_REFUSAL: &str =
@@ -130,6 +139,19 @@ impl ControlOutcome {
         match self {
             ControlOutcome::Confirmed => "confirmed",
             ControlOutcome::ObservedChanged => "observed-changed",
+            ControlOutcome::Unverified => "unverified",
+        }
+    }
+
+    /// Log spelling of the same three classes (`confirmed` /
+    /// `observed_changed` / `unverified`). Kept apart from [`Self::label`]
+    /// on purpose: that one is model-visible text (`post-state: …`) and must
+    /// not change shape, while the timing line is parsed by tooling and uses
+    /// underscores.
+    fn log_label(self) -> &'static str {
+        match self {
+            ControlOutcome::Confirmed => "confirmed",
+            ControlOutcome::ObservedChanged => "observed_changed",
             ControlOutcome::Unverified => "unverified",
         }
     }
@@ -835,7 +857,15 @@ impl Drop for ParkGuard<'_> {
 /// Mutating driver tools (§6.1). Everything else (reads, cursor moves,
 /// agent-cursor setters, `bring_to_front`, session lifecycle) passes
 /// without a post-read and without the taze-okuma lock.
+///
+/// `computer_goal_step` is a mutation: it is a *plan* whose every step is a
+/// real desktop click, so a surface that treats it as a read would let a
+/// multi-step run slip past the post-read/lock class. The name is accepted
+/// either raw or exposed (`mcp__computer-<id>__computer_goal_step`): the
+/// executor's own dispatch reads the exposed name, and a caller must never be
+/// able to change the class by re-spelling it.
 pub(crate) fn is_mutation_tool(raw_tool: &str) -> bool {
+    let raw_tool = mcp_tool_segment_from_tool_name(raw_tool).unwrap_or(raw_tool);
     matches!(
         raw_tool,
         "click"
@@ -854,6 +884,7 @@ pub(crate) fn is_mutation_tool(raw_tool: &str) -> bool {
             | "batch_actions"
             | "scroll_into_view"
             | "clipboard_write"
+            | "computer_goal_step"
     )
 }
 
@@ -1450,6 +1481,32 @@ async fn call_payload(
     .await
 }
 
+/// Wall-clock milliseconds since `started`, saturating instead of panicking
+/// (a clock jump must degrade the measurement, never the turn).
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Which wiring carried this driver call: `in_process` or `proxy_relay`.
+///
+/// Structural answer for the native gate: `execute_computer_tool_call` is
+/// reached only from the in-process tool loop (`tool_exec.rs`), while the
+/// relay (`kumod computer-proxy`) answers through
+/// `computer_middleware::execute_computer_tool` inside its own process and
+/// never calls this function — so a call logged here always travelled the
+/// manager → middleware → driver-child path in this process. A relayed call
+/// cannot reach this line at all, which is why `unknown` would erase the
+/// only label we have.
+///
+/// To turn this into a measured fact rather than a structural one, the
+/// wiring has to be visible at this boundary: either `ExternalToolProvider`
+/// grows a `wiring()` method (`kumo-provider/src/types.rs`) or the gate
+/// receives the server's `McpServerConfig` (whose `command`/args carry the
+/// `computer-proxy` arg0 for relay configs). Both are out of this file.
+fn driver_wiring_label() -> &'static str {
+    "in_process"
+}
+
 /// The post observation a `batch_actions` call already made for itself.
 ///
 /// A batch that ended with `observe_after` ran one `get_window_state` and
@@ -1755,6 +1812,35 @@ pub(crate) fn computer_driver_preflight_denial(
     }
 }
 
+/// Pre-approval refusal for plan-only (dry-run) flight: with
+/// `flight.dry_run` on, every **mutating** driver tool is refused, so a
+/// dry-run bot cannot act even when its permission level would let it.
+///
+/// Reads (`get_window_state`, `list_windows`, `get_desktop_state`, cursor
+/// moves, …) stay free — the plan needs the observation. The mutation set is
+/// [`is_mutation_tool`]'s, the single source shared with the post-read and
+/// taze-okuma rules, so a newly added mutation tool is covered here by
+/// construction rather than by a second list that could drift.
+///
+/// `tool_exec` checks this at the dispatch surface **before** the three-mode
+/// approval gate, so the user is never prompted for an action that will not
+/// run; [`execute_computer_tool_call`] re-checks it as defense in depth.
+///
+/// Deliberately outside the approval/audit path: the refusal itself is not an
+/// action, so no `ComputerAction` row and no `computer-action-audit` line is
+/// written — the transcript carries the plan and this refusal, which is the
+/// whole record of a turn that did not act.
+pub(crate) fn computer_flight_denial(
+    flight: Option<&ComputerFlightConfig>,
+    raw_tool: &str,
+) -> Option<String> {
+    let flight = flight?;
+    if !flight.is_dry_run() || !is_mutation_tool(raw_tool) {
+        return None;
+    }
+    Some(format!("{DRY_RUN_REFUSAL} (tool '{raw_tool}' rejected)"))
+}
+
 /// Visual-input policy for one gate call (Faz D §4.4, O-D5): the bot
 /// opt-in (`ComputerConfig.visual_input`, default off) AND the model
 /// vision capability must both pass — fail-closed, so `None`
@@ -2002,9 +2088,10 @@ fn note_shadow_observation_with(
 /// returns the model-visible [`ToolCallOutcome`] (text + admitted
 /// ephemeral images, Faz D §4.1). Approval has
 /// already happened in `tool_exec` (§4.3 park point sits immediately
-/// after the existing gate); the unwired/mode refusals were already
-/// checked there before approval (see
-/// [`computer_driver_preflight_denial`]) and are re-checked here.
+/// after the existing gate); the unwired/mode refusals and the plan-only
+/// flight refusal were already checked there before approval (see
+/// [`computer_driver_preflight_denial`] and [`computer_flight_denial`])
+/// and are re-checked here.
 ///
 /// `goal` is the turn's own request text, used **only** by the shadow
 /// measurement arm ([`note_shadow_observation`]). It never reaches the
@@ -2022,6 +2109,7 @@ pub(crate) async fn execute_computer_tool_call(
     exposed_name: &str,
     args: Value,
     mode: ComputerMode,
+    flight: Option<ComputerFlightConfig>,
     visual_policy: VisualPolicy,
     tool_timeout: Duration,
     goal: Option<&str>,
@@ -2029,6 +2117,14 @@ pub(crate) async fn execute_computer_tool_call(
     // §7 mode rule, re-checked fail-closed (already enforced before
     // approval in `tool_exec`; `control` here is wired by definition).
     if let Some(denial) = computer_driver_preflight_denial(mode, raw_tool, true) {
+        return ToolCallOutcome::plain(denial, true);
+    }
+
+    // Plan-only flight, re-checked (already enforced before approval in
+    // `tool_exec`). A dispatch path that skipped the surface check still
+    // cannot mutate: the same [`is_mutation_tool`] set decides, so no second
+    // list can drift.
+    if let Some(denial) = computer_flight_denial(flight.as_ref(), raw_tool) {
         return ToolCallOutcome::plain(denial, true);
     }
 
@@ -2060,6 +2156,9 @@ pub(crate) async fn execute_computer_tool_call(
     // the `select!` block only, so `parked_calls` counts exactly the
     // waiting span — not the driver call or the post-read after it.
     let admitted_epoch = control.epoch(bot_id);
+    // Measurement only: this `Instant` is read once into `park_ms` at the
+    // end of the call and never feeds a select, a threshold or a wait.
+    let park_started = Instant::now();
     let clearance = {
         let _park_guard = if control.holder(bot_id) == ComputerHolder::User {
             control.park_started(bot_id);
@@ -2078,6 +2177,7 @@ pub(crate) async fn execute_computer_tool_call(
             clearance = control.wait_until_free(bot_id, admitted_epoch) => clearance,
         }
     };
+    let park_ms = elapsed_ms(park_started);
     match clearance {
         Clearance::Stopped { .. } => {
             return ToolCallOutcome::plain(STOPPED_REFUSAL, true);
@@ -2161,6 +2261,9 @@ pub(crate) async fn execute_computer_tool_call(
     // Driver call (§6.2 step 1), inside the ordinary tool timeout, raced
     // against cancellation and user takeover so clicking Devral mid-call
     // aborts immediately instead of waiting up to `tool_timeout` (120 s).
+    // Measurement only: `action_started` becomes `action_ms` (send + driver
+    // round trip, takeover/cancel race included) and nothing reads it back.
+    let action_started = Instant::now();
     let payload = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
@@ -2174,6 +2277,7 @@ pub(crate) async fn execute_computer_tool_call(
             Err(error) => return ToolCallOutcome::plain(error, true),
         },
     };
+    let action_ms = elapsed_ms(action_started);
     if cancel.is_cancelled() {
         return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
     }
@@ -2314,6 +2418,9 @@ pub(crate) async fn execute_computer_tool_call(
     let preserve_content_only =
         raw_tool != "launch_app" && pre.as_ref().is_some_and(|obs| obs.content_only);
     let preserve_compact = raw_tool != "launch_app" && pre.as_ref().is_some_and(|obs| obs.compact);
+    // Post-read measurement (`None` = no read was attempted, e.g. a batch
+    // that carried its own observation).
+    let mut post_read_ms: Option<u64> = None;
     let post_payload = if embedded_post.is_some() {
         None
     } else {
@@ -2352,7 +2459,12 @@ pub(crate) async fn execute_computer_tool_call(
             ),
         };
         let post_exposed = format_mcp_tool_name(server_id, post_tool);
-        tokio::select! {
+        // Measurement only: a failed post-read (`Err`, timeout, `isError`)
+        // still lands here with `Some(ms)` — the span really elapsed. Only
+        // the batch-embedded path stays `None` (no read was taken at all),
+        // so "not measured" and "measured as failed" never collapse.
+        let post_read_started = Instant::now();
+        let post_payload = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
@@ -2363,7 +2475,9 @@ pub(crate) async fn execute_computer_tool_call(
             res = call_payload(provider, &post_exposed, post_args, POST_READ_TIMEOUT) => res
                 .ok()
                 .filter(|post| !post.is_error),
-        }
+        };
+        post_read_ms = Some(elapsed_ms(post_read_started));
+        post_payload
     };
     if cancel.is_cancelled() {
         return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
@@ -2465,6 +2579,20 @@ pub(crate) async fn execute_computer_tool_call(
             "no visible change (revision unchanged)".to_string(),
         )
     };
+
+    // Measurement only (§ "altı saat"): one line per mutation splits the old
+    // `tool_ms` bundle into park / driver action / post-read. Nothing below
+    // (or above) reads these numbers — no wait, threshold, timeout or
+    // classification depends on them; the line carries durations and the
+    // class/wiring label, never screen text or element names.
+    tracing::debug!(
+        action_ms,
+        post_read_ms = ?post_read_ms,
+        park_ms,
+        outcome = outcome.log_label(),
+        driver_wiring = driver_wiring_label(),
+        "computer action timing"
+    );
 
     let mut text = format!("{capped_text}\npost-state: {} ({reason})", outcome.label());
     if outcome == ControlOutcome::Unverified {
@@ -2807,6 +2935,10 @@ mod tests {
         calls: Arc<Mutex<Vec<String>>>,
         call_args: Arc<Mutex<Vec<(String, Value)>>>,
         rules: Arc<HashMap<String, ToolCallPayload>>,
+        /// Per-call sleep before answering. Used only by the timing tests,
+        /// so `action_ms`/`post_read_ms` are real measurements and not a
+        /// same-millisecond clock flake; every other test keeps it zero.
+        delay: Duration,
     }
 
     impl FakeProvider {
@@ -2820,7 +2952,13 @@ mod tests {
                         .map(|(tool, payload)| (tool.to_string(), payload))
                         .collect(),
                 ),
+                delay: Duration::ZERO,
             }
+        }
+
+        fn with_call_delay(mut self, delay: Duration) -> Self {
+            self.delay = delay;
+            self
         }
 
         fn calls(&self) -> Vec<String> {
@@ -2878,6 +3016,9 @@ mod tests {
             name: &str,
             args: Value,
         ) -> anyhow::Result<ToolCallPayload> {
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
             Ok(self.payload_for(name, &args))
         }
     }
@@ -3054,6 +3195,7 @@ mod tests {
             raw_tool,
             args,
             ComputerMode::Computer,
+            None,
             policy,
         )
         .await
@@ -3079,6 +3221,7 @@ mod tests {
             &exposed,
             args,
             ComputerMode::Computer,
+            None,
             VisualPolicy::default(),
             Duration::from_secs(5),
             None,
@@ -3118,10 +3261,33 @@ mod tests {
             raw_tool,
             args,
             mode,
+            None,
             VisualPolicy::default(),
         )
         .await;
         (outcome.text, outcome.is_error)
+    }
+
+    /// Runs one gate call under a flight config (dry-run tests): the gate
+    /// re-checks the plan-only refusal, so this covers the defense-in-depth
+    /// arm on the real dispatch path.
+    async fn run_flight(
+        provider: &FakeProvider,
+        control: &FakeControl,
+        raw_tool: &str,
+        args: Value,
+        flight: Option<ComputerFlightConfig>,
+    ) -> ToolCallOutcome {
+        run_mode_outcome(
+            provider,
+            control,
+            raw_tool,
+            args,
+            ComputerMode::Computer,
+            flight,
+            VisualPolicy::default(),
+        )
+        .await
     }
 
     async fn run_mode_outcome(
@@ -3130,6 +3296,7 @@ mod tests {
         raw_tool: &str,
         args: Value,
         mode: ComputerMode,
+        flight: Option<ComputerFlightConfig>,
         policy: VisualPolicy,
     ) -> ToolCallOutcome {
         let exposed = format_mcp_tool_name(SERVER, raw_tool);
@@ -3144,6 +3311,7 @@ mod tests {
             &exposed,
             args,
             mode,
+            flight,
             policy,
             Duration::from_secs(5),
             None,
@@ -3222,6 +3390,7 @@ mod tests {
             &exposed,
             serde_json::json!({ "x": 1, "y": 2 }),
             ComputerMode::Computer,
+            None,
             VisualPolicy::default(),
             Duration::from_secs(5),
             None,
@@ -3760,6 +3929,23 @@ mod tests {
         assert!(out.contains("sensitive field"), "{out}");
     }
 
+    /// `computer_goal_step` is a *plan* whose every step is a real desktop
+    /// click: the read/lock class must never treat it as an observation. Both
+    /// spellings (raw and exposed) answer the same, so re-spelling the name
+    /// cannot move it out of the mutation class.
+    #[test]
+    fn computer_goal_step_is_gated_as_mutation() {
+        assert!(is_mutation_tool("computer_goal_step"));
+        assert!(is_mutation_tool(
+            "mcp__computer-ccddeeff__computer_goal_step"
+        ));
+        assert!(!is_mutation_tool(
+            "mcp__computer-ccddeeff__get_window_state"
+        ));
+        assert!(!is_mutation_tool("mcp__computer-ccddeeff__list_windows"));
+        assert!(!is_mutation_tool("get_window_state"));
+    }
+
     #[tokio::test]
     async fn batch_actions_is_gated_as_mutation() {
         assert!(is_mutation_tool("batch_actions"));
@@ -4188,6 +4374,121 @@ mod tests {
             "hidden tools never dispatch: {:?}",
             provider.calls()
         );
+    }
+
+    #[tokio::test]
+    async fn dry_run_refuses_mutation_but_reads_stay_free() {
+        // Plan-only flight: the gate itself re-checks the refusal (the
+        // pre-approval copy lives in `tool_exec`, covered by the loop test).
+        // A read must still dispatch (the plan needs the observation), a
+        // mutation must not, and the refusal is one model-visible line.
+        let dry = Some(ComputerFlightConfig { dry_run: true });
+        let control = FakeControl::new();
+
+        let reads = FakeProvider::new(vec![("list_windows", payload("window list", None))]);
+        let read = run_flight(
+            &reads,
+            &control,
+            "list_windows",
+            serde_json::json!({}),
+            dry,
+        )
+        .await;
+        assert!(!read.is_error, "a read stays free: {}", read.text);
+        assert_eq!(read.text, "window list", "the driver result is unchanged");
+        assert_eq!(reads.calls().len(), 1, "the read really dispatched");
+
+        let mutations = FakeProvider::new(vec![("click", payload("clicked", None))]);
+        let click = run_flight(
+            &mutations,
+            &control,
+            "click",
+            serde_json::json!({ "x": 1, "y": 2 }),
+            dry,
+        )
+        .await;
+        assert!(click.is_error, "a mutation is an honest error: {}", click.text);
+        assert!(click.text.contains(DRY_RUN_REFUSAL), "{}", click.text);
+        assert!(
+            click.text.contains("planı yaz ve dur"),
+            "the model is told what to do instead: {}",
+            click.text
+        );
+        assert!(
+            click.text.contains("tool 'click'"),
+            "the refusal names the refused tool: {}",
+            click.text
+        );
+        assert!(
+            !click.text.contains('\n'),
+            "one line, model-visible: {}",
+            click.text
+        );
+        assert!(
+            mutations.calls().is_empty(),
+            "the driver must never see a dry-run mutation: {:?}",
+            mutations.calls()
+        );
+        assert_eq!(
+            control.parked_calls(BOT),
+            0,
+            "no mutation means no park: the call returns before the gate waits"
+        );
+    }
+
+    #[tokio::test]
+    async fn dry_run_off_keeps_the_dispatch_path_exactly_as_before() {
+        // `None` is every bot stored before this field existed; an explicit
+        // `dry_run: false` is the same "actions may run". Both must behave
+        // exactly like the pre-dry-run gate: the click dispatches and the
+        // post-read runs.
+        let run_one = |flight: Option<ComputerFlightConfig>| async move {
+            let control = FakeControl::new();
+            control.seed(window_observation(10, "s1", ""));
+            let provider = FakeProvider::new(vec![
+                (
+                    "click",
+                    payload(
+                        "clicked",
+                        Some(serde_json::json!({ "effect": "unverifiable" })),
+                    ),
+                ),
+                (
+                    "get_window_state",
+                    payload("tree", Some(window_state_structured(10, "s2", ""))),
+                ),
+            ]);
+            let outcome = run_flight(
+                &provider,
+                &control,
+                "click",
+                serde_json::json!({ "element_token": "s1:0" }),
+                flight,
+            )
+            .await;
+            (outcome, provider.calls().to_vec())
+        };
+
+        let (absent, absent_calls) = run_one(None).await;
+        let (explicit_off, off_calls) = run_one(Some(ComputerFlightConfig { dry_run: false })).await;
+
+        assert!(!absent.is_error, "no flight config: {}", absent.text);
+        assert!(
+            !absent.text.contains(DRY_RUN_REFUSAL),
+            "no flight config must never mention dry-run: {}",
+            absent.text
+        );
+        assert!(
+            absent_calls.iter().any(|c| c.ends_with("__click")),
+            "the click dispatches without a flight config: {absent_calls:?}"
+        );
+
+        assert_eq!(
+            explicit_off.text, absent.text,
+            "`dry_run: false` is byte-identical to no flight config"
+        );
+        assert_eq!(explicit_off.is_error, absent.is_error);
+        assert_eq!(off_calls, absent_calls, "same dispatch sequence");
     }
 
     #[test]
@@ -5860,6 +6161,7 @@ mod tests {
                     &exposed,
                     serde_json::json!({}),
                     ComputerMode::Computer,
+                    None,
                     VisualPolicy::default(),
                     Duration::from_secs(5),
                     None,
@@ -5923,6 +6225,7 @@ mod tests {
                 &exposed,
                 serde_json::json!({ "x": 1, "y": 2 }),
                 ComputerMode::Computer,
+                None,
                 VisualPolicy::default(),
                 Duration::from_secs(5),
                 None,
@@ -5972,6 +6275,198 @@ mod tests {
         );
         assert!(!out.contains("no prior observation"), "{out}");
         assert!(!out.contains("no frame fingerprint"), "{out}");
+    }
+
+    /// `Visit` sink that records every field of one event as `name=value`.
+    struct TimingVisitor(Vec<String>);
+
+    impl tracing::field::Visit for TimingVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push(format!("{}={value:?}", field.name()));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.push(format!("{}={value}", field.name()));
+        }
+    }
+
+    /// Minimal subscriber capturing one joined string per event, so the
+    /// timing line can be asserted without a `tracing-subscriber`
+    /// dependency or process-env mutation (same shape as `policy.rs`).
+    struct TimingCapture(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for TimingCapture {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = TimingVisitor(Vec::new());
+            event.record(&mut visitor);
+            if let Ok(mut events) = self.0.lock() {
+                events.push(visitor.0.join(" "));
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// The one captured event whose text contains `needle`; fails loudly
+    /// when the line was never emitted.
+    fn captured_event(captured: &[String], needle: &str) -> String {
+        captured
+            .iter()
+            .find(|event| event.contains(needle))
+            .cloned()
+            .unwrap_or_else(|| panic!("no `{needle}` event in {captured:?}"))
+    }
+
+    /// One `key=value` token of a captured event, fail-fast on absence.
+    fn field_token<'a>(event: &'a str, key: &str) -> &'a str {
+        let prefix = format!("{key}=");
+        event
+            .split_whitespace()
+            .find(|token| token.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("no `{prefix}` field in {event:?}"))
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn mutation_timing_line_splits_action_and_post_read() {
+        // (a) One successful mutation emits exactly the measurement line:
+        // `action_ms` is a real (non-zero) span and `post_read_ms` is
+        // `Some`, i.e. the read was timed rather than skipped.
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![
+            (
+                "click",
+                payload(
+                    "clicked",
+                    Some(serde_json::json!({ "effect": "unverifiable" })),
+                ),
+            ),
+            (
+                "get_window_state",
+                payload("tree", Some(window_state_structured(11, "s2", ""))),
+            ),
+        ])
+        .with_call_delay(Duration::from_millis(2));
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let guard = tracing::subscriber::set_default(TimingCapture(events.clone()));
+        let outcome = run_outcome(
+            &provider,
+            &control,
+            "click",
+            serde_json::json!({ "x": 1, "y": 2 }),
+            VisualPolicy::default(),
+        )
+        .await;
+        drop(guard);
+
+        assert!(!outcome.is_error, "{outcome:?}");
+        assert!(
+            outcome.text.contains("post-state: observed-changed"),
+            "revision moved, so the class is observed change: {outcome:?}"
+        );
+        let captured = events.lock().unwrap().clone();
+        let line = captured_event(&captured, "computer action timing");
+        let action = field_token(&line, "action_ms");
+        let action_ms: u64 = action
+            .trim_start_matches("action_ms=")
+            .parse()
+            .expect("action_ms is an integer");
+        assert!(action_ms > 0, "driver round trip must be measured: {line}");
+        assert!(
+            field_token(&line, "post_read_ms").starts_with("post_read_ms=Some("),
+            "the single post-read must be timed, not skipped: {line}"
+        );
+        assert!(
+            field_token(&line, "park_ms").starts_with("park_ms="),
+            "park span is always measured (≈0 when the bot holds): {line}"
+        );
+        assert_eq!(
+            field_token(&line, "outcome"),
+            "outcome=observed_changed",
+            "{line}"
+        );
+        assert_eq!(
+            field_token(&line, "driver_wiring"),
+            "driver_wiring=in_process",
+            "{line}"
+        );
+        // Durations and labels only: no screen text or element name rides
+        // along in the line.
+        assert!(!line.contains("Notes"), "no element text in the line: {line}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_post_read_still_reports_a_duration_and_unverified() {
+        // (b) A post-read that errors is still a *measured* span: the line
+        // carries `post_read_ms=Some(..)` plus `outcome=unverified`, and the
+        // turn itself survives (`is_error` stays false — §6.3).
+        let control = FakeControl::new();
+        control.seed(ObservationRecord {
+            fingerprint: desktop_fingerprint(&desktop_payload("aW1nLWEtYnl0ZXM=", "d1")),
+            desktop: true,
+            ..ObservationRecord::default()
+        });
+        let failed = ToolCallPayload {
+            text: "refused: capture failed".to_string(),
+            is_error: true,
+            images: Vec::new(),
+            structured: None,
+        };
+        let provider = FakeProvider::new(vec![
+            (
+                "click",
+                payload(
+                    "clicked",
+                    Some(serde_json::json!({ "effect": "unverifiable" })),
+                ),
+            ),
+            ("get_desktop_state", failed),
+        ])
+        .with_call_delay(Duration::from_millis(2));
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let guard = tracing::subscriber::set_default(TimingCapture(events.clone()));
+        let outcome = run_outcome(
+            &provider,
+            &control,
+            "click",
+            serde_json::json!({ "x": 1, "y": 2 }),
+            VisualPolicy::default(),
+        )
+        .await;
+        drop(guard);
+
+        assert!(!outcome.is_error, "a failed post-read never fails the turn: {outcome:?}");
+        assert!(
+            outcome.text.contains("post-state: unverified (post-read failed)"),
+            "{outcome:?}"
+        );
+        let captured = events.lock().unwrap().clone();
+        let line = captured_event(&captured, "computer action timing");
+        assert!(
+            field_token(&line, "post_read_ms").starts_with("post_read_ms=Some("),
+            "a failed read still elapsed a measurable span: {line}"
+        );
+        assert_eq!(
+            field_token(&line, "outcome"),
+            "outcome=unverified",
+            "{line}"
+        );
     }
 
     #[tokio::test]
@@ -6500,6 +6995,7 @@ mod tests {
                     &exposed,
                     serde_json::json!({ "x": 10, "y": 20 }),
                     ComputerMode::Computer,
+                    None,
                     VisualPolicy::default(),
                     Duration::from_secs(30),
                     None,

@@ -28,6 +28,7 @@
 pub mod api;
 pub mod config;
 pub mod cursor;
+pub mod decision;
 pub mod error;
 pub mod ws;
 
@@ -39,5 +40,10 @@ pub use config::{
     ConnectionSettings, DaemonProfile, ProfileKind, DEFAULT_LOCAL_BASE_URL,
 };
 pub use cursor::{CursorStore, FileCursorStore, InMemoryCursorStore};
+pub use decision::{
+    decision_url_for_base, DecisionCandidate, DecisionChannelClient, DecisionChannelError,
+    DecisionNextRequest, DecisionNextResponse, DECISION_CHANNEL_TIMEOUT, DECISION_NEXT_PATH,
+    DECISION_TOKEN_ENV, DECISION_URL_ENV, DEFAULT_DECISION_CHANNEL_URL,
+};
 pub use error::{extract_error_message, ApiError, ClientError};
 pub use ws::{backoff_base_delay, backoff_delay, KumoWsClient, WsStatus};

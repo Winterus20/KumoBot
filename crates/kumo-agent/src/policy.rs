@@ -71,6 +71,15 @@ pub(crate) enum GateReason {
     UnresolvedTarget,
     /// Sert sınıf: asks whatever the model claimed, under the asking modes.
     HardClass,
+    /// Otomatik + `computer_goal_step`: exempt from the *claim* rule only.
+    ///
+    /// Its announced schema has no `risk` argument, so a claim-checked verdict
+    /// would ask on every call for an argument the model cannot send. The call
+    /// is a plan, not an action: every click it fires re-enters this gate as
+    /// its own `click` with its own claim, sert-sınıf target and prompt. This
+    /// exemption is scoped to that one name (see
+    /// [`is_goal_step_claim_exempt`]); no other tool may take it.
+    GoalStepDelegated,
 }
 
 impl GateReason {
@@ -85,6 +94,7 @@ impl GateReason {
             GateReason::AutomaticUnclaimedRisk => "automatic_unclaimed_risk",
             GateReason::UnresolvedTarget => "unresolved_target",
             GateReason::HardClass => "hard_class",
+            GateReason::GoalStepDelegated => "goal_step_delegated",
         }
     }
 }
@@ -606,6 +616,23 @@ fn requires_resolved_target(raw_tool: &str) -> bool {
     )
 }
 
+/// Whether this exposed name is the claim-exempt `computer_goal_step` synthetic.
+///
+/// The goal call is a **plan**: its announced schema carries `goal` and
+/// `max_steps`, never `risk`, so an Otomatik verdict that demanded a claim
+/// would ask on every call for an argument the model cannot send. Every click
+/// it fires is a separate `click` through this same gate, with its own sert
+/// sınıf target, its own claim (or its own prompt) and its own audit row —
+/// which is where the risk is actually declared.
+///
+/// Scoped hard: the `computer-` surface owns the synthetic, so a general or
+/// `browser-` server (or a plugin tool) that merely publishes the same name
+/// gets no exemption from it. No other tool name may take this path.
+fn is_goal_step_claim_exempt(server_id: &str, tool_name: &str) -> bool {
+    server_id.starts_with("computer-")
+        && mcp_tool_segment_from_tool_name(tool_name) == Some(crate::goal_step::GOAL_STEP_TOOL)
+}
+
 /// [`computer_action_gate`] plus the name of the element a mutation click
 /// targets, when the dispatch gate could resolve one.
 ///
@@ -677,6 +704,11 @@ pub(crate) fn computer_action_gate_with_target(
             ComputerPermissionLevel::Automatic => {
                 if hard_class.is_some() {
                     ComputerActionGate::RequireApproval(GateReason::HardClass)
+                } else if is_goal_step_claim_exempt(server_id, tool_name) {
+                    // Claim-exempt by schema, not by trust: the plan carries
+                    // no `risk` argument, and every click it fires is gated on
+                    // its own (`GateReason::GoalStepDelegated`).
+                    ComputerActionGate::AutoAllowAudited(GateReason::GoalStepDelegated)
                 } else if target_required && target_name.is_none() {
                     // Fail-closed: the tool's effect is "press whatever this
                     // token/label points at", and the gate could not read it.
@@ -4067,6 +4099,7 @@ mod tests {
             GateReason::AutomaticUnclaimedRisk,
             GateReason::UnresolvedTarget,
             GateReason::HardClass,
+            GateReason::GoalStepDelegated,
         ];
         let tokens: Vec<&str> = reasons.iter().map(|reason| reason.token()).collect();
         let mut unique = tokens.clone();
@@ -4083,6 +4116,62 @@ mod tests {
         );
         assert_eq!(GateReason::AutomaticUnclaimedRisk.token(), "automatic_unclaimed_risk");
         assert_eq!(GateReason::UnresolvedTarget.token(), "unresolved_target");
+    }
+
+    #[test]
+    fn only_the_goal_step_synthetic_is_exempt_from_the_risk_claim() {
+        const GOAL: &str = "mcp__computer-ccddeeff__computer_goal_step";
+        // Otomatik + no claim: the goal call passes (audited), because its
+        // announced schema has no `risk` argument and every click it fires is
+        // gated on its own.
+        assert_eq!(
+            computer_action_gate(ComputerPermissionLevel::Automatic, GOAL, &json!({})).gate,
+            ComputerActionGate::AutoAllowAudited(GateReason::GoalStepDelegated)
+        );
+        assert_eq!(
+            GateReason::GoalStepDelegated.token(),
+            "goal_step_delegated"
+        );
+
+        // Every other claimless mutation still asks: the exemption is one name.
+        for name in [
+            "mcp__computer-ccddeeff__click",
+            "mcp__computer-ccddeeff__batch_actions",
+            "mcp__computer-ccddeeff__double_click",
+            "mcp__browser-b1__browser_click",
+            // The same tool name on a non-`computer-` surface is not the
+            // synthetic, so it gets no exemption.
+            "mcp__browser-b1__computer_goal_step",
+        ] {
+            let gate =
+                computer_action_gate(ComputerPermissionLevel::Automatic, name, &json!({})).gate;
+            assert!(
+                matches!(gate, ComputerActionGate::RequireApproval(reason) if reason != GateReason::GoalStepDelegated),
+                "{name} must not take the goal-step exemption: {gate:?}"
+            );
+        }
+        // A general-purpose server's same-named tool never reaches this gate.
+        assert_eq!(
+            computer_action_gate(
+                ComputerPermissionLevel::Automatic,
+                "mcp__github__computer_goal_step",
+                &json!({})
+            )
+            .gate,
+            ComputerActionGate::NotComputerSurface
+        );
+
+        // HerŞeyiSor still asks for the goal call: the exemption is the
+        // Otomatik *claim* rule, not a read-style silent pass.
+        assert_eq!(
+            computer_action_gate(ComputerPermissionLevel::AskAll, GOAL, &json!({})).gate,
+            ComputerActionGate::RequireApproval(GateReason::AskAllAction)
+        );
+        // Açık mode auto-allows with its own reason, not this one.
+        assert_eq!(
+            computer_action_gate(ComputerPermissionLevel::Open, GOAL, &json!({})).gate,
+            ComputerActionGate::AutoAllowAudited(GateReason::OpenMode)
+        );
     }
 
     #[test]

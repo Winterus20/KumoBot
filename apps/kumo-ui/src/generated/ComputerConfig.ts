@@ -2,6 +2,7 @@
 import type { BrowserProfileKind } from "./BrowserProfileKind";
 import type { CaptchaPolicy } from "./CaptchaPolicy";
 import type { ComputerDecisionConfig } from "./ComputerDecisionConfig";
+import type { ComputerFlightConfig } from "./ComputerFlightConfig";
 import type { ComputerMode } from "./ComputerMode";
 import type { ComputerPermissionLevel } from "./ComputerPermissionLevel";
 import type { VmPlacement } from "./VmPlacement";
@@ -47,4 +48,11 @@ approval_timeout_secs: number | null,
  * back to the main model. `None` (the default) means "not configured",
  * which behaves exactly like `enabled: false` for every existing bot.
  */
-decision?: ComputerDecisionConfig | null, };
+decision?: ComputerDecisionConfig | null, 
+/**
+ * Flight (execution) config: *whether* computer use may act at all, a
+ * separate axis from [`Self::mode`] (which says *which surface* exists).
+ * `None` (the default) means "actions may run", byte-identical to the
+ * wire and the behaviour of every bot stored before this field.
+ */
+flight?: ComputerFlightConfig | null, };

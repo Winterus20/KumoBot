@@ -732,6 +732,7 @@ mod tests {
             visual_input: true,
             approval_timeout_secs: Some(120),
             decision: None,
+            flight: None,
         }
     }
 
@@ -766,6 +767,7 @@ mod tests {
                 visual_input: false,
                 approval_timeout_secs: None,
                 decision: None,
+                flight: None,
             }
         );
 

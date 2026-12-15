@@ -2483,6 +2483,7 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "image",
+ "kumo-client",
  "kumo-proto",
  "kumo-provider",
  "serde_json",

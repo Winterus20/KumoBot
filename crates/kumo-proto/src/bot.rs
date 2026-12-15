@@ -658,6 +658,37 @@ pub struct ComputerConfig {
     /// which behaves exactly like `enabled: false` for every existing bot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<ComputerDecisionConfig>,
+    /// Flight (execution) config: *whether* computer use may act at all, a
+    /// separate axis from [`Self::mode`] (which says *which surface* exists).
+    /// `None` (the default) means "actions may run", byte-identical to the
+    /// wire and the behaviour of every bot stored before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flight: Option<ComputerFlightConfig>,
+}
+
+/// Opt-in "flight plan" for computer use.
+///
+/// Deliberately not a [`ComputerMode`] variant: the mode names the surface
+/// (Bilgisayarım / Sanal Makine / tarayıcı), while this struct says whether
+/// an action may run on that surface. Keeping them apart means every positive
+/// exhaustive match on the mode stays valid, and a future `guide` flag lands
+/// inside this small struct instead of next to the mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[ts(export)]
+pub struct ComputerFlightConfig {
+    /// Plan-only ("dry-run") flight: mutating driver tools are refused before
+    /// the approval path, so nothing runs and no prompt is raised; reads stay
+    /// free, so the model can observe and then write the plan it would have
+    /// executed. Default off (actions may run).
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+impl ComputerFlightConfig {
+    /// True when this flight may not mutate anything.
+    pub fn is_dry_run(&self) -> bool {
+        self.dry_run
+    }
 }
 
 /// Opt-in configuration for driving computer use with a decision model.
@@ -731,6 +762,7 @@ impl Default for ComputerConfig {
             visual_input: false,
             approval_timeout_secs: None,
             decision: None,
+            flight: None,
         }
     }
 }
@@ -918,5 +950,42 @@ mod tests {
         let finite: ComputerConfig =
             serde_json::from_str(r#"{"approval_timeout_secs":60}"#).unwrap();
         assert_eq!(finite.approval_timeout_secs, Some(60));
+    }
+
+    #[test]
+    fn computer_flight_is_absent_by_default_and_parses_dry_run() {
+        // Rows written before this field existed carry no `flight`: the
+        // execution axis stays "actions may run" (`None`), and the wire form
+        // is byte-identical because `None` is skipped on the way out.
+        let bare: ComputerConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(bare.flight, None);
+        assert_eq!(bare, ComputerConfig::default());
+        assert!(
+            !serde_json::to_string(&bare).unwrap().contains("flight"),
+            "`None` flight must never reach the wire: {}",
+            serde_json::to_string(&bare).unwrap()
+        );
+
+        // Explicit `null` is the same "actions may run".
+        let explicit_null: ComputerConfig =
+            serde_json::from_str(r#"{"flight":null}"#).unwrap();
+        assert_eq!(explicit_null.flight, None);
+
+        // `{"dry_run":true}` turns plan-only on; the accessor is the one
+        // predicate the gate reads.
+        let dry: ComputerConfig = serde_json::from_str(r#"{"flight":{"dry_run":true}}"#).unwrap();
+        let flight = dry.flight.expect("dry-run flight parses");
+        assert!(flight.is_dry_run());
+        assert_eq!(
+            serde_json::to_string(&flight).unwrap(),
+            r#"{"dry_run":true}"#
+        );
+
+        // An empty object is a configured flight with dry-run off: actions run.
+        let empty_flight: ComputerConfig =
+            serde_json::from_str(r#"{"flight":{}}"#).unwrap();
+        let flight = empty_flight.flight.expect("empty flight parses");
+        assert!(!flight.is_dry_run());
+        assert!(!ComputerFlightConfig::default().is_dry_run());
     }
 }

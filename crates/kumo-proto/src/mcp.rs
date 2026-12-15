@@ -360,22 +360,33 @@ pub const COMPUTER_TOOL_ALLOWLIST: &[&str] = &[
 /// partition. Class split: `wait_for_change`, `wait_for_window` and
 /// `list_screens` are Reading tools, `scroll_into_view` (like
 /// `batch_actions`) is an Actions tool.
+///
+/// `computer_goal_step` is an **Actions** (mutation) synthetic on purpose:
+/// it drives a multi-step goal from one model call and every step it fires
+/// is a real desktop mutation (`click`/`type_text`/...). A goal call is
+/// therefore exactly as dangerous as the clicks it expands to, so it must
+/// never take the read exemption of [`COMPUTER_SYNTHETIC_READ_TOOLS`] — the
+/// relay's takeover-holder gate has to refuse it (and ask for the approval
+/// claim) like any other acting tool. The execution body lives in the agent
+/// loop (`kumo-agent`); the middleware/relay only announce it and fail
+/// closed (see `kumo-mcp`'s dispatch arm), never forward it to the driver.
 pub const COMPUTER_SYNTHETIC_TOOLS: &[&str] = &[
     "batch_actions",
     "scroll_into_view",
     "wait_for_change",
     "wait_for_window",
     "list_screens",
+    "computer_goal_step",
 ];
 
 /// KumoBot-synthesized tools that only read (never mutate the desktop):
 /// the Reading subset of [`COMPUTER_SYNTHETIC_TOOLS`]. `wait_for_change`
 /// polls reads until a change is observed, `wait_for_window` waits for a
 /// window to appear and `list_screens` enumerates displays; the other
-/// synthetics (`batch_actions`, `scroll_into_view`) act, so they stay
-/// mutations for takeover-holder purposes. Single source for the relay
-/// holder gate (`kumo-mcp::proxy`), whose mutation class must not refuse
-/// a read while the user holds control.
+/// synthetics (`batch_actions`, `scroll_into_view`, `computer_goal_step`)
+/// act, so they stay mutations for takeover-holder purposes. Single source
+/// for the relay holder gate (`kumo-mcp::proxy`), whose mutation class must
+/// not refuse a read while the user holds control.
 pub const COMPUTER_SYNTHETIC_READ_TOOLS: &[&str] =
     &["wait_for_change", "wait_for_window", "list_screens"];
 
@@ -490,7 +501,7 @@ pub fn is_model_hidden_computer_tool(raw_tool: &str) -> bool {
 
 /// The names the model actually sees on a `computer-` server: the
 /// [`COMPUTER_TOOL_ALLOWLIST`] partition plus [`COMPUTER_SYNTHETIC_TOOLS`],
-/// minus [`MODEL_HIDDEN_COMPUTER_TOOLS`] (27 names today: 22 driver + 5
+/// minus [`MODEL_HIDDEN_COMPUTER_TOOLS`] (28 names today: 22 driver + 6
 /// synthetic).
 ///
 /// Order is stable (allowlist order, then synthetics) so tests can pin the
@@ -1733,8 +1744,8 @@ mod tests {
     }
 
     #[test]
-    fn model_visible_surface_is_the_twenty_seven_names_the_model_sees() {
-        // 39 driver tools + 5 synthetics = 44; minus the 17-name mask = 27.
+    fn model_visible_surface_is_the_twenty_eight_names_the_model_sees() {
+        // 39 driver tools + 6 synthetics = 45; minus the 17-name mask = 28.
         // Pinned name by name: shrinking the model menu is a deliberate
         // decision, so an accidental extra/missing entry must fail loudly.
         let visible = model_visible_computer_tools();
@@ -1765,15 +1776,16 @@ mod tests {
                 "kill_app",
                 "move_cursor",
                 "clipboard_write",
-                // KumoBot synthetics: all five stay visible.
+                // KumoBot synthetics: all six stay visible.
                 "batch_actions",
                 "scroll_into_view",
                 "wait_for_change",
                 "wait_for_window",
                 "list_screens",
+                "computer_goal_step",
             ]
         );
-        assert_eq!(visible.len(), 27);
+        assert_eq!(visible.len(), 28);
         // The partition is closed under the mask: every allowlisted driver
         // tool or synthetic is either visible or hidden, never neither.
         for name in COMPUTER_TOOL_ALLOWLIST
@@ -1792,7 +1804,7 @@ mod tests {
         assert_eq!(
             visible.len() + MODEL_HIDDEN_COMPUTER_TOOLS.len(),
             COMPUTER_TOOL_ALLOWLIST.len() + COMPUTER_SYNTHETIC_TOOLS.len(),
-            "44 = 27 visible + 17 hidden"
+            "45 = 28 visible + 17 hidden"
         );
         // Synthetics stay visible (batch_actions and list_screens included).
         for synthetic in COMPUTER_SYNTHETIC_TOOLS {
@@ -1923,13 +1935,14 @@ mod tests {
     fn synthetic_wait_and_scroll_tools_are_allowed_and_not_forbidden() {
         // Reading synthetic + Actions synthetic join via the synthetic
         // chain; the driver allowlist partition itself is unchanged.
-        assert_eq!(COMPUTER_SYNTHETIC_TOOLS.len(), 5);
+        assert_eq!(COMPUTER_SYNTHETIC_TOOLS.len(), 6);
         assert_eq!(COMPUTER_TOOL_ALLOWLIST.len(), 39);
         for name in [
             "wait_for_change",
             "scroll_into_view",
             "wait_for_window",
             "list_screens",
+            "computer_goal_step",
         ] {
             assert_eq!(computer_surface_forbidden_tool(name), None, "{name}");
             assert!(is_computer_synthetic_tool(name), "{name}");
@@ -1946,9 +1959,11 @@ mod tests {
         assert!(is_computer_synthetic_tool("scrollIntoView"));
         assert!(is_computer_synthetic_tool("waitForWindow"));
         assert!(is_computer_synthetic_tool("listScreens"));
+        assert!(is_computer_synthetic_tool("computerGoalStep"));
         // Read synthetics are exactly the Reading subset: `wait_for_change`,
-        // `wait_for_window` and `list_screens` read, the other two act
-        // (`scroll_into_view` like `batch_actions`).
+        // `wait_for_window` and `list_screens` read, the other three act
+        // (`scroll_into_view` like `batch_actions`, and `computer_goal_step`
+        // because the steps it fires click).
         assert_eq!(
             COMPUTER_SYNTHETIC_READ_TOOLS,
             &["wait_for_change", "wait_for_window", "list_screens"]
@@ -1959,6 +1974,10 @@ mod tests {
         assert!(is_computer_synthetic_read_tool("list_screens"));
         assert!(!is_computer_synthetic_read_tool("scroll_into_view"));
         assert!(!is_computer_synthetic_read_tool("batch_actions"));
+        assert!(
+            !is_computer_synthetic_read_tool("computer_goal_step"),
+            "a goal call expands to clicks, so it is a mutation, not a read"
+        );
         assert!(!is_computer_synthetic_read_tool("click"));
     }
 

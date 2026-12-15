@@ -1,5 +1,6 @@
 //! Unified manager for ACP CLI runners (`opencode acp`, `agy acp`) and official `copilot-sdk`.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -84,6 +85,68 @@ pub(crate) fn augment_allowlist_once(computer: &mut ComputerConfig, server_id: &
     }
 }
 
+/// The model an ACP turn falls back to when the agent refuses the requested
+/// one. `auto` is the provider's own default selection, which every verified
+/// ACP preset accepts by construction (`configure_session` sends nothing for
+/// it, so the agent keeps its session default).
+pub(crate) const MODEL_FALLBACK: &str = "auto";
+
+/// Whether `model` is a concrete selection that has something to fall back
+/// from. `auto`/`default`/blank already *are* the fallback, so their
+/// rejection must surface instead of looping back to themselves.
+fn model_can_fall_back(model: &str) -> bool {
+    let trimmed = model.trim();
+    !trimmed.is_empty()
+        && !trimmed.eq_ignore_ascii_case(MODEL_FALLBACK)
+        && !trimmed.eq_ignore_ascii_case("default")
+}
+
+/// Process-wide record of an accepted model downgrade, keyed by KumoBot bot
+/// id. A refused model costs at most one extra session per bot per process:
+/// `record` admits the first downgrade only (no retry loop), and
+/// `remembered` lets later turns go straight to the accepted fallback
+/// instead of paying the same refusal every turn. The pair is keyed on the
+/// *refused* model, so editing the bot to a different model starts a fresh
+/// decision instead of silently inheriting a stale downgrade.
+#[derive(Debug, Default)]
+struct ModelFallbackLedger {
+    accepted: StdMutex<HashMap<String, (String, String)>>,
+}
+
+impl ModelFallbackLedger {
+    /// The fallback already accepted for this bot **for this requested
+    /// model**, if any.
+    fn remembered(&self, kumo_bot_id: &str, requested: &str) -> Option<String> {
+        let requested = requested.trim();
+        let guard = self
+            .accepted
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.get(kumo_bot_id) {
+            Some((refused, fallback)) if refused.eq_ignore_ascii_case(requested) => {
+                Some(fallback.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Records the downgrade. Returns `false` when one is already on record,
+    /// which is what bounds a bot to a single downgrade per process.
+    fn record(&self, kumo_bot_id: &str, requested: &str, fallback: &str) -> bool {
+        let mut guard = self
+            .accepted
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.entry(kumo_bot_id.to_string()) {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(slot) => {
+                slot.insert((requested.trim().to_string(), fallback.to_string()));
+                true
+            }
+        }
+    }
+}
+
 /// The prompt an ACP session receives: the bot's system prompt (when set)
 /// spoofed ahead of the user request, then the priority tail. Extracted as
 /// a pure function so the tail construction is testable without a session.
@@ -128,6 +191,10 @@ pub struct ExternalAgentManager {
     /// (get → remove → add). Separate from `bot_locks`: the Copilot arm
     /// takes no bot lock, and the ACP arm must not self-deadlock.
     ensure_locks: Arc<StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
+    /// Accepted ACP model downgrades: one per bot per process (see
+    /// [`ModelFallbackLedger`]). Shared through the `Arc` so every clone of
+    /// the manager (the agent loop holds one) sees the same record.
+    model_fallbacks: Arc<ModelFallbackLedger>,
     concurrency_limit: Arc<Semaphore>,
 }
 
@@ -201,6 +268,7 @@ impl ExternalAgentManager {
             persistent_acp: Arc::new(StdMutex::new(HashMap::new())),
             bot_locks: Arc::new(StdMutex::new(HashMap::new())),
             ensure_locks: Arc::new(StdMutex::new(HashMap::new())),
+            model_fallbacks: Arc::new(ModelFallbackLedger::default()),
             concurrency_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_EXTERNAL_TURNS)),
         }
     }
@@ -534,19 +602,17 @@ impl ExternalAgentManager {
         }
     }
 
-    /// Configure model/effort on the session, then send one prompt turn.
+    /// Configure `model`/effort on the session, then send one prompt turn.
     async fn run_acp_prompt(
         &self,
         client: &AcpClient,
         session: &AcpSessionInfo,
-        bot: &BotProfile,
+        model: &str,
         effort: Option<&str>,
         effective_prompt: &str,
         tx: &mpsc::Sender<ExternalAgentEvent>,
     ) -> ExternalResult<()> {
-        let warnings = client
-            .configure_session(session, &bot.model, effort)
-            .await?;
+        let warnings = client.configure_session(session, model, effort).await?;
         for message in warnings {
             let _ = tx.send(ExternalAgentEvent::Warning { message }).await;
         }
@@ -571,6 +637,122 @@ impl ExternalAgentManager {
             let _ = tx.send(ExternalAgentEvent::Failed { error: message }).await;
         }
         Ok(())
+    }
+
+    /// [`Self::run_acp_prompt`] plus the one-shot model downgrade: an agent
+    /// that refuses the explicitly requested model must not kill the turn
+    /// (measured 2026-12-15: one refused model broke every turn of a bot).
+    ///
+    /// The refusal contract is the agent's own — it says it will not continue
+    /// on the session-default model — so the retry cannot reuse that session:
+    /// it is closed (only when the agent advertises `session/close`) and a
+    /// clean one is created on the same process before retrying on
+    /// [`MODEL_FALLBACK`]. Conversation context is not lost with it: the
+    /// agent layer replays recent history inside the prompt itself.
+    ///
+    /// Bounded by construction: a bot is downgraded at most once per process
+    /// (the ledger refuses a second record), later turns go straight to the
+    /// remembered fallback, and a rejected `auto` retry returns the original
+    /// refusal augmented with the retry failure — never a silent swallow.
+    ///
+    /// Returns the session that actually served the turn; a downgrade is
+    /// reported to the caller's event stream as
+    /// [`ExternalAgentEvent::ModelFallback`] so the user sees it.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_acp_prompt_with_model_fallback(
+        &self,
+        kumo_bot_id: &str,
+        client: &AcpClient,
+        session: &AcpSessionInfo,
+        initialize: &InitializeInfo,
+        params: &SessionNewParams,
+        model: &str,
+        effort: Option<&str>,
+        effective_prompt: &str,
+        tx: &mpsc::Sender<ExternalAgentEvent>,
+    ) -> ExternalResult<AcpSessionInfo> {
+        let requested = model.trim().to_string();
+        let remembered = self.model_fallbacks.remembered(kumo_bot_id, &requested);
+        let attempt_model = remembered
+            .clone()
+            .unwrap_or_else(|| requested.clone());
+        let rejected = match self
+            .run_acp_prompt(client, session, &attempt_model, effort, effective_prompt, tx)
+            .await
+        {
+            Ok(()) => return Ok(session.clone()),
+            Err(err @ ExternalError::ModelRejected { .. }) => err,
+            Err(err) => return Err(err),
+        };
+        // Nothing to fall back from (the request already is the fallback), or
+        // this bot was downgraded earlier in this process: surface the
+        // refusal exactly as before.
+        if remembered.is_some()
+            || !model_can_fall_back(&requested)
+            || !self
+                .model_fallbacks
+                .record(kumo_bot_id, &requested, MODEL_FALLBACK)
+        {
+            return Err(rejected);
+        }
+
+        warn!(
+            bot_id = kumo_bot_id,
+            model = %requested,
+            fallback = MODEL_FALLBACK,
+            "ACP agent rejected the requested model; retrying once on the fallback model"
+        );
+        // Say it before doing it: the user must see the downgrade even if the
+        // retry then fails.
+        let _ = tx
+            .send(ExternalAgentEvent::ModelFallback {
+                requested: requested.clone(),
+                effective: MODEL_FALLBACK.to_string(),
+            })
+            .await;
+
+        if initialize.supports_session_close() {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                client.session_close(&session.session_id),
+            )
+            .await;
+        } else {
+            debug!(
+                bot_id = kumo_bot_id,
+                session_id = %session.session_id,
+                "ACP agent advertises no session/close; retrying the model fallback on a new session without closing the refused one"
+            );
+        }
+        let fresh = match client.session_new(params).await {
+            Ok(info) => info,
+            Err(new_err) => {
+                return Err(ExternalError::ModelRejected {
+                    model: requested,
+                    detail: format!(
+                        "retry on '{MODEL_FALLBACK}' could not create a session: {new_err}"
+                    ),
+                });
+            }
+        };
+        match self
+            .run_acp_prompt(
+                client,
+                &fresh,
+                MODEL_FALLBACK,
+                effort,
+                effective_prompt,
+                tx,
+            )
+            .await
+        {
+            Ok(()) => Ok(fresh),
+            Err(retry_err) => Err(merge_model_rejection(
+                rejected,
+                MODEL_FALLBACK,
+                &retry_err,
+            )),
+        }
     }
 
     /// Cache the live client for reuse and persist its session binding.
@@ -1073,32 +1255,24 @@ impl ExternalAgentManager {
                 // Attach this turn's sender: a reused persistent client still
                 // points at the previous turn's (closed) channel.
                 client.set_event_sink(Some(tx.clone()));
-                match self
-                    .run_acp_prompt(&client, &session_info, bot, effort, &effective_prompt, &tx)
+                // One-shot model downgrade lives inside this call: a refused
+                // model retries on `auto` on a clean session instead of
+                // failing the turn (and reports it on `tx`).
+                let served_session = match self
+                    .run_acp_prompt_with_model_fallback(
+                        kumo_bot_id,
+                        &client,
+                        &session_info,
+                        &initialize_info,
+                        &params,
+                        &bot.model,
+                        effort,
+                        &effective_prompt,
+                        &tx,
+                    )
                     .await
                 {
-                    Ok(()) => {
-                        // Detach the sink so the turn's event channel closes
-                        // (the turn loop ends on channel close) while the
-                        // process stays alive. No terminate: the process and
-                        // session stay live in the cache (and in the store)
-                        // for the next turn.
-                        client.set_event_sink(None);
-                        self.persist_acp_session(
-                            kumo_bot_id,
-                            preset,
-                            &working_dir,
-                            isolated_profile,
-                            bot,
-                            &computer_sig,
-                            effort,
-                            &client,
-                            &session_info,
-                            &initialize_info,
-                        )
-                        .await;
-                        Ok(())
-                    }
+                    Ok(served) => served,
                     Err(err) => {
                         self.evict_cached_acp(kumo_bot_id);
                         if spawned_fresh {
@@ -1160,17 +1334,20 @@ impl ExternalAgentManager {
                         };
                         retry_client.set_event_sink(Some(tx.clone()));
                         match self
-                            .run_acp_prompt(
+                            .run_acp_prompt_with_model_fallback(
+                                kumo_bot_id,
                                 &retry_client,
                                 &retry_info,
-                                bot,
+                                &retry_initialize,
+                                &params,
+                                &bot.model,
                                 effort,
                                 &effective_prompt,
                                 &tx,
                             )
                             .await
                         {
-                            Ok(()) => {
+                            Ok(served) => {
                                 retry_client.set_event_sink(None);
                                 self.persist_acp_session(
                                     kumo_bot_id,
@@ -1181,24 +1358,44 @@ impl ExternalAgentManager {
                                     &computer_sig,
                                     effort,
                                     &retry_client,
-                                    &retry_info,
+                                    &served,
                                     &retry_initialize,
                                 )
                                 .await;
                                 client.set_event_sink(None);
                                 client.terminate().await;
-                                Ok(())
+                                return Ok(());
                             }
                             Err(retry_err) => {
                                 retry_client.set_event_sink(None);
                                 client.set_event_sink(None);
                                 retry_client.terminate().await;
                                 client.terminate().await;
-                                Err(retry_err)
+                                return Err(retry_err);
                             }
                         }
                     }
-                }
+                };
+                // Detach the sink so the turn's event channel closes
+                // (the turn loop ends on channel close) while the
+                // process stays alive. No terminate: the process and
+                // session stay live in the cache (and in the store)
+                // for the next turn.
+                client.set_event_sink(None);
+                self.persist_acp_session(
+                    kumo_bot_id,
+                    preset,
+                    &working_dir,
+                    isolated_profile,
+                    bot,
+                    &computer_sig,
+                    effort,
+                    &client,
+                    &served_session,
+                    &initialize_info,
+                )
+                .await;
+                Ok(())
             }
             other => Err(ExternalError::NotImplemented(format!(
                 "provider {:?} is not an external agent",
@@ -1489,6 +1686,24 @@ fn prompt_stop_failure(outcome: &PromptOutcome) -> Option<String> {
         Some(reason) => format!("ACP agent ended the turn abnormally (stopReason: {reason})"),
         None => "ACP agent ended the turn without a stopReason".to_string(),
     })
+}
+
+/// Final turn error when the `auto` retry was refused too: the original
+/// variant (and therefore the leading message an operator already knows)
+/// stays, with the retry failure appended — a second refusal is never
+/// swallowed into a generic error or a blank turn.
+fn merge_model_rejection(
+    rejected: ExternalError,
+    fallback: &str,
+    retry_err: &ExternalError,
+) -> ExternalError {
+    match rejected {
+        ExternalError::ModelRejected { model, detail } => ExternalError::ModelRejected {
+            model,
+            detail: format!("{detail}; retry on '{fallback}' failed: {retry_err}"),
+        },
+        other => other,
+    }
 }
 
 /// Store representation of a preset: the serde (snake_case) name used in
@@ -2129,6 +2344,321 @@ mod tests {
             .await
             .unwrap();
 
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn model_fallback_candidates_are_concrete_selections_only() {
+        // Anything concrete can be downgraded; the fallback itself and the
+        // provider-side defaults cannot (there is nothing below them, so their
+        // rejection must surface instead of looping).
+        for concrete in ["gemini-4-hydrogen", " opencode/free-coder:free ", "x"] {
+            assert!(model_can_fall_back(concrete), "{concrete}");
+        }
+        for passthrough in ["auto", "AUTO", " auto ", "default", "Default", "", "   "] {
+            assert!(!model_can_fall_back(passthrough), "{passthrough:?}");
+        }
+    }
+
+    #[test]
+    fn ledger_allows_one_downgrade_per_bot_and_only_for_the_refused_model() {
+        let ledger = ModelFallbackLedger::default();
+        // The first refusal is recorded, any second record for the same bot is
+        // refused — that is what bounds a bot to one downgrade per process.
+        assert!(ledger.record("bot_a", "gemini-4-hydrogen", MODEL_FALLBACK));
+        assert!(!ledger.record("bot_a", "gemini-4-hydrogen", MODEL_FALLBACK));
+        assert!(!ledger.record("bot_a", "another-model", MODEL_FALLBACK));
+
+        // Later turns go straight to the remembered fallback (as long as the
+        // profile still asks for the model that was refused).
+        assert_eq!(
+            ledger.remembered("bot_a", "gemini-4-hydrogen").as_deref(),
+            Some(MODEL_FALLBACK)
+        );
+        assert_eq!(
+            ledger
+                .remembered("bot_a", " GEMINI-4-HYDROGEN ")
+                .as_deref(),
+            Some(MODEL_FALLBACK)
+        );
+        // An edited profile is a new decision, not an inherited downgrade.
+        assert_eq!(ledger.remembered("bot_a", "another-model"), None);
+        // Another bot is unaffected.
+        assert_eq!(ledger.remembered("bot_b", "gemini-4-hydrogen"), None);
+        assert!(ledger.record("bot_b", "x", MODEL_FALLBACK));
+    }
+
+    #[test]
+    fn merged_rejection_keeps_the_original_variant_and_adds_the_retry_failure() {
+        let rejected = ExternalError::ModelRejected {
+            model: "gemini-4-hydrogen".to_string(),
+            detail: "session/set_config_option: -32001; session/set_model: -32001".to_string(),
+        };
+        let retry = ExternalError::ProcessFailed {
+            code: None,
+            message: "unknown model".to_string(),
+        };
+        let merged = merge_model_rejection(rejected, MODEL_FALLBACK, &retry);
+        assert!(
+            matches!(merged, ExternalError::ModelRejected { .. }),
+            "the refusal must stay the reported variant: {merged:?}"
+        );
+        let text = merged.to_string();
+        assert!(text.contains("gemini-4-hydrogen"), "{text}");
+        assert!(text.contains("session/set_model"), "{text}");
+        assert!(text.contains("retry on 'auto' failed"), "{text}");
+        assert!(text.contains("unknown model"), "{text}");
+    }
+
+    /// Mock ACP agent used by the model-fallback tests. Every model-selection
+    /// path is refused (`model not found`), `session/close` is advertised, and
+    /// `session/prompt` reports the call counters so a test can prove exactly
+    /// how many sessions/closes/attempts ran. `MOCK_PROMPT_MODE=reject` makes
+    /// the prompt fail too, which is the "refused twice" shape.
+    const MOCK_MODEL_FALLBACK_SCRIPT: &str = r#"
+import readline from "node:readline";
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const promptMode = process.env.MOCK_PROMPT_MODE ?? "ok";
+let news = 0;
+let closes = 0;
+let prompts = 0;
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\n");
+}
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id === undefined || !msg.method) return;
+
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: { sessionCapabilities: { close: {} } }
+      }
+    });
+  } else if (msg.method === "session/new") {
+    news += 1;
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId: `sess_${news}`,
+        availableModels: [{ modelId: "default-model", name: "Default" }]
+      }
+    });
+  } else if (msg.method === "session/set_config_option") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      error: { code: -32001, message: "model not found" }
+    });
+  } else if (msg.method === "session/set_model") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      error: { code: -32001, message: "unknown model" }
+    });
+  } else if (msg.method === "session/close") {
+    closes += 1;
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  } else if (msg.method === "session/prompt") {
+    prompts += 1;
+    const counts = `prompts=${prompts} news=${news} closes=${closes}`;
+    if (promptMode === "reject") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: { code: -32001, message: `unknown model (${counts})` }
+      });
+      return;
+    }
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: msg.params?.sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: counts }
+        }
+      }
+    });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+"#;
+
+    /// Builds the mock client and the manager over a fresh temp dir. `None`
+    /// when the host has no node (the ACP mocks are node scripts).
+    async fn spawn_model_fallback_mock(
+        test_name: &str,
+        env: BTreeMap<String, String>,
+        tx: &mpsc::Sender<ExternalAgentEvent>,
+    ) -> Option<(ExternalAgentManager, AcpClient, InitializeInfo, PathBuf)> {
+        let node_bin = kumo_provider::resolve_cli_binary("node")?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp_dir = std::env::temp_dir()
+            .join(format!("kumo_{test_name}_{}_{nanos}", std::process::id()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let script_path = temp_dir.join("mock_acp_model_fallback.mjs");
+        std::fs::write(&script_path, MOCK_MODEL_FALLBACK_SCRIPT).unwrap();
+
+        let db = Db::open_in_memory().unwrap();
+        let vault = Vault::open(temp_dir.join("vault.json"), Some("test-master-key")).unwrap();
+        let (event_tx, _event_rx) =
+            tokio::sync::broadcast::channel::<kumo_proto::EventEnvelope>(128);
+        let gate = ApprovalGate::with_broadcaster(db.clone(), event_tx);
+        let manager = ExternalAgentManager::new(vault, gate, &temp_dir, db.clone());
+
+        let args = vec![script_path.to_string_lossy().to_string()];
+        let client = AcpClient::spawn(
+            "mock-acp-model-fallback",
+            &node_bin,
+            &args,
+            Some(&temp_dir),
+            &env,
+            Some(tx.clone()),
+            None,
+            temp_dir.clone(),
+        )
+        .await
+        .unwrap();
+        let initialize = client.initialize().await.unwrap();
+        Some((manager, client, initialize, temp_dir))
+    }
+
+    #[tokio::test]
+    async fn acp_model_rejection_retries_once_on_auto_and_reports_the_fallback() {
+        let (tx, mut rx) = mpsc::channel(64);
+        let Some((manager, client, initialize, temp_dir)) =
+            spawn_model_fallback_mock("acp_model_fallback_ok", BTreeMap::new(), &tx).await
+        else {
+            return; // no node on this host: the mock cannot run
+        };
+
+        let params = SessionNewParams::new(temp_dir.clone());
+        let refused = client.session_new(&params).await.unwrap();
+        assert_eq!(refused.session_id, "sess_1");
+
+        let served = manager
+            .run_acp_prompt_with_model_fallback(
+                "bot_model_fallback",
+                &client,
+                &refused,
+                &initialize,
+                &params,
+                "gemini-4-hydrogen",
+                None,
+                "hello",
+                &tx,
+            )
+            .await
+            .expect("a refused model must not kill the turn");
+
+        // The retry ran on the clean replacement session, not on the refused one.
+        assert_eq!(served.session_id, "sess_2");
+
+        let mut chunks = String::new();
+        let mut fallback: Option<(String, String)> = None;
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+            match ev {
+                ExternalAgentEvent::OutputChunk { text, .. } => chunks.push_str(&text),
+                ExternalAgentEvent::ModelFallback {
+                    requested,
+                    effective,
+                } => fallback = Some((requested, effective)),
+                _ => {}
+            }
+        }
+        client.set_event_sink(None);
+
+        // Exactly one prompt attempt, one close, two sessions: the fallback is
+        // a single retry, never a loop.
+        assert!(
+            chunks.contains("prompts=1 news=2 closes=1"),
+            "call counters: {chunks}"
+        );
+        let (requested, effective) = fallback.expect("the downgrade must be reported to the user");
+        assert_eq!(requested, "gemini-4-hydrogen");
+        assert_eq!(effective, MODEL_FALLBACK);
+
+        client.terminate().await;
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn acp_double_rejection_surfaces_the_error_and_never_downgrades_twice() {
+        let (tx, _rx) = mpsc::channel(64);
+        let env = BTreeMap::from([("MOCK_PROMPT_MODE".to_string(), "reject".to_string())]);
+        let Some((manager, client, initialize, temp_dir)) =
+            spawn_model_fallback_mock("acp_model_fallback_reject", env, &tx).await
+        else {
+            return; // no node on this host: the mock cannot run
+        };
+
+        let params = SessionNewParams::new(temp_dir.clone());
+        let refused = client.session_new(&params).await.unwrap();
+
+        let err = manager
+            .run_acp_prompt_with_model_fallback(
+                "bot_model_fallback",
+                &client,
+                &refused,
+                &initialize,
+                &params,
+                "gemini-4-hydrogen",
+                None,
+                "hello",
+                &tx,
+            )
+            .await
+            .expect_err("a second refusal must surface, not be swallowed");
+        assert!(
+            matches!(err, ExternalError::ModelRejected { .. }),
+            "the refusal stays the reported variant: {err:?}"
+        );
+        let text = err.to_string();
+        assert!(text.contains("gemini-4-hydrogen"), "{text}");
+        assert!(text.contains("retry on 'auto' failed"), "{text}");
+        assert!(text.contains("news=2 closes=1"), "counters: {text}");
+
+        // Same bot, next turn in this process: the downgrade is not repeated
+        // (the ledger already holds it), so no extra session or close runs.
+        let second = manager
+            .run_acp_prompt_with_model_fallback(
+                "bot_model_fallback",
+                &client,
+                &refused,
+                &initialize,
+                &params,
+                "gemini-4-hydrogen",
+                None,
+                "hello",
+                &tx,
+            )
+            .await
+            .expect_err("the remembered fallback is refused too: the turn errors");
+        assert!(
+            matches!(second, ExternalError::ProcessFailed { .. }),
+            "the second turn goes straight to the remembered fallback: {second:?}"
+        );
+        let text = second.to_string();
+        assert!(
+            text.contains("news=2 closes=1"),
+            "no second downgrade may run: {text}"
+        );
+
+        client.set_event_sink(None);
+        client.terminate().await;
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

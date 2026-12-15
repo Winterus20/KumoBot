@@ -40,6 +40,18 @@ pub enum ExternalError {
     Cancelled(String),
     #[error("external process failed (exit={code:?}): {message}")]
     ProcessFailed { code: Option<i32>, message: String },
+    /// The ACP agent refused the explicitly requested model on both selection
+    /// paths (`session/set_config_option`, then `session/set_model`).
+    ///
+    /// Fatal by default: a turn must never continue on the session-default
+    /// model the user did not ask for. The manager's ACP arm recognises this
+    /// variant and retries exactly once on `auto` (see
+    /// `ExternalAgentManager::run_acp_prompt_with_model_fallback`), which is
+    /// why the refusal is typed instead of string-matched.
+    #[error(
+        "ACP agent rejected model '{model}' ({detail}); refusing to continue on the session default model"
+    )]
+    ModelRejected { model: String, detail: String },
     #[error("event stream closed")]
     ChannelClosed,
 }
@@ -129,6 +141,16 @@ pub enum ExternalAgentEvent {
     /// ignored by the agent); surfaced via the next turn's system updates.
     Warning {
         message: String,
+    },
+    /// The requested model did not exist for this provider and the turn
+    /// continued on the fallback model instead of dying.
+    ///
+    /// Distinct from [`ExternalAgentEvent::Warning`]: this carries the
+    /// selection pair the agent refused and accepted, so the agent layer can
+    /// surface one precise user-visible line rather than a free-text warning.
+    ModelFallback {
+        requested: String,
+        effective: String,
     },
     /// The provider reported which model actually produced the response.
     ///
@@ -364,6 +386,13 @@ mod tests {
                     text: "hello".into(),
                 },
                 "user_message",
+            ),
+            (
+                ExternalAgentEvent::ModelFallback {
+                    requested: "gemini-4-hydrogen".into(),
+                    effective: "auto".into(),
+                },
+                "model_fallback",
             ),
             (
                 ExternalAgentEvent::Retry {

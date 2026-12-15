@@ -386,6 +386,53 @@ impl AgentLoop {
                                 format!("<system-update>Harici ajan uyarısı: {message}</system-update>"),
                             );
                         }
+                        Some(ExternalAgentEvent::ModelFallback { requested, effective }) => {
+                            // The requested model does not exist for this provider
+                            // and the turn continued on the fallback selection
+                            // instead of dying. Both surfaces are existing ones:
+                            // the tail `<system-update>` (what the model reads
+                            // next turn) and the agent-activity channel (what the
+                            // user sees, exactly like plan/compaction).
+                            let notice = format!(
+                                "model '{requested}' bu sağlayıcıda yok; '{effective}' ile devam edildi"
+                            );
+                            tracing::warn!(
+                                bot_id = %ctx.bot_id,
+                                model = %requested,
+                                fallback = %effective,
+                                "external model fallback"
+                            );
+                            self.push_system_update(
+                                &ctx.bot_id,
+                                format!("<system-update>{notice}</system-update>"),
+                            );
+                            self.flush_thought(&ctx, &mut thought_buf, &mut tool_seq).await;
+                            tool_seq += 1;
+                            let call_id = format!("ext_tool_{tool_seq}");
+                            self.emit_persisted_event(
+                                Some(&ctx.bot_id),
+                                &EventKind::ToolCallStart {
+                                    turn_id: ctx.turn_id.clone(),
+                                    tool_call: ToolCallDto {
+                                        id: call_id.clone(),
+                                        name: "model_fallback".to_string(),
+                                        arguments: serde_json::json!({ "summary": notice.clone() }),
+                                    },
+                                },
+                            )
+                            .await;
+                            self.emit_persisted_event(
+                                Some(&ctx.bot_id),
+                                &EventKind::ToolCallResult {
+                                    turn_id: ctx.turn_id.clone(),
+                                    tool_call_id: call_id,
+                                    tool_name: "model_fallback".to_string(),
+                                    output_preview: notice,
+                                    is_error: false,
+                                },
+                            )
+                            .await;
+                        }
                         // Plan/Compaction surface through the tool-activity channel:
                         // they describe agent work in progress, like a tool call,
                         // and must not pollute the assistant transcript.

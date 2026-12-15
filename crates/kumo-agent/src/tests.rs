@@ -2284,6 +2284,122 @@ async fn unwired_and_browser_mode_refusals_precede_any_approval_prompt() {
 }
 
 #[tokio::test]
+async fn dry_run_refuses_a_mutation_without_asking_the_user() {
+    // Plan-only flight: a mutating driver call returns at the dispatch
+    // surface, before the HerŞeyiSor/Otomatik prompt — no approval row is
+    // created, the provider is never consulted, and the refusal text the
+    // model reads names the reason. Reads fall through untouched.
+    let env = AgentTestEnv::new("computer_dry_run", AgentConfig::default()).await;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    env.agent.set_external_tools(Arc::new(SurfaceExternalTools {
+        calls: calls.clone(),
+    }));
+    let control = Arc::new(kumo_security::ComputerControl::new());
+    env.agent
+        .set_computer_control(Arc::new(super::computer_gate::SharedComputerControl::new(
+            Arc::clone(&control),
+        )));
+
+    let bot = |dry_run: bool| {
+        let mut bot = env.primary_bot.clone();
+        bot.computer = ComputerConfig {
+            mode: ComputerMode::Computer,
+            permission_level: ComputerPermissionLevel::AskAll,
+            mcp_servers: vec!["computer-b1".to_string()],
+            flight: Some(kumo_proto::ComputerFlightConfig { dry_run }),
+            ..Default::default()
+        };
+        bot
+    };
+    async fn call(agent: AgentLoop, bot: BotProfile, tool: &str) -> (String, bool) {
+        let ctx = TurnContext {
+            bot_id: bot.id.clone(),
+            bot,
+            turn_id: "turn_dry_run".into(),
+            delegation_depth: 0,
+            cancel: CancelToken::default(),
+            route_switches: Arc::new(Mutex::new(0)),
+        };
+        let outcome = agent
+            .execute_single_tool(
+                &ctx,
+                &kumo_proto::ToolCallDto {
+                    id: "c1".into(),
+                    name: format!("mcp__computer-b1__{tool}"),
+                    arguments: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        (outcome.text, outcome.is_error)
+    }
+
+    // (a) The mutation is refused before any prompt: the user is never asked.
+    let (output, is_error) = call(
+        env.agent.clone(),
+        bot(true),
+        "click",
+    )
+    .await;
+    assert!(is_error, "a dry-run click is refused: {output}");
+    assert!(
+        output.contains(super::computer_gate::DRY_RUN_REFUSAL),
+        "the model reads the plan-only reason: {output}"
+    );
+    assert!(
+        env.gate.list(None).await.unwrap().is_empty(),
+        "no approval row may be created for a dry-run call"
+    );
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "the driver must never be consulted, got {:?}",
+        calls.lock().unwrap()
+    );
+
+    // (b) A read still dispatches: the plan needs the observation.
+    let (output, is_error) = call(
+        env.agent.clone(),
+        bot(true),
+        "list_windows",
+    )
+    .await;
+    assert!(
+        !is_error,
+        "a read is not refused by the flight axis: {output}"
+    );
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        ["mcp__computer-b1__list_windows".to_string()],
+        "the read reached the driver exactly once"
+    );
+    assert!(
+        env.gate.list(None).await.unwrap().is_empty(),
+        "a read asks for nothing"
+    );
+
+    // (c) dry-run off: the same mutation goes back to the ordinary path —
+    // `Open` asks nobody, so the click reaches the driver exactly as before
+    // this field existed, and the dry-run text is gone.
+    let mut open_bot = bot(false);
+    open_bot.computer.permission_level = ComputerPermissionLevel::Open;
+    calls.lock().unwrap().clear();
+    let (output, _is_error) = call(env.agent.clone(), open_bot, "click").await;
+    assert!(
+        !output.contains(super::computer_gate::DRY_RUN_REFUSAL),
+        "flight dry_run=false must not refuse: {output}"
+    );
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|name| name == "mcp__computer-b1__click"),
+        "dry-run off: the click reaches the driver as before: {:?}",
+        calls.lock().unwrap()
+    );
+}
+
+#[tokio::test]
 async fn computer_status_block_marks_unwired_control() {
     // Faz C §4/§7 durum metni: Computer modunda kontrol bağlı değilse
     // blok bunu dürüstçe söyler; Off/Browser baytları değişmez.

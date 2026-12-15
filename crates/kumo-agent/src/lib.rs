@@ -10,6 +10,8 @@ pub mod decision_drive;
 pub mod decision_shadow;
 mod delegation;
 mod external_turn;
+mod fast_intent;
+mod goal_step;
 mod mcp_surface;
 mod policy;
 mod qa_role;
@@ -117,6 +119,11 @@ pub struct AgentConfig {
     pub usage_meter: UsageMeterConfig,
     /// Probe the Copilot subscription quota (experimental API) on external turns.
     pub probe_subscription_quota: bool,
+    /// Deterministic instant commands (`fast_intent`): an exact user utterance
+    /// ("scroll down 2", "again") runs one closed tool call without a model
+    /// round-trip. On by default; off means the turn loop never parses the
+    /// text at all, so behaviour is exactly as it was before the layer existed.
+    pub fast_intent: bool,
 }
 
 impl Default for AgentConfig {
@@ -141,6 +148,7 @@ impl Default for AgentConfig {
             max_turn_wall_clock: None,
             usage_meter: UsageMeterConfig::default(),
             probe_subscription_quota: true,
+            fast_intent: true,
         }
     }
 }
@@ -277,6 +285,10 @@ pub(crate) struct AgentLoopInner {
     pub(crate) active_cancels: Arc<Mutex<HashMap<String, (String, CancelToken)>>>,
     pub(crate) active_external_turns: Arc<Mutex<HashMap<String, usize>>>,
     pub(crate) bot_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// What `again` repeats: the last scroll this bot ran, per bot id, in
+    /// memory only (never persisted, never a process-wide static). Holds a
+    /// direction and a count — no target — and ages out after a short TTL.
+    pub(crate) fast_slot: fast_intent::FastSlot,
 }
 
 /// Core agent state-machine turn loop.
