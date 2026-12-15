@@ -6,7 +6,7 @@ use super::computer_status::{build_computer_status_update, computer_mode_suffix}
 use super::reroute::rail_target_for_bot;
 use super::support::{is_computer_block, is_usage_meter_block};
 use super::usage_meter::{build_usage_meter_update, TurnUsage};
-use super::{AgentConfig, AgentError, AgentLoop, AgentLoopInner, AgentResult};
+use super::{AgentConfig, AgentError, AgentLoop, AgentLoopInner, AgentResult, InstantActionHook};
 use chrono::DateTime;
 use kumo_bots::BotManager;
 use kumo_external::ExternalAgentManager;
@@ -48,6 +48,8 @@ impl AgentLoop {
                 external_tools: RwLock::new(None),
                 computer_control: RwLock::new(None),
                 computer_lifecycle: RwLock::new(None),
+                six_clocks: RwLock::new(None),
+                on_instant_action: RwLock::new(None),
                 external_agents: RwLock::new(None),
                 custom_providers: RwLock::new(HashMap::new()),
                 system_updates: Mutex::new(HashMap::new()),
@@ -96,6 +98,37 @@ impl AgentLoop {
     fn computer_lifecycle(&self) -> Option<Arc<dyn ComputerSessionLifecycle>> {
         self.inner
             .computer_lifecycle
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Wires the six-clocks latency telemetry sink for computer-use actions.
+    pub fn set_six_clocks(&self, sink: Arc<kumo_computer::clocks::SixClocksSink>) {
+        if let Ok(mut guard) = self.inner.six_clocks.write() {
+            *guard = Some(sink);
+        }
+    }
+
+    pub(crate) fn six_clocks(&self) -> Option<Arc<kumo_computer::clocks::SixClocksSink>> {
+        self.inner
+            .six_clocks
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Wires a callback invoked after an instant command runs on an
+    /// external-provider bot, receiving `(bot_id, formatted_system_update)`.
+    pub fn set_on_instant_action(&self, hook: InstantActionHook) {
+        if let Ok(mut guard) = self.inner.on_instant_action.write() {
+            *guard = Some(hook);
+        }
+    }
+
+    pub(crate) fn on_instant_action(&self) -> Option<InstantActionHook> {
+        self.inner
+            .on_instant_action
             .read()
             .ok()
             .and_then(|guard| guard.clone())

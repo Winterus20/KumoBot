@@ -519,12 +519,14 @@ impl AgentLoop {
                                                         true,
                                                     )
                                                 } else {
+                                                    let six_clocks = self.six_clocks();
                                                     let outcome =
-                                                        super::computer_gate::execute_computer_tool_call(
+                                                        super::computer_gate::execute_computer_tool_call_with_clocks(
                                                             provider.as_ref(),
                                                             control.as_ref(),
                                                             &ctx.cancel,
                                                             &ctx.bot_id,
+                                                            Some(&ctx.turn_id),
                                                             &tc.id,
                                                             &server_id,
                                                             &raw_tool,
@@ -552,6 +554,7 @@ impl AgentLoop {
                                                             // measurement arm only: the
                                                             // gate never acts on it.
                                                             goal,
+                                                            six_clocks.as_deref(),
                                                         )
                                                         .await;
                                                     tool_images = outcome.images;

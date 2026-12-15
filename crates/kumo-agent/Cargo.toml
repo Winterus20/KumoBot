@@ -8,6 +8,7 @@ description = "Agent loop, streaming, cancellation, and tool dispatch for KumoBo
 [dependencies]
 kumo-proto = { workspace = true }
 kumo-bots = { workspace = true }
+kumo-computer = { workspace = true }
 kumo-external = { workspace = true }
 kumo-hooks = { workspace = true }
 kumo-luau = { workspace = true }
