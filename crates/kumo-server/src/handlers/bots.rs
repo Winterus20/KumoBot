@@ -45,12 +45,13 @@ pub async fn create_bot(
     // manager's handshake timeout (30 s); the HTTP response must not block on
     // it. The allowlist write happens inside the same background pass.
     spawn_browser_clone_ensure(&state, &bot);
-    // Computer/Vm warm-up (the PATCH twin in `update_bot`): a new bot —
+    // Computer warm-up (the PATCH twin in `update_bot`): a new bot —
     // in practice every new bot now, since the default mode is `Computer`
     // — gets its direct-shim registration + allowlist entry from a
-    // background pass. Idempotent and cheap; the response never blocks
+    // background pass. `Vm` stays fail-closed until a real VM supervisor
+    // is provisioned. Idempotent and cheap; the response never blocks
     // on the handshake, and a failure is only a WARN inside the pass.
-    if matches!(bot.computer.mode, ComputerMode::Computer | ComputerMode::Vm) {
+    if matches!(bot.computer.mode, ComputerMode::Computer) {
         spawn_computer_clone_ensure(&state, &bot.id);
     }
     Ok((StatusCode::CREATED, Json(bot)))
@@ -137,17 +138,15 @@ pub async fn update_bot(
         // runs as before — after the computer teardown above.
         spawn_browser_clone_ensure(&state, &updated);
     }
-    if matches!(
-        updated.computer.mode,
-        ComputerMode::Computer | ComputerMode::Vm
-    ) {
-        // Mode-switch warm-up: a bot switched into Computer/Vm (e.g. one
+    if matches!(updated.computer.mode, ComputerMode::Computer) {
+        // Mode-switch warm-up: a bot switched into Computer (e.g. one
         // created before computer mode existed) gets its direct-shim
         // registration + allowlist entry from this background pass, so
-        // the computer tools exist before any explicit `start`. Off by
-        // design the other way: `Off`/`Browser` keep the teardown above
-        // and spawn nothing here. Boot never does this (no silent
-        // auto-start); the request never blocks on the handshake.
+        // the computer tools exist before any explicit `start`. `Vm`
+        // stays fail-closed until a real VM supervisor exists; `Off` /
+        // `Browser` keep the teardown above and spawn nothing here. Boot
+        // never does this (no silent auto-start); the request never
+        // blocks on the handshake.
         spawn_computer_clone_ensure(&state, &updated.id);
     }
     Ok(Json(updated))
@@ -807,12 +806,12 @@ pub async fn sweep_computer_clones(state: AppState) -> ComputerCloneSweep {
     report
 }
 
-/// Bots the computer restart sweep must ensure: `Computer` and `Vm`
-/// only. `Off` and `Browser` never drive the direct-shim surface, so
-/// they are never targets.
+/// Bots the computer restart sweep must ensure: `Computer` only. `Vm`
+/// stays fail-closed until a VM supervisor exists, and `Off`/`Browser`
+/// never drive the direct-shim surface, so none of them are targets.
 fn computer_clone_targets(bots: &[BotProfile]) -> Vec<&BotProfile> {
     bots.iter()
-        .filter(|bot| matches!(bot.computer.mode, ComputerMode::Computer | ComputerMode::Vm))
+        .filter(|bot| matches!(bot.computer.mode, ComputerMode::Computer))
         .collect()
 }
 
@@ -2653,7 +2652,7 @@ fn main() {
     // ---------------------------------------------------------------------------
 
     #[test]
-    fn computer_sweep_targets_only_computer_and_vm() {
+    fn computer_sweep_targets_only_computer_and_skips_vm() {
         let bots = vec![
             profile_with_mode("bot_off", ComputerMode::Off),
             profile_with_mode("bot_browser", ComputerMode::Browser),
@@ -2664,7 +2663,7 @@ fn main() {
             .iter()
             .map(|bot| bot.id.as_str())
             .collect();
-        assert_eq!(ids, vec!["bot_computer", "bot_vm"]);
+        assert_eq!(ids, vec!["bot_computer"]);
     }
 
     #[test]
