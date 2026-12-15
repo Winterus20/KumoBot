@@ -2762,7 +2762,7 @@ rl.on("line", (line) => {
         let dir = std::env::temp_dir().join(format!("kumo-ext-instant-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let db = Db::open(&dir.join("test.db")).unwrap();
-        let vault = Vault::open_or_create(&dir.join("vault.json"), &dir.join("vault.key")).unwrap();
+        let vault = Vault::open(dir.join("vault.json"), Some("test-master-key")).unwrap();
         let gate = ApprovalGate::new(db.clone());
         let mgr = ExternalAgentManager::new(vault, gate, &dir, db);
 

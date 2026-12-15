@@ -436,10 +436,10 @@ async fn codex_binary_smoke_initialize_and_model_list() {
 
 #[test]
 fn codex_mcp_override_args_emits_command_and_args_and_skips_env_secrets() {
-    use std::collections::HashMap;
+    use std::collections::BTreeMap;
     use kumo_proto::McpServerConfig;
 
-    let mut env = HashMap::new();
+    let mut env = BTreeMap::new();
     env.insert("API_TOKEN".to_string(), "super-secret-token".to_string());
     let server = McpServerConfig {
         id: "computer-bot1".to_string(),
@@ -452,7 +452,6 @@ fn codex_mcp_override_args_emits_command_and_args_and_skips_env_secrets() {
         ],
         env,
         enabled: true,
-        auto_approve_read: false,
     };
 
     let args = codex_app_server_args_with_mcp(&[server]);

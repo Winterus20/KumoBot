@@ -109,8 +109,7 @@ fn fast_server(bot: &BotProfile) -> Option<String> {
 }
 
 fn fold_label(s: &str) -> String {
-    s.trim()
-        .split_whitespace()
+    s.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
@@ -429,6 +428,8 @@ impl AgentLoop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
     use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
@@ -436,16 +437,17 @@ mod tests {
     use kumo_hooks::PluginManager;
     use kumo_memory::{MemoryConfig, MemoryEngine};
     use kumo_proto::{
-        ComputerConfig, ComputerFlightConfig, ComputerFlightMode, ComputerMode,
-        ComputerPermissionLevel, ProviderKind,
+        BotRole, ComputerAppKind, ComputerConfig, ComputerFlightConfig, ComputerMode,
+        ComputerPermissionLevel, CreateBotRequest, ProviderKind, UpdateBotRequest,
     };
-    use kumo_provider::{ExternalToolCallResult, ExternalToolDef, ExternalToolProvider, ProviderError};
+    use kumo_provider::{ChatToolDef, ExternalToolProvider};
     use kumo_security::{ApprovalGate, Vault};
     use kumo_store::Db;
     use tokio::sync::broadcast;
 
     use crate::computer_gate::{
-        ActionRecord, ComputerControlPort, ComputerHolder, ElementMeta, ObservationRecord,
+        ActionRecord, Clearance, ComputerControlPort, ComputerHolder, ElementMeta,
+        ObservationRecord,
     };
     use crate::AgentConfig;
 
@@ -463,22 +465,20 @@ mod tests {
 
     #[async_trait]
     impl ExternalToolProvider for FakeTools {
-        async fn list_tools(&self) -> Result<Vec<ExternalToolDef>, ProviderError> {
-            Ok(vec![])
+        async fn list_tools(&self) -> Vec<ChatToolDef> {
+            vec![]
         }
 
         async fn call_tool(
             &self,
             name: &str,
             arguments: serde_json::Value,
-        ) -> Result<ExternalToolCallResult, ProviderError> {
-            self.calls.lock().unwrap().push((name.to_string(), arguments));
-            Ok(ExternalToolCallResult {
-                text: "ok".to_string(),
-                is_error: false,
-                structured: Some(json!({ "ok": true })),
-                images: vec![],
-            })
+        ) -> anyhow::Result<String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((name.to_string(), arguments));
+            Ok("ok".to_string())
         }
     }
 
@@ -494,7 +494,6 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ComputerControlPort for FakeControl {
         fn holder(&self, _bot_id: &str) -> ComputerHolder {
             ComputerHolder::Bot
@@ -505,9 +504,21 @@ mod tests {
         fn needs_fresh_read(&self, _bot_id: &str) -> bool {
             false
         }
+        fn parked_calls(&self, _bot_id: &str) -> u32 {
+            0
+        }
         fn park_started(&self, _bot_id: &str) {}
-        fn park_finished(&self, _bot_id: &str) {}
-        async fn wait_until_free(&self, _bot_id: &str) {}
+        fn park_ended(&self, _bot_id: &str) {}
+        fn target_app_kind(&self, _bot_id: &str) -> ComputerAppKind {
+            ComputerAppKind::Native
+        }
+        fn wait_until_free<'a>(
+            &'a self,
+            _bot_id: &'a str,
+            _admitted_epoch: u64,
+        ) -> Pin<Box<dyn Future<Output = Clearance> + Send + 'a>> {
+            Box::pin(async { Clearance::Granted { epoch: 1 } })
+        }
         fn note_observation(&self, _bot_id: &str, observation: ObservationRecord) {
             *self.obs.lock().unwrap() = Some(observation);
         }
@@ -516,36 +527,77 @@ mod tests {
         }
         fn note_action(&self, _bot_id: &str, _action: ActionRecord) {}
         fn note_driver_ok(&self, _bot_id: &str) {}
-        fn note_driver_error(&self, _bot_id: &str, _detail: String) {}
     }
 
     async fn build_test_loop(
         provider: ProviderKind,
         mode: ComputerMode,
         flight: Option<ComputerFlightConfig>,
-    ) -> (AgentLoop, BotProfile, Arc<FakeTools>) {
-        let db = Db::open_in_memory().await.unwrap();
+    ) -> (AgentLoop, BotProfile, Arc<FakeTools>, std::path::PathBuf) {
+        let db = Db::open_in_memory().unwrap();
         let dir = std::env::temp_dir().join(format!("kumo-fast-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let vault = Vault::open_in_memory().unwrap();
-        let gate = ApprovalGate::new(db.clone());
-        let plugins = PluginManager::new(dir.join("plugins"), vault.clone()).unwrap();
-        let memory = MemoryEngine::new(db.clone(), MemoryConfig::default());
-        let bot_manager = BotManager::new(db.clone());
+        let plugins_dir = dir.join("plugins");
+        let workspace = dir.join("workspace");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let vault = Vault::open(dir.join("vault.json"), Some("fast-intent-test-key")).unwrap();
         let (tx, _) = broadcast::channel(32);
+        let gate = ApprovalGate::with_broadcaster(db.clone(), tx.clone());
+        let plugins = PluginManager::new(
+            &plugins_dir,
+            db.clone(),
+            vault.clone(),
+            gate.clone(),
+            tx.clone(),
+        );
+        let memory = MemoryEngine::new(
+            db.clone(),
+            plugins.clone(),
+            tx.clone(),
+            MemoryConfig::default(),
+        );
+        let bot_manager = BotManager::new(db.clone(), tx.clone());
 
-        let mut bot = bot_manager
-            .create_bot("fast-bot", provider, "test-model", None, None)
+        let created = bot_manager
+            .create_bot(CreateBotRequest {
+                name: "fast-bot".into(),
+                role: Some(BotRole::Worker),
+                provider,
+                model: "test-model".into(),
+                base_url: None,
+                provider_config: None,
+                system_prompt: "You are fast-bot.".into(),
+                is_primary: Some(false),
+                enabled_plugins: Some(Vec::new()),
+                max_delegation_depth: Some(2),
+                appearance: None,
+                computer: Some(ComputerConfig {
+                    mode,
+                    permission_level: ComputerPermissionLevel::Open,
+                    mcp_servers: vec!["computer-win".to_string()],
+                    flight,
+                    ..ComputerConfig::default()
+                }),
+            })
             .await
             .unwrap();
-        bot.computer = ComputerConfig {
-            mode,
-            permission: ComputerPermissionLevel::Open,
-            mcp_servers: vec!["computer-win".to_string()],
-            flight,
-            ..ComputerConfig::default()
-        };
-        bot_manager.update_bot(&bot).await.unwrap();
+        let bot = bot_manager
+            .update_bot(
+                &created.id,
+                UpdateBotRequest {
+                    computer: Some(ComputerConfig {
+                        mode,
+                        permission_level: ComputerPermissionLevel::Open,
+                        mcp_servers: vec!["computer-win".to_string()],
+                        flight,
+                        ..ComputerConfig::default()
+                    }),
+                    ..UpdateBotRequest::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
 
         let agent = AgentLoop::new(
             db,
@@ -555,7 +607,7 @@ mod tests {
             memory,
             bot_manager,
             tx,
-            dir,
+            workspace,
             AgentConfig::default(),
         );
         let tools = Arc::new(FakeTools::new());
@@ -580,7 +632,7 @@ mod tests {
             ],
             ..ObservationRecord::default()
         }))));
-        (agent, bot, tools)
+        (agent, bot, tools, dir)
     }
 
     fn make_ctx(bot: BotProfile) -> TurnContext {
@@ -596,8 +648,8 @@ mod tests {
 
     #[tokio::test]
     async fn fast_step_runs_for_external_provider_and_fires_hook() {
-        let (agent, bot, tools) = build_test_loop(
-            ProviderKind::CopilotAcp,
+        let (agent, bot, tools, dir) = build_test_loop(
+            ProviderKind::CopilotSdk,
             ComputerMode::Computer,
             None,
         )
@@ -614,7 +666,11 @@ mod tests {
         let ctx = make_ctx(bot.clone());
         let step = agent.fast_step(&ctx, "scroll down 2").await.unwrap();
         match step {
-            FastStep::Acted { reply, is_error, kind } => {
+            FastStep::Acted {
+                reply,
+                is_error,
+                kind,
+            } => {
                 assert!(!is_error);
                 assert_eq!(kind, "scroll");
                 assert!(reply.contains("Scrolled down"));
@@ -626,17 +682,18 @@ mod tests {
         let hooks = captured.lock().unwrap();
         assert_eq!(hooks.len(), 1);
         assert_eq!(hooks[0].0, bot.id);
-        assert!(hooks[0].1.contains("<system-update type=\"instant_action\">"));
+        assert!(hooks[0]
+            .1
+            .contains("<system-update type=\"instant_action\">"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn fast_step_skips_on_dry_run_and_vm() {
-        let (agent_dry, bot_dry, _) = build_test_loop(
+        let (agent_dry, bot_dry, _, dir_dry) = build_test_loop(
             ProviderKind::Anthropic,
             ComputerMode::Computer,
-            Some(ComputerFlightConfig {
-                mode: ComputerFlightMode::DryRun,
-            }),
+            Some(ComputerFlightConfig { dry_run: true }),
         )
         .await;
         assert_eq!(
@@ -646,13 +703,10 @@ mod tests {
                 .unwrap(),
             FastStep::NotApplicable
         );
+        let _ = std::fs::remove_dir_all(&dir_dry);
 
-        let (agent_vm, bot_vm, _) = build_test_loop(
-            ProviderKind::Anthropic,
-            ComputerMode::Vm,
-            None,
-        )
-        .await;
+        let (agent_vm, bot_vm, _, dir_vm) =
+            build_test_loop(ProviderKind::Anthropic, ComputerMode::Vm, None).await;
         assert_eq!(
             agent_vm
                 .fast_step(&make_ctx(bot_vm), "scroll down 2")
@@ -660,6 +714,7 @@ mod tests {
                 .unwrap(),
             FastStep::NotApplicable
         );
+        let _ = std::fs::remove_dir_all(&dir_vm);
     }
 
     #[tokio::test]
@@ -693,7 +748,7 @@ mod tests {
 
     #[tokio::test]
     async fn computer_gate_writes_six_clocks_jsonl_when_sink_attached() {
-        let (agent, bot, _) =
+        let (agent, bot, _, dir) =
             build_test_loop(ProviderKind::Anthropic, ComputerMode::Computer, None).await;
         let clocks_dir =
             std::env::temp_dir().join(format!("kumo-six-clocks-test-{}", uuid::Uuid::new_v4()));
@@ -722,5 +777,6 @@ mod tests {
         assert!(entry.total_ms.is_some());
         assert!(entry.transport_ms.is_none());
         let _ = std::fs::remove_dir_all(&clocks_dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

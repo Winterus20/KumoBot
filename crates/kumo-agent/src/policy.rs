@@ -4067,7 +4067,6 @@ mod tests {
             GateReason::AutomaticUnclaimedRisk,
             GateReason::UnresolvedTarget,
             GateReason::HardClass,
-            GateReason::GoalStepDelegated,
         ];
         let tokens: Vec<&str> = reasons.iter().map(|reason| reason.token()).collect();
         let mut unique = tokens.clone();
