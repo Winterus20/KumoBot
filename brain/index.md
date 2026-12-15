@@ -52,7 +52,10 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. **Oturum başında tam m
 
 <!-- BEGIN GENERATED:research -->
 - [research/README.md](research/README.md) — araştırma standardı ve kök docs/ köprüsü; tam harita ve docs listesi orada.
-Toplam 106 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+Toplam 109 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+- [Modlar, gizlilik beyanı ve değiştirilebilir karar arka ucu - tasarım notu](research/2026-12-15-modlar-gizlilik-decider-plan.md)
+- [Akış (A) ve Anlık Komut Grameri (B): KumoBot için tasarım planı](research/2026-12-15-akis-ve-anlik-komut-plan.md)
+- [Altı saat ölçüm düzeni — bizim sayaçlara oturtma planı](research/2026-12-15-alti-saat-olcum-plan.md)
 - [Freefall (walidboulanouar/freefall) — mimari incelemesi](research/2026-12-15-freefall-mimarisi.md)
 - [Tur-tabanlı döngü vs sürekli video akışı — ölçülmüş gecikme muhasebesi (2026-12…](research/2026-12-14-turn-based-vs-streaming.md)
 - [Dexter-1 0.8B — System 1 yürütücü, ölçülmüş sonuç (2026-12-14 notu)](research/2026-12-14-dexter-1-08b.md)
@@ -60,9 +63,6 @@ Toplam 106 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En 
 - [OpenAI Skydive — mimari çıkarımı ve KumoBot decision teziyle karşılaştırma](research/2026-12-14-skydive-mimarisi.md)
 - [Üretim Ajanlarının Runtime Loop'unda Hız Nereden Geliyor?](research/2026-12-14-uretim-ajan-runtime-hiz.md)
 - [Gemini Decision 1 + KumoBot computer use uygunluğu (2026-12-14 ek not)](research/2026-12-14-gemini-decision-1-uygunluk.md)
-- [Computer use'a decision model (eylem kararı veren küçük/hızlı model veya karar …](research/2026-12-14-computer-use-decision-model-dis.md)
-- [Computer-Use Maliyet Haritası (2026-12-14, kod kanıtlı)](research/2026-12-14-computer-use-decision-model-repo.md)
-- [Ayarlar Paneli — Sağlayıcı Gömme + Panel Cilasası Planı (ONAYLANDI)](research/2026-12-14-ayarlar-paneli-plan.md)
 <!-- END GENERATED:research -->
 
 ---
