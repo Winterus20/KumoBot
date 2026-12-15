@@ -1,7 +1,6 @@
 mod approvals;
 mod bots;
 mod computer;
-mod decision;
 mod error;
 mod health;
 mod mcp;
@@ -29,7 +28,6 @@ pub use computer::{
     start_computer_session, stop_computer_session,
 };
 pub use error::ApiError;
-pub use decision::decide_next;
 pub use health::{api_not_found, get_health, list_events};
 pub use mcp::{list_mcp_servers, upsert_mcp_server};
 pub use messages::{cleanup_unbound_uploads, list_messages, send_message, upload_attachment};

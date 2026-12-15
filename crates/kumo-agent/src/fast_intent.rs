@@ -759,9 +759,7 @@ fn element_label(element: &ElementMeta) -> &str {
 /// The `computer-` server this bot drives, when it drives one.
 ///
 /// Taken from the bot's own `computer.mcp_servers` allowlist so a synthetic
-/// call can never address a server the bot was not given. Mirrors the
-/// decision layer's own rule (`decision_drive::decision_server`, private
-/// there): same two modes, same `computer-` prefix.
+/// call can never address a server the bot was not given.
 fn fast_server(bot: &BotProfile) -> Option<String> {
     if !matches!(bot.computer.mode, ComputerMode::Computer | ComputerMode::Vm) {
         return None;

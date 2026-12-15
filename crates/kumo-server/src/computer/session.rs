@@ -1225,7 +1225,7 @@ impl ComputerSessionManager {
             return (false, None, false, false);
         };
         let notify_kind = self.apply_external_stamp_target(bot_id, inner, &stamp);
-        let transitioned = if matches!(mode, ComputerMode::Computer | ComputerMode::Vm)
+        let transitioned = if matches!(mode, ComputerMode::Computer)
             && !inner.stopping
             && inner.clone_active
             && inner.driver.available
@@ -1241,7 +1241,7 @@ impl ComputerSessionManager {
         } else {
             false
         };
-        let should_spawn_overlay = matches!(mode, ComputerMode::Computer | ComputerMode::Vm)
+        let should_spawn_overlay = matches!(mode, ComputerMode::Computer)
             && !inner.stopping
             && (transitioned || inner.state == ComputerSessionState::Ready);
         (transitioned, notify_kind, true, should_spawn_overlay)
@@ -1277,7 +1277,7 @@ impl ComputerSessionManager {
         mode: ComputerMode,
         inner: &mut SessionInner,
     ) {
-        if !matches!(mode, ComputerMode::Computer | ComputerMode::Vm)
+        if !matches!(mode, ComputerMode::Computer)
             || (inner.driver.available && inner.clone_active)
             || inner.state == ComputerSessionState::Starting
             || inner.stopping
@@ -2190,7 +2190,7 @@ impl ComputerSessionManager {
                 return Err("session is stopping".to_string());
             }
             if matches!(action, ComputerTakeoverAction::Take)
-                && matches!(mode, ComputerMode::Computer | ComputerMode::Vm)
+                && matches!(mode, ComputerMode::Computer)
             {
                 Self::heal_driver_registration_in(deps, bot_id, mode, &mut inner).await;
                 if (turn_active || fresh_stamp)
@@ -2516,12 +2516,16 @@ async fn write_computer_allowlist_id_unlocked(
         .await
         .map_err(|err| format!("could not allowlist the driver server: {err}"))?
         .ok_or_else(|| "could not allowlist the driver server: bot not found".to_string())?;
-    if !matches!(bot.computer.mode, ComputerMode::Computer | ComputerMode::Vm) {
-        return Err(format!(
-            "could not allowlist the driver server: computer mode is {:?}",
-            bot.computer.mode
-        )
-        .to_ascii_lowercase());
+    if !matches!(bot.computer.mode, ComputerMode::Computer) {
+        return Err(if matches!(bot.computer.mode, ComputerMode::Vm) {
+            "VM supervisor is not provisioned yet; refusing to drive host desktop".to_string()
+        } else {
+            format!(
+                "could not allowlist the driver server: computer mode is {:?}",
+                bot.computer.mode
+            )
+            .to_ascii_lowercase()
+        });
     }
     if bot.computer.mcp_servers.iter().any(|id| id == server_id) {
         return Ok(());
@@ -2572,7 +2576,11 @@ fn validate_computer_mode(mode: ComputerMode) -> Result<(), StartFailure> {
             message: "computer mode is browser; the computer driver is not available in this mode"
                 .to_string(),
         }),
-        ComputerMode::Computer | ComputerMode::Vm => Ok(()),
+        ComputerMode::Computer => Ok(()),
+        ComputerMode::Vm => Err(StartFailure {
+            message: "VM supervisor is not provisioned yet; refusing to drive host desktop"
+                .to_string(),
+        }),
     }
 }
 
@@ -2608,7 +2616,7 @@ async fn resolve_db_home(db: &Db) -> Option<PathBuf> {
 }
 
 async fn has_pending_computer_approval(db: &Db, bot_id: &str, mode: ComputerMode) -> bool {
-    if !matches!(mode, ComputerMode::Computer | ComputerMode::Vm) {
+    if !matches!(mode, ComputerMode::Computer) {
         return false;
     }
     db.list_approvals(Some(kumo_proto::ApprovalStatus::Pending))
