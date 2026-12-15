@@ -46,3 +46,20 @@ Ek: `cargo nextest run -p kumo-mcp` 237/237; `kumo-external` 175/175 × 4 koşu.
 ## Bölme borcu (sıcak alan, bu işte refactor yapılmadı)
 
 `actions.rs` impl 1748 (1200+), `computer_gate.rs` ~2500, `turn_loop.rs`, `tests.rs` 2100+. Dal indikten sonra `batch.rs` + `actions_guards.rs` ayrımı `pub use` facade ile öneriliyor.
+
+## Ek: kullanıcı bitme tanımı → karar modeliyle SÜRÜŞ (PR #39, `943ce09`)
+
+Sahip, sistemin bitme tanımını netleştirdi: *"API key'imi girip istediğim modeli seçip computer use'u onunla drive yapabilmeliyim."* Gölge ölçüm bunun önkoşulu değildi; aynı gün sürüş motoru yazıldı.
+
+| Katman | İçerik |
+|---|---|
+| proto | `ComputerConfig.decision` → `{ enabled, model, threshold_pct, vault_key }`; `None` iken tel biçimi **bayt-bayt aynı** (`skip_serializing_if`). `threshold()` runtime clamp 0.50-0.99, `is_usable()` |
+| agent | `decision_drive.rs`: gözlem (`get_window_state` content_only) → adaylar (sert sınıf + hassas eleman **elenmiş**, ≤32) → seçim → eşik üstünde sentetik `click` **mevcut araç yolundan** (`execute_single_tool_with_goal`) → onay kapısı/sert sınıf/audit/zarf aynen. Tur başına tavan 8, ret sonrası tur için kapanır |
+| rune | Ayarlar › Bilgisayar › **Karar modeli**: switch, model, eşik slider (50-99), vault anahtar adı, API key alanı (maskeli, `POST /vault/keys`) + durum satırları |
+| kapı | İş parçacığına özel tracing abonesi kullanan **üç flaky test** (kumo-mcp ×2, kumo-agent policy) `current_thread` flavor'a alındı; `kumo-store` yapıcıları yeni alanla güncellendi |
+
+Kapı: `check.ps1` (test+clippy+drift) temiz, doctest 0, wasm32 temiz, build temiz; `kumo-agent` 505/505, `kumo-rune` 471/471, `kumo-proto` 155/155. CI (Linux): clippy + test + wasm32 yeşil.
+
+Güvenlik kanıtı: `a_confident_decision_clicks_through_the_approval_gate` (onay 1 kez, audit satırı, zarf korunuyor), `a_denied_decision_never_reaches_the_driver`, `hard_class_and_sensitive_elements_are_never_candidates`, `the_per_turn_cap_hands_the_turn_back_to_the_model`, `an_absent_arm_makes_no_extra_call_and_the_turn_is_unchanged`.
+
+Açık: Decisions API'ye **gerçek anahtarla canlı çağrı yapılmadı**; uygulama açılıp uçtan uca tur koşulmadı (anahtar kullanıcıda). `Otomatik` onay seviyesinde sentetik tıklama `risk` beyanı taşımadığı için onay ister (bilinçli); sessiz akış `Açık` seviyesinde. Kararın doğruluk oranı hâlâ ölçülmedi.
