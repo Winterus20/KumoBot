@@ -1,31 +1,20 @@
-# Plan v3: Freefall özelliklerini kendimize alma
+# Aktif Uygulama Planı: Kumo Computer Engine v2 (Kilitli)
 
-**Tarih:** 2026-12-15 · **Durum:** uygulanıyor (sahip onayı: "bunda da olan özellikleri biz de kendimize diyelim")
-**Dayanak:** [Freefall mimarisi](brain/research/2026-12-15-freefall-mimarisi.md) · [akış + anlık komut](brain/research/2026-12-15-akis-ve-anlik-komut-plan.md) · [modlar/gizlilik/decider](brain/research/2026-12-15-modlar-gizlilik-decider-plan.md) · [altı saat ölçüm](brain/research/2026-12-15-alti-saat-olcum-plan.md) · [v2](implementation_plan.md) (karar katmanı, tamamlandı)
+**Tarih:** 2026-12-15  
+**Durum:** `locked — Faz 0 uygulamasına hazır`  
+**Tam Mimari Şartname:** [2026-12-15-computer-engine-v2-plan.md](brain/research/2026-12-15-computer-engine-v2-plan.md)  
+*(Önceki Freefall yamaları v3 ve yamalı `decision_drive`/`goal_step` parçaları, iki paralel kod denetçisi + `egm-design` düşmanca mimar denetimi sonrası bu birleşik plana devredilmiştir.)*
 
-## Sıra (değer / risk)
+## Kilitli 4 Faz (Özet)
 
-| # | Paket | Ne | Proto | Risk | Neden bu sırada |
-|---|---|---|---|---|---|
-| **1** | **P-Ö ölçüm** | `computer_gate` içinde park / eylem / post-read sınırlarını `Instant` ile sar, tek debug satırı | **yok** | düşük | Bugün `tool_ms` üç şeyi tek yumakta taşıyor; sonraki her iddianın zemini |
-| **2** | **P-B anlık komut (P0)** | Model çağrısı olmadan deterministik `scroll up/down` (+`again`); aynı onay kapısı, risk beyanı **yok** | **yok** (`AgentConfig`) | düşük | En ucuz görünür hız; karar katmanının ikizi |
-| **3** | **P-C dry-run** | `ComputerConfig.flight.dry_run`: mutasyon araçları onaydan **önce** reddedilir, model planı yazar; karar kolu kapanır | **var** (additive) | orta | Ürün özelliği; Freefall'ın Dry-run karşılığı. Guide/ok-çizim bu dilimde **yok** |
-| **4** | **P-A akış yürütme** | Sağlayıcı akışında araç argümanı tamamlanınca ayrı task'ta yürüt; retry/kırılma koşulu `!any_tool_executed` | yok | **yüksek** (yetim eylem) | Freefall'ın asıl hız kolu; önce P-Ö ile ölçülmeli, sonra açılmalı |
-| **5** | **P-D gizlilik beyanı** | "Bu bilgisayardan ne çıkıyor" bölüm özeti + tek seferlik rıza (`privacy_ack_version`) | **yok** | düşük | En yüksek değer/emek; `egress_summary()` tek kaynak |
-| **6** | **P-E decider soyutlama** | `DecisionBackend` (heuristic kolu); `model` öneği yerine ayrı alan | var (küçük) | orta | Anahtar yokken çevrimdışı; **kritik risk:** sezgisel skor tek kelime eşleşmesinde 1.0 → eşiği geçer, ayrı kural şart |
+| Faz | Kapsam | Zorunlu Canlı Kapı |
+|---|---|---|
+| **Faz 0 — Temizlik, Named Pipe & Tek Kapı** | ~4.500 satır ölü/duplike kod sökümü; döngüsüz `kumo-computer` DAG; ACL+nonce korumalı Named Pipe IPC (`\\.\pipe\kumod-computer-<pid>`, 180 sn `/api` timeout dışı); `CodexAppServer` dahil ACP/Copilot tek onay + tek v22 audit pass-through; `Vm` fail-closed; overlay PID filtresi; ortak `instant` + ACP `<system-update>` enjeksiyonu; `Six Clocks` JSONL baseline. | Native + ACP (+ Codex): `scroll down` ~1 ms (`<system-update>` ACP'ye geçer), `AskAll`'da 408 yok + **tek** onay kartı + **tek** audit satırı, `list_windows` 0 overlay, baseline tablosu. |
+| **Faz 1 — 4 Semantik Araç, `browser-` Routing & Settle** | Model yüzeyinde **yalnız 4 araç** (`computer_act`/`find`/`check`/`say`, 28 eski araç gizlenir); UFO2 predicate + `Unverified` tekrar yasağı; `browser-` Playwright/CDP ortak yönlendirme; aktif-tur DXGI/WGC `ChangeGate` + akıllı settle; pure-Rust `windows-rs` `DriverPort` geçişi. | Hesap Makinesi + çok adımlı tarayıcı görevi (Native & ACP), çift UIA yürüyüşü 1'e iner, duvar saati düşüşü ölçülür. |
+| **Faz 2 — Kalibre `Decider` & Verified Replay Cache** | `LocalHeuristic` + `GeminiDecisions` (opt-in `gpt-6-luna`); **sıralı** 200 ms `step_done` pre-check (çift fatura yok); `HardClass`-önce ≤24 aday `resolve_target`; `verify-before-store` + salt-okunur UIA predicate'li **Action Replay Cache**. | Tekrarlı görevlerde Replay Cache hit (0 LLM), `decider_hits > 0`, yanlış tık 0, A/B raporu. |
+| **Faz 3 — 4 Uçuş Modu, Streaming & Rune UI / Gizlilik** | Tek toplu `kumo-proto` + `ts-rs` (`Drive` hibrit varsayılan, `Background`, `Guide` mutasyon araçsız + overlay vurgu, `DryRun`); güvenli read streaming dispatch; `bot_panel/computer.rs` bölünmesi + 3 frontend skill + `egress_summary()` + canlı header pill. | 4 uçuş modu canlı kanıtı, Rune geniş/dar PNG & `--tree` PASS, final Native/ACP Six Clocks bench. |
+| **Faz 4 — Opsiyonel (Ayrı Onay)** | `VisualGrounder` (`Dexter-1 0.8B` / `Jev Box`) + `LiveSession` (`Gemini Live` / `OpenAI Realtime`). | Canvas tıklama veya canlı sesli oturum kanıtı. |
 
-**Yapılmayacaklar (araştırma hükmü):** ham piksel koordinatı, ses/menü çubuğu/global kısayol, sürekli kare akışı, `zoom` komutu (bizim zoom ekran görüntüsü aracı), çıplak `click`, odak belirsizken `type`, planlayıcı serbest metnini eyleme çevirmek, grameri MCP olarak dış ajanlara açmak.
-
-## P-Ö ayrıntı (ilk adım)
-- park (`wait_until_free`), eylem (`call_payload`), post-read (`call_payload`) süreleri; `action_ms`, `post_read_ms`, `park_ms`, `outcome`, `driver_wiring`.
-- Çıktı: `tracing::debug!("computer action timing …")`. Proto/event/davranış değişmez.
-- Test: sahte provider ile `action_ms>0`; post-read hatasında `post_read_ms=Some` + `Unverified`.
-
-## P-B ayrıntı (P0 gramer)
-- Yalnız `scroll up/down [N]` ve `again`. `press`/tab/`type`/`open` sonraki dilim (hedef çözümü ve risk beyanı gerektiriyor).
-- Kapı: aynı `execute_single_tool_with_goal`; **risk beyanı yok** → `Otomatik` modda onay ister, `Açık` modda audit yazar.
-- Devreye giriş: `turn_loop` içinde sağlayıcı çağrısından önce, karar kancasının yanına; yalnız **kullanıcı tur metni** ayrıştırılır (model çıktısı değil).
-- Kapalıyken bayt-bayt aynı davranış.
-
-## Kabul
-Her paket: yazan ajan yalnız `-Fast`; bitince tek kapı (clippy + test + doctest + build + drift + wasm); canlı doğrulama sahip masaüstünde (A/B ölçümü bitmeden daemon'a dokunulmaz).
+## Çalışma Disiplini
+- **Dal:** `feat/computer-engine-v2` (onaylı büyük iş — `AGENTS.md`).
+- **Kural:** Subagent'lar yalnız `-Fast -Package <crate>`; faz bitiminde tek kapı (`clippy` + `nextest` + `doctest` + `build` + `drift` + `wasm32`) + **zorunlu canlı masaüstü doğrulaması**.

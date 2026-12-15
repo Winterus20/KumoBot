@@ -53,7 +53,8 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. **Oturum başında tam m
 
 <!-- BEGIN GENERATED:research -->
 - [research/README.md](research/README.md) — araştırma standardı ve kök docs/ köprüsü; tam harita ve docs listesi orada.
-Toplam 110 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+Toplam 111 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+- [Kumo Computer Engine v2 — Birleşik Mimari Planı (Kilitli SOTA Tasarım v2.1)](research/2026-12-15-computer-engine-v2-plan.md)
 - [TipTour (macOS) ↔ KumoBot bilgisayar katmanı karşılaştırması](research/2026-12-15-tiptour-karsilastirma.md)
 - [Modlar, gizlilik beyanı ve değiştirilebilir karar arka ucu - tasarım notu](research/2026-12-15-modlar-gizlilik-decider-plan.md)
 - [Akış (A) ve Anlık Komut Grameri (B): KumoBot için tasarım planı](research/2026-12-15-akis-ve-anlik-komut-plan.md)
@@ -63,7 +64,6 @@ Toplam 110 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En 
 - [Dexter-1 0.8B — System 1 yürütücü, ölçülmüş sonuç (2026-12-14 notu)](research/2026-12-14-dexter-1-08b.md)
 - [Karar katmanı örüntüleri — literatür/ürün taraması (2026-12-14)](research/2026-12-14-karar-katmani-oruntuleri.md)
 - [OpenAI Skydive — mimari çıkarımı ve KumoBot decision teziyle karşılaştırma](research/2026-12-14-skydive-mimarisi.md)
-- [Üretim Ajanlarının Runtime Loop'unda Hız Nereden Geliyor?](research/2026-12-14-uretim-ajan-runtime-hiz.md)
 <!-- END GENERATED:research -->
 
 ---
