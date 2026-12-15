@@ -510,7 +510,7 @@ mod tests {
         fn park_started(&self, _bot_id: &str) {}
         fn park_ended(&self, _bot_id: &str) {}
         fn target_app_kind(&self, _bot_id: &str) -> ComputerAppKind {
-            ComputerAppKind::Native
+            ComputerAppKind::Desktop
         }
         fn wait_until_free<'a>(
             &'a self,
