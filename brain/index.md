@@ -71,7 +71,8 @@ Toplam 111 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En 
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 220 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 221 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-15** — [2026-12-15 — Computer Engine v2 — Faz 0 (Çekirdek, Temizlik ve Named-Pipe IPC)](log/2026-12-15-computer-engine-v2-faz-0.md)
 - **2026-12-15** — [2026-12-15 — Bilgisayar katmanı: `goal_step`, anlık komutlar, güvenilirlik, ölçüm](log/2026-12-15-bilgisayar-katmani-goal-step.md)
 - **2026-12-15** — [2026-12-15 — Karar modeli A/B ölçümü (ACP bot, canlı masaüstü)](log/2026-12-15-karar-modeli-ab-olcumu.md)
 - **2026-12-15** — [2026-12-15 — Computer Use hız paketi: ölçüm, chunk, tek yürüyüş, gölge karar katmanı](log/2026-12-15-computer-use-hiz-paketi.md)
@@ -86,7 +87,6 @@ Toplam 220 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-13** — [Verifier tetiği kullanıcıya bağlandı + izinli durma noktaları netleşti](log/2026-12-13-verifier-tetigi-kullanici-onayi.md)
 - **2026-12-13** — [UI/UX ve Motion Overhaul (Dalga 1 + Dalga 2)](log/2026-12-13-ui-ux-motion-overhaul.md)
 - **2026-12-13** — [Ucuz doğrulama subagent'ta, ağır doğrulama görev sonunda tek ajanda](log/2026-12-13-ucuz-katman-subagent-agir-katman-tek-ajan.md)
-- **2026-12-13** — [Subagent doğrulaması yalnız `cargo check` — ağır kapı tek zincire taşındı](log/2026-12-13-subagent-check-only-kapisi.md)
 <!-- END GENERATED:log -->
 
 ---
