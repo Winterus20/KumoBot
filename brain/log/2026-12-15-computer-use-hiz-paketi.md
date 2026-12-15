@@ -63,3 +63,17 @@ Kapı: `check.ps1` (test+clippy+drift) temiz, doctest 0, wasm32 temiz, build tem
 Güvenlik kanıtı: `a_confident_decision_clicks_through_the_approval_gate` (onay 1 kez, audit satırı, zarf korunuyor), `a_denied_decision_never_reaches_the_driver`, `hard_class_and_sensitive_elements_are_never_candidates`, `the_per_turn_cap_hands_the_turn_back_to_the_model`, `an_absent_arm_makes_no_extra_call_and_the_turn_is_unchanged`.
 
 Açık: Decisions API'ye **gerçek anahtarla canlı çağrı yapılmadı**; uygulama açılıp uçtan uca tur koşulmadı (anahtar kullanıcıda). `Otomatik` onay seviyesinde sentetik tıklama `risk` beyanı taşımadığı için onay ister (bilinçli); sessiz akış `Açık` seviyesinde. Kararın doğruluk oranı hâlâ ölçülmedi.
+
+## Ek 2: canlı deneme ve ACP onarımı (PR #40, `2f78050`, 2026-12-15)
+
+Sahip anahtarı verdi, canlı deneme yapıldı. Tel biçimi doğrulandı: `POST /v1beta/decisions`, `noul` 0.98, `choice` 0.998 / ~450 ms. Canlı denemede **üç gerçek kusur** çıktı ve onarıldı:
+
+1. **ACP yolu kapsanmıyordu.** `is_external_provider` = `AcpExternal | CopilotSdk | CodexAppServer` → turlar `execute_external_turn`'a gidiyor; kanca yalnız HTTP-inference yolundaydı. Kullanıcının botu ACP olduğu için katman hiç devreye girmiyordu. Artık harici tur başlamadan önce çalışıyor.
+2. **Pencere çözümü:** `list_windows` çıktısı JSON değil prose (`- exe (pid 123) "başlık" [window_id: 456]`, `[off-screen]`); markdown ayrıştırıcı yazıldı.
+3. **Asıl kusur:** `classify_form_target` (yazma yolunun fail-closed kuralı) tüm ağaca uygulanınca sürücünün `is_password`'ı yalnız `Edit` satırlarında taşıması yüzünden **37/37 eleman "hassas"** sayılıp aday kümesi hep boş kalıyordu. Tıklama adaylarında sert sınıf + ad desenleri tek sinyal oldu; onay/sert sınıf/audit değişmedi.
+
+**Canlı kanıt (uçtan uca, gerçek masaüstü):** 6 karar adımı, confidence 0.99994–0.99999, 6 audit satırı (`click`/`auto_allow`/`open_mode`), 6 `decision_step_<uuid>` araç çağrısı, UIA'da hesap makinesi **777777**; 7. deneme confidence 0.2078 → eylem yok, ana modele kaldı.
+
+**Ayrıca:** antigravity artık `gemini-4-hydrogen` modelini reddediyor (`model not found`); bot `auto`'ya alındı (karar katmanından bağımsız sağlayıcı-model uyumsuzluğu).
+
+Kapı: `cargo test --workspace` **2178 geçti / 0 başarısız**, clippy+drift temiz, `decision_drive` 14/14. CI (Linux) clippy + test yeşil.
