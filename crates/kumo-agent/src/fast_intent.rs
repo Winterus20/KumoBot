@@ -437,7 +437,7 @@ mod tests {
     use kumo_hooks::PluginManager;
     use kumo_memory::{MemoryConfig, MemoryEngine};
     use kumo_proto::{
-        BotRole, ComputerAppKind, ComputerConfig, ComputerFlightConfig, ComputerMode,
+        BotRole, ComputerConfig, ComputerFlightConfig, ComputerMode,
         ComputerPermissionLevel, CreateBotRequest, ProviderKind, UpdateBotRequest,
     };
     use kumo_provider::{ChatToolDef, ExternalToolProvider};
@@ -446,7 +446,7 @@ mod tests {
     use tokio::sync::broadcast;
 
     use crate::computer_gate::{
-        ActionRecord, Clearance, ComputerControlPort, ComputerHolder, ElementMeta,
+        ActionRecord, Clearance, ComputerAppKind, ComputerControlPort, ComputerHolder, ElementMeta,
         ObservationRecord,
     };
     use crate::AgentConfig;
