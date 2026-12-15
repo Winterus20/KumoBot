@@ -957,7 +957,7 @@ mod tests {
         let relayed =
             kumo_mcp::proxy::proxy_config_for_driver(&relay_target(), &driver_candidate());
         let candidates = vec![config("alpha", true), relayed.clone()];
-        let cfg = computer(ComputerMode::Vm, &["computer-y"]);
+        let cfg = computer(ComputerMode::Computer, &["computer-y"]);
         let discovered = [summary("computer-y", &["click", "run_script"])];
         let selected = scope_mcp_configs_for_external(&cfg, &candidates, &discovered, None);
         assert_eq!(ids(&selected), vec!["alpha", "computer-y"]);
@@ -966,6 +966,11 @@ mod tests {
 
         let unverified = scope_mcp_configs_for_external(&cfg, &candidates, &[], None);
         assert_eq!(ids(&unverified), vec!["alpha"]);
+
+        // Vm mode stays fail-closed: host computer-y relay must never pass.
+        let vm_cfg = computer(ComputerMode::Vm, &["computer-y"]);
+        let vm_selected = scope_mcp_configs_for_external(&vm_cfg, &candidates, &discovered, None);
+        assert_eq!(ids(&vm_selected), vec!["alpha"]);
     }
 
     #[test]

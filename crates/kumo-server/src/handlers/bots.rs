@@ -2753,7 +2753,7 @@ fn main() {
     }
 
     #[tokio::test]
-    async fn startup_computer_sweep_registers_computer_and_vm_and_skips_off_and_browser() {
+    async fn startup_computer_sweep_registers_computer_and_skips_vm_off_and_browser() {
         let h = harness().await;
         let exe = write_fake_cua_driver(&h.root);
 
@@ -2797,26 +2797,32 @@ fn main() {
         let _driver_env = ComputerDriverBinGuard::set_to(&exe);
         let report = sweep_computer_clones(h.state.clone()).await;
 
-        assert_eq!(report.targeted, 2);
-        assert_eq!(report.ensured, 2);
+        assert_eq!(report.targeted, 1);
+        assert_eq!(report.ensured, 1);
         assert_eq!(report.failed, 0);
 
-        for bot in [&computer_bot, &vm_bot] {
-            let server_id = computer_server_id(&bot.id);
-            let stored = h.state.bot_manager.get_bot(&bot.id).await.unwrap().unwrap();
+        {
+            let server_id = computer_server_id(&computer_bot.id);
+            let stored = h
+                .state
+                .bot_manager
+                .get_bot(&computer_bot.id)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(
                 stored.computer.mcp_servers,
                 vec![server_id.clone()],
                 "boot sweep must allowlist the computer clone for {}",
-                bot.id
+                computer_bot.id
             );
             assert!(h.state.mcp_manager.get_server(&server_id).await.is_some());
             // Registration only: no session was claimed or started.
-            assert!(!h.state.agent_loop.is_turn_active(&bot.id));
+            assert!(!h.state.agent_loop.is_turn_active(&computer_bot.id));
             h.state.mcp_manager.remove_server(&server_id).await;
         }
 
-        for bot in [&browser_bot, &off_bot] {
+        for bot in [&vm_bot, &browser_bot, &off_bot] {
             let server_id = computer_server_id(&bot.id);
             let stored = h.state.bot_manager.get_bot(&bot.id).await.unwrap().unwrap();
             assert!(

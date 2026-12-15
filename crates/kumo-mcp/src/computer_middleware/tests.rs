@@ -112,6 +112,7 @@ fn edge_window_state_payload(raw_rev: u64, snapshot_id: &str) -> Value {
                     "role": "Button",
                     "label": "Visible Post",
                     "in_web_content": true,
+                    "is_password": false,
                     "parent_index": 97,
                     "frame": { "x": 400, "y": 300, "w": 120, "h": 40 }
                 },

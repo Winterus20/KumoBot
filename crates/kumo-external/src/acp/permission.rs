@@ -477,7 +477,7 @@ fn is_computer_surface_permission(tool_call: &Value, title: &str, policy_tool: &
     {
         return true;
     }
-    if candidate_is_computer_surface(title) {
+    if candidate_is_computer_surface(title) || title_has_mcp_bare_computer_tool(title) {
         return true;
     }
     for key in ["rawInput", "raw_input", "content"] {
@@ -545,6 +545,30 @@ fn candidate_is_computer_surface(candidate: &str) -> bool {
         // whole token or as any `__`-separated segment, so a bare name
         // riding a general server prefix still counts.
         lower.split("__").any(bare_surface_tool_prefix)
+    })
+}
+
+/// Bare driver tool name embedded in an adapter `title`, matched strictly so
+/// English prose verbs (`"Click the save button"`, `"Navigate to..."`) never
+/// trigger false positives while `"MCP Tool get_window_state"` / `"MCP Tool click"`
+/// still route to the computer-surface isolation rules.
+fn title_has_mcp_bare_computer_tool(title: &str) -> bool {
+    let is_mcp_tool_title = title.to_ascii_lowercase().starts_with("mcp tool ");
+    title.split_whitespace().any(|token| {
+        let token = token.trim_matches(|c: char| {
+            !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+        });
+        if token.is_empty() {
+            return false;
+        }
+        let lower = token.to_ascii_lowercase();
+        if !is_mcp_tool_title && !lower.contains('_') {
+            return false;
+        }
+        COMPUTER_TOOL_ALLOWLIST
+            .iter()
+            .chain(COMPUTER_SYNTHETIC_TOOLS.iter())
+            .any(|tool| *tool == lower)
     })
 }
 
@@ -1003,7 +1027,7 @@ mod tests {
     }
 
     #[test]
-    fn computer_surface_detection_covers_bare_names_case_and_title_verbs() {
+    fn computer_surface_detection_covers_bare_names_case_and_ignores_prose_verbs() {
         // Bare `browser_*` / `computer_*` names in name-shaped fields.
         for (call, title, policy) in [
             (json!({ "name": "browser_navigate" }), "Go", "other"),
@@ -1034,7 +1058,8 @@ mod tests {
             "Go",
             "other"
         ));
-        // Human title verbs alone (no name identity anywhere).
+        // Prose title verbs alone (no surface/tool identity) must NOT
+        // trigger false-positive computer-surface approvals (MAJOR-4).
         for title in [
             "Navigate to the settings page",
             "Click the save button",
@@ -1046,8 +1071,8 @@ mod tests {
             "Scrolling down the page",
         ] {
             assert!(
-                is_computer_surface_permission(&json!({}), title, "other"),
-                "title verb must count: {title}"
+                !is_computer_surface_permission(&json!({}), title, "other"),
+                "prose title verb must not match computer surface: {title}"
             );
         }
         // Identities hidden in rawInput / content leaves.
