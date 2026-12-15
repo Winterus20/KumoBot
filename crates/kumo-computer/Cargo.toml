@@ -9,6 +9,9 @@ description = "Computer-use VM supervisor surface for KumoBot (Phase D)"
 kumo-proto = { workspace = true }
 async-trait = { workspace = true }
 thiserror = { workspace = true }
-
-[dev-dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
 tokio = { workspace = true }
+chrono = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }

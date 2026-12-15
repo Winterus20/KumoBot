@@ -8,6 +8,11 @@
 //! with an honest error — a silent success would let a session believe a
 //! VM exists when none does.
 
+pub mod clocks;
+pub mod engine;
+pub mod instant;
+pub mod ipc;
+pub mod overlay_filter;
 pub mod supervisor;
 
 pub use kumo_proto::{VmPlacement, VmPower};
