@@ -59,7 +59,7 @@ mod tick;
 mod types;
 
 pub use header::{PickerRow, PickerStateKind};
-pub use computer::{DecisionKeyState, COMPUTER_AUDIT_LIMIT};
+pub use computer::COMPUTER_AUDIT_LIMIT;
 pub use helpers::{
     avatar_done_pulse, day_label, fold_tr, human_model_label, human_model_name,
     model_capability_label, model_capability_suffix, model_context_label, model_context_suffix,

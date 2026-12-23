@@ -6,7 +6,6 @@ use std::time::Duration;
 mod anthropic;
 pub mod auth_probe;
 pub mod catalog;
-pub mod decisions;
 pub mod install;
 pub mod login;
 #[cfg(feature = "test-util")]
@@ -25,11 +24,6 @@ pub use catalog::{
     vault_candidates_for_openai_base, vault_candidates_for_provider, vault_key_for_openai_base,
     DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_OPENAI_BASE_URL, TOKENHARBOR_ANTHROPIC_BASE_URL,
     TOKENHARBOR_OPENAI_BASE_URL,
-};
-pub use decisions::{
-    build_decisions_request_body, DecisionAnswer, DecisionClient, DecisionError, DecisionQuestion,
-    DecisionResponse, DECISIONS_ENDPOINT, DEFAULT_DECISION_MODEL, DEFAULT_DECISION_TIMEOUT,
-    MAX_CHOICE_OPTIONS,
 };
 pub use install::{InstallJobError, InstallJobSnapshot, ProviderInstallManager};
 pub use login::{login_rail_allowed, setup_step_after_install, ProviderLoginManager};

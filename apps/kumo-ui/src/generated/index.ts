@@ -16,7 +16,6 @@ export type { ComputerAppKind } from "./ComputerAppKind";
 export type { ComputerConfig } from "./ComputerConfig";
 export type { ComputerControlHolder } from "./ComputerControlHolder";
 export type { ComputerControlOutcome } from "./ComputerControlOutcome";
-export type { ComputerDecisionConfig } from "./ComputerDecisionConfig";
 export type { ComputerDriverSource } from "./ComputerDriverSource";
 export type { ComputerDriverStatus } from "./ComputerDriverStatus";
 export type { ComputerDriverUnavailableReason } from "./ComputerDriverUnavailableReason";

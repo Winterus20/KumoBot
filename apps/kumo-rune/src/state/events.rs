@@ -555,35 +555,18 @@ impl AppState {
                 }
             }
             ClientEvent::VaultKeySaved(result) => {
-                // Match against the active bot's decision vault_key so a
-                // concurrent Settings > Vault save (or an echo for another
-                // key) never prematurely clears `decision_key_saving` or
-                // wipes `decision_api_key_edit`.
                 match result {
                     Ok(entry) => {
-                        let expected_decision_key = self.decision_config_draft().vault_key;
-                        let matches_decision_key = self.bot_edit.decision_key_saving
-                            && entry.key_name == expected_decision_key.trim();
-                        if matches_decision_key {
-                            self.bot_edit.decision_key_saving = false;
-                            self.bot_edit.decision_api_key_edit.replace_text("");
-                            self.bot_edit.decision_error = None;
-                        } else {
-                            self.vault_saving = false;
-                            self.vault_error = None;
-                            clear_edit(&mut self.vault_secret_edit);
-                            self.vault_saved_note =
-                                Some(format!("Kaydedildi: {}", entry.key_name));
-                        }
+                        self.vault_saving = false;
+                        self.vault_error = None;
+                        clear_edit(&mut self.vault_secret_edit);
+                        self.vault_saved_note =
+                            Some(format!("Kaydedildi: {}", entry.key_name));
                     }
                     Err(e) => {
-                        if std::mem::take(&mut self.bot_edit.decision_key_saving) {
-                            self.bot_edit.decision_error = Some(e);
-                        } else {
-                            self.vault_saving = false;
-                            self.vault_saved_note = None;
-                            self.vault_error = Some(e);
-                        }
+                        self.vault_saving = false;
+                        self.vault_saved_note = None;
+                        self.vault_error = Some(e);
                     }
                 }
             }
@@ -714,10 +697,6 @@ impl AppState {
                     if let Some(prev) = self.bot_edit.computer_rollback.take() {
                         self.bot_edit.computer = prev;
                     }
-                    // The decision block's bound text drafts follow the
-                    // rolled-back draft: the rejected id must stop looking
-                    // saved under the switch that refused it.
-                    self.sync_decision_edits();
                 }
                 if key == "appearance" {
                     self.appearance_error = Some(message.clone());
@@ -1250,51 +1229,5 @@ mod usage_and_uninstall_tests {
             s.provider_models.contains_key("acp_opencode"),
             "an install keeps the model cache"
         );
-    }
-
-    #[test]
-    fn vault_key_saved_for_another_key_does_not_clear_decision_key_saving() {
-        let mut s = AppState::new();
-        s.load_demo();
-        s.bot_edit.decision_key_saving = true;
-        s.bot_edit.decision_api_key_edit.replace_text("AIzaSy-unsaved");
-        s.vault_saving = true;
-
-        // A concurrent Settings > Vault save for a different key lands first.
-        s.apply_client_event(ClientEvent::VaultKeySaved(Ok(
-            kumo_proto::VaultKeyEntry {
-                key_name: "anthropic_api_key".to_string(),
-                provider_hint: None,
-                masked_preview: "sk-••••9999".to_string(),
-                updated_at: "2026-12-23T18:00:00Z".to_string(),
-            },
-        )));
-
-        assert!(
-            s.bot_edit.decision_key_saving,
-            "an unrelated VaultKeySaved must keep decision_key_saving in flight"
-        );
-        assert_eq!(
-            s.bot_edit.decision_api_key_edit.text, "AIzaSy-unsaved",
-            "an unrelated VaultKeySaved must not wipe the decision API key draft"
-        );
-        assert!(!s.vault_saving, "Settings vault flight cleared");
-        assert_eq!(
-            s.vault_saved_note.as_deref(),
-            Some("Kaydedildi: anthropic_api_key")
-        );
-
-        // Now the matching decision key save lands and clears only the decision state.
-        s.apply_client_event(ClientEvent::VaultKeySaved(Ok(
-            kumo_proto::VaultKeyEntry {
-                key_name: kumo_proto::ComputerDecisionConfig::default().vault_key,
-                provider_hint: None,
-                masked_preview: "AIza••••7c1f".to_string(),
-                updated_at: "2026-12-23T18:00:01Z".to_string(),
-            },
-        )));
-        assert!(!s.bot_edit.decision_key_saving);
-        assert_eq!(s.bot_edit.decision_api_key_edit.text, "");
-        assert!(s.bot_edit.decision_error.is_none());
     }
 }

@@ -49,8 +49,6 @@ impl AgentLoop {
                 computer_control: RwLock::new(None),
                 computer_lifecycle: RwLock::new(None),
                 six_clocks: RwLock::new(None),
-                decider: RwLock::new(None),
-                deciders: RwLock::new(HashMap::new()),
                 on_instant_action: RwLock::new(None),
                 external_agents: RwLock::new(None),
                 custom_providers: RwLock::new(HashMap::new()),
@@ -118,72 +116,6 @@ impl AgentLoop {
             .read()
             .ok()
             .and_then(|guard| guard.clone())
-    }
-
-    /// Wires the cheap closed-set decision backend the engine may consult
-    /// (the sequential `step_done` pre-check). `None` — the default — means
-    /// every such question falls back to the main model, exactly as before
-    /// this layer existed.
-    ///
-    /// A backend is a *convenience*, never an authority: it only answers
-    /// narrow yes/no or single-select questions the loop already knows how to
-    /// consume, and any failure (unavailable, timeout, below threshold)
-    /// hands the decision back to the planner.
-    pub fn set_decider(&self, decider: Option<Arc<dyn kumo_computer::decider::DeciderBackend>>) {
-        if let Ok(mut guard) = self.inner.decider.write() {
-            *guard = decider;
-        }
-    }
-
-    pub(crate) fn decider(&self) -> Option<Arc<dyn kumo_computer::decider::DeciderBackend>> {
-        self.inner
-            .decider
-            .read()
-            .ok()
-            .and_then(|guard| guard.clone())
-    }
-
-    /// Wires a per-bot closed-set decision backend, overriding the default
-    /// global slot for `bot_id`. Passing `None` clears the bot-specific
-    /// override so [`Self::decider_for_bot`] falls back to the global slot or
-    /// [`kumo_computer::decider::LocalHeuristic`].
-    pub fn set_decider_for_bot(
-        &self,
-        bot_id: &str,
-        backend: Option<Arc<dyn kumo_computer::decider::DeciderBackend>>,
-    ) {
-        if let Ok(mut guard) = self.inner.deciders.write() {
-            match backend {
-                Some(backend) => {
-                    guard.insert(bot_id.to_string(), backend);
-                }
-                None => {
-                    guard.remove(bot_id);
-                }
-            }
-        }
-    }
-
-    /// Resolves the active decision backend for `bot_id`: checks the per-bot
-    /// map first, then the default global slot (`set_decider`), and finally
-    /// falls back to [`kumo_computer::decider::LocalHeuristic`].
-    pub fn decider_for_bot(
-        &self,
-        bot_id: &str,
-    ) -> Arc<dyn kumo_computer::decider::DeciderBackend> {
-        if let Some(backend) = self
-            .inner
-            .deciders
-            .read()
-            .ok()
-            .and_then(|guard| guard.get(bot_id).cloned())
-        {
-            return backend;
-        }
-        if let Some(backend) = self.decider() {
-            return backend;
-        }
-        Arc::new(kumo_computer::decider::LocalHeuristic)
     }
 
     /// Wires a callback invoked after an instant command runs on an

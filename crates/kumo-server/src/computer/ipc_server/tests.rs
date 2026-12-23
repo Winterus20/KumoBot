@@ -175,7 +175,7 @@ fn flight(mode: ComputerFlightMode) -> ComputerFlightConfig {
 #[test]
 fn a_drive_computer_surface_advertises_the_four_semantic_tools() {
     let drive = flight(ComputerFlightMode::Drive);
-    let tools = model_surface_tools("computer-test", computer_summary(), Some(&drive));
+    let tools = model_surface_tools("computer-test", Some(computer_summary()), Some(&drive));
     assert_eq!(
         names(&tools),
         semantic_names(),
@@ -183,7 +183,7 @@ fn a_drive_computer_surface_advertises_the_four_semantic_tools() {
     );
 
     // Same verdict with no flight config at all (the legacy default is Drive).
-    let tools = model_surface_tools("computer-test", computer_summary(), None);
+    let tools = model_surface_tools("computer-test", Some(computer_summary()), None);
     assert_eq!(names(&tools), semantic_names());
 
     // Driver names and middleware synthetics stay off the model surface.
@@ -196,7 +196,7 @@ fn a_drive_computer_surface_advertises_the_four_semantic_tools() {
 #[test]
 fn a_guide_surface_hides_exactly_computer_act() {
     let guide = flight(ComputerFlightMode::Guide);
-    let tools = model_surface_tools("computer-test", computer_summary(), Some(&guide));
+    let tools = model_surface_tools("computer-test", Some(computer_summary()), Some(&guide));
     assert_eq!(
         names(&tools),
         vec![
@@ -211,13 +211,35 @@ fn a_guide_surface_hides_exactly_computer_act() {
 }
 
 #[test]
+fn missing_driver_summary_still_advertises_semantic_tools() {
+    let drive = flight(ComputerFlightMode::Drive);
+    let tools = model_surface_tools("computer-test", None, Some(&drive));
+    assert_eq!(
+        names(&tools),
+        semantic_names(),
+        "an unregistered or idle-evicted driver must not produce an empty tool surface"
+    );
+
+    let guide = flight(ComputerFlightMode::Guide);
+    let guide_tools = model_surface_tools("computer-test", None, Some(&guide));
+    assert_eq!(
+        names(&guide_tools),
+        vec![
+            "computer_find".to_string(),
+            "computer_check".to_string(),
+            "computer_say".to_string(),
+        ],
+    );
+}
+
+#[test]
 fn dry_run_and_background_keep_all_four_advertised() {
     for mode in [
         ComputerFlightMode::DryRun,
         ComputerFlightMode::Background,
     ] {
         let config = flight(mode);
-        let tools = model_surface_tools("computer-test", computer_summary(), Some(&config));
+        let tools = model_surface_tools("computer-test", Some(computer_summary()), Some(&config));
         assert_eq!(
             names(&tools),
             semantic_names(),
@@ -268,12 +290,17 @@ async fn vm_and_off_modes_never_advertise_a_surface() {
         "Off advertises nothing"
     );
 
-    // Computer mode with no registered driver: an empty list, never invented.
+    // Computer mode with no registered driver yet still advertises the four
+    // semantic tools so ACP clients (e.g. antigravity-cli) do not cache an
+    // empty schema directory for the entire session.
     let computer = harness("empty", ComputerMode::Computer, None).await;
-    assert_eq!(
-        computer.handler.list_tools(&computer.bot_id).await.unwrap(),
-        json!([])
-    );
+    let computer_tools = computer
+        .handler
+        .list_tools(&computer.bot_id)
+        .await
+        .unwrap();
+    let computer_names = names(computer_tools.as_array().expect("tools array"));
+    assert_eq!(computer_names, semantic_names());
 }
 
 #[tokio::test]

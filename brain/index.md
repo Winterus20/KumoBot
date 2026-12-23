@@ -53,7 +53,8 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. **Oturum başında tam m
 
 <!-- BEGIN GENERATED:research -->
 - [research/README.md](research/README.md) — araştırma standardı ve kök docs/ köprüsü; tam harita ve docs listesi orada.
-Toplam 112 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+Toplam 113 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+- [Decision Model Yeniden Tasarım ve Uygulama Planı (v2 — Kilitli Mimari)](research/2026-12-23-decision-model-yeniden-tasarim-plani.md)
 - [Computer Engine v2 — Faz 1–3 Uygulama Planı (kod haritalı, kilitli plan v2.1'e …](research/2026-12-15-computer-engine-v2-faz1-3-uygulama-plani.md)
 - [Kumo Computer Engine v2 — Birleşik Mimari Planı (Kilitli SOTA Tasarım v2.1)](research/2026-12-15-computer-engine-v2-plan.md)
 - [TipTour (macOS) ↔ KumoBot bilgisayar katmanı karşılaştırması](research/2026-12-15-tiptour-karsilastirma.md)
@@ -63,7 +64,6 @@ Toplam 112 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En 
 - [Freefall (walidboulanouar/freefall) — mimari incelemesi](research/2026-12-15-freefall-mimarisi.md)
 - [Tur-tabanlı döngü vs sürekli video akışı — ölçülmüş gecikme muhasebesi (2026-12…](research/2026-12-14-turn-based-vs-streaming.md)
 - [Dexter-1 0.8B — System 1 yürütücü, ölçülmüş sonuç (2026-12-14 notu)](research/2026-12-14-dexter-1-08b.md)
-- [Karar katmanı örüntüleri — literatür/ürün taraması (2026-12-14)](research/2026-12-14-karar-katmani-oruntuleri.md)
 <!-- END GENERATED:research -->
 
 ---
@@ -71,7 +71,8 @@ Toplam 112 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En 
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 223 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 224 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-23** — [2026-12-23 — Decision Katmanı Tamamen Kaldırıldı](log/2026-12-23-decision-katmani-kaldirildi.md)
 - **2026-12-23** — [2026-12-23 — Computer Use Denetim ve Düzeltme Dalgası](log/2026-12-23-computer-use-audit-fixes.md)
 - **2026-12-16** — [2026-12-16 — Computer Engine v2 — Faz 1, 2, 3 (kilitli plan v2.1 uygulaması)](log/2026-12-16-computer-engine-v2-faz-1-3.md)
 - **2026-12-15** — [2026-12-15 — Computer Engine v2 — Faz 0 (Çekirdek, Temizlik ve Named-Pipe IPC)](log/2026-12-15-computer-engine-v2-faz-0.md)
@@ -86,7 +87,6 @@ Toplam 223 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-14** — [MCP Klon Tembel Başlatma + Boşta Uyutma (2026-12-14)](log/2026-12-14-mcp-klon-tembel-uyutma.md)
 - **2026-12-14** — [2026-12-14 — KumoBot Uygulama İkonu (`E3 — Silk Hammock`) ve Native Rune Entegrasyonu](log/2026-12-14-uygulama-ikonu.md)
 - **2026-12-14** — [2026-12-14 — Computer Use: onay üçlüsü, araç sadeleştirme, hız ve etiket](log/2026-12-14-computer-use-onay-uclu-hiz-etiket.md)
-- **2026-12-13** — [Verifier tetiği kullanıcıya bağlandı + izinli durma noktaları netleşti](log/2026-12-13-verifier-tetigi-kullanici-onayi.md)
 <!-- END GENERATED:log -->
 
 ---

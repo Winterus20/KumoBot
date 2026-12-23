@@ -165,7 +165,6 @@ mod tests {
         assert_eq!(after.permission_level, before.permission_level);
         assert_eq!(after.approval_timeout_secs, before.approval_timeout_secs);
         assert_eq!(after.mcp_servers, before.mcp_servers);
-        assert_eq!(after.decision, before.decision);
         assert!(after.flight.is_some_and(|f| f.is_guide()));
         // The commit travels on the computer field, and the rollback
         // snapshot holds the pre-commit value.

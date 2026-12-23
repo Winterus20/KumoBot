@@ -288,12 +288,12 @@ fn model_tool_visible(
 /// instead of something only a live driver could prove.
 fn model_surface_tools(
     server_id: &str,
-    summary: McpServerSummary,
+    summary: Option<McpServerSummary>,
     flight: Option<&ComputerFlightConfig>,
 ) -> Vec<Value> {
     let mut raw_tools: Vec<Value> = summary
-        .tools
         .into_iter()
+        .flat_map(|s| s.tools)
         .filter(|tool| model_tool_visible(server_id, &tool.name, flight))
         .map(|tool| {
             json!({
@@ -304,9 +304,15 @@ fn model_surface_tools(
         })
         .collect();
 
-    let mut response = json!({ "tools": raw_tools });
+    // `augment_tools_list_response` expects the JSON-RPC shape `{ "result": { "tools": [...] } }`;
+    // passing a bare `{ "tools": [...] }` made it return early and drop all four semantic tools.
+    let mut response = json!({ "result": { "tools": raw_tools } });
     augment_tools_list_response(&mut response, server_id);
-    if let Some(arr) = response.get_mut("tools").and_then(Value::as_array_mut) {
+    if let Some(arr) = response
+        .get_mut("result")
+        .and_then(|r| r.get_mut("tools"))
+        .and_then(Value::as_array_mut)
+    {
         arr.retain(|tool| {
             tool.get("name")
                 .and_then(Value::as_str)
@@ -469,9 +475,18 @@ impl ComputerEngineHandler for DaemonComputerEngineHandler {
         }
 
         let server_id = computer_server_id(bot_id);
-        let Some(summary) = self.mcp.get_server(&server_id).await else {
-            return Ok(json!([]));
-        };
+        // Even when the driver MCP clone is not yet connected or was idle-evicted,
+        // `ComputerMode::Computer` must still advertise the semantic tool surface
+        // instead of returning `[]` — otherwise ACP clients (e.g. antigravity-cli)
+        // cache an empty tool directory (`0` schema files) for the whole session.
+        let summary = self.mcp.get_server(&server_id).await;
+        if summary.is_none() {
+            tracing::debug!(
+                bot_id = %bot_id,
+                server_id = %server_id,
+                "computer driver clone not registered yet; advertising semantic tool surface"
+            );
+        }
 
         Ok(Value::Array(model_surface_tools(
             &server_id,

@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::control::apply_route_overlay;
 use super::fast_intent::FastStep;
@@ -12,8 +12,7 @@ use super::support::{estimate_tokens, journal_step_index, tool_batch_signature, 
 use super::usage_meter::{MeterSource, TurnUsage};
 use super::{AgentError, AgentLoop, AgentResult, InterruptCause, TurnContext};
 use kumo_proto::{
-    frame_fingerprint, is_computer_semantic_mutation_tool, mcp_tool_segment_from_tool_name,
-    EventKind, HookDecision, HookPoint, MessageRole, ToolCallDto, TurnUsageDto,
+    frame_fingerprint, EventKind, HookDecision, HookPoint, MessageRole, ToolCallDto, TurnUsageDto,
 };
 use kumo_provider::{
     estimate_cost, is_external_provider, resolve_context_window, ChatMessage, ProviderRequest,
@@ -370,30 +369,6 @@ fn restore_hook_images(messages: &mut [ChatMessage], table: &HashMap<String, Too
     }
 }
 
-/// Hard budget for the sequential `step_done` pre-check.
-///
-/// It runs between a mutating batch and the next planner call, so it is pure
-/// added latency when it is slow: 200 ms is the ceiling after which the
-/// answer is treated as "not done" and the planner starts. The pre-check and
-/// the planner never overlap, so the prompt prefill is charged once.
-const STEP_DONE_BUDGET: Duration = Duration::from_millis(200);
-
-/// Character budget for the goal text handed to the pre-check.
-///
-/// The goal is one datum for a cheap closed-set decision, not a second
-/// prompt: a pasted log or a long spec would inflate the request without
-/// making the question easier. The cut is plain (no ellipsis marker), and
-/// the text itself is never logged — callers may report its length only.
-const STEP_DONE_GOAL_CHARS: usize = 400;
-
-/// Character budget for the screen digest the pre-check sees.
-const STEP_DONE_SCREEN_CHARS: usize = 1200;
-
-/// The one question the pre-check asks.
-const STEP_DONE_INSTRUCTIONS: &str =
-    "Has the user's goal been reached? Answer yes only when the screen state below proves \
-     it; answer no when anything the goal needs is still missing.";
-
 /// The reading tools a batch may run before its mutations.
 ///
 /// A closed list on purpose: builtin readers plus the computer-surface read
@@ -411,39 +386,6 @@ fn is_read_only_tool(tool_call: &ToolCallDto) -> bool {
             "fs_read" | "fs_glob" | "fs_grep" | "recall_history"
         ),
     }
-}
-
-/// Whether this call is the one mutating semantic tool (`computer_act`).
-fn is_semantic_mutation(tool_call: &ToolCallDto) -> bool {
-    mcp_tool_segment_from_tool_name(&tool_call.name)
-        .is_some_and(is_computer_semantic_mutation_tool)
-}
-
-/// A text digest of one observation for the `step_done` pre-check: element
-/// roles and names only.
-///
-/// Values never enter it — a field's value can be a secret as easily as a
-/// label — and the digest is bounded, so a deep tree cannot turn the cheap
-/// question into a second prompt.
-fn observation_digest(observation: &super::computer_gate::ObservationRecord) -> String {
-    let mut out = String::new();
-    if let (Some(pid), Some(window_id)) = (observation.pid, observation.window_id) {
-        out.push_str(&format!("window pid={pid} id={window_id}\n"));
-    }
-    if observation.elements.is_empty() {
-        out.push_str("(no elements in the last read)");
-    }
-    let mut written = out.chars().count();
-    for element in &observation.elements {
-        if written >= STEP_DONE_SCREEN_CHARS {
-            break;
-        }
-        let name = element.name.as_deref().unwrap_or("");
-        let line = format!("- {} {}\n", element.role, name);
-        written += line.chars().count();
-        out.push_str(&line);
-    }
-    out.chars().take(STEP_DONE_SCREEN_CHARS).collect()
 }
 
 impl AgentLoop {
@@ -1157,9 +1099,6 @@ impl AgentLoop {
             let mut slots: Vec<Option<NewMessage>> =
                 (0..tool_calls.len()).map(|_| None).collect();
             let mut interrupted: Option<InterruptCause> = None;
-            // Set when a mutating semantic call actually ran (not refused):
-            // only that arms the `step_done` pre-check below.
-            let mut semantic_mutation_executed = false;
             for &index in &order {
                 let tc = &tool_calls[index];
                 if ctx.cancel.is_cancelled() {
@@ -1206,9 +1145,6 @@ impl AgentLoop {
                         // Only real outcomes count: a failure here is the
                         // tool's own report, and a success is progress.
                         non_progress.record(tc, is_error);
-                        if !is_error && is_semantic_mutation(tc) {
-                            semantic_mutation_executed = true;
-                        }
                         slots[index] = Some(message);
 
                         let preview: String = output.chars().take(280).collect();
@@ -1322,24 +1258,6 @@ impl AgentLoop {
                 return Err(AgentError::LoopBroken(err_msg));
             }
 
-            // Sequential `step_done` pre-check: after a batch that really
-            // executed the mutating semantic tool, and BEFORE the next
-            // planner call starts, one cheap predicate asks whether the user's
-            // goal has been reached. A confident "yes" closes the turn with a
-            // single persisted assistant message (no extra tool rows, no
-            // planner call); anything else — no decider, no goal, a timeout,
-            // an unavailable backend, a "no" — falls through to the normal
-            // loop. The two never run concurrently, so the planner's prefill
-            // is never paid twice.
-            if semantic_mutation_executed && !closing_turn {
-                if let Some(reply) = self
-                    .step_done_precheck(&ctx, initial_user_text, &turn_usage)
-                    .await?
-                {
-                    return Ok(reply);
-                }
-            }
-
             let _ = assistant_msg;
         }
 
@@ -1358,85 +1276,9 @@ impl AgentLoop {
         Err(AgentError::LoopBroken(err_msg))
     }
 
-    /// One cheap "has the goal been reached?" predicate, asked **after** a
-    /// batch that executed the mutating semantic tool and **before** the next
-    /// planner call.
-    ///
-    /// Sequential on purpose: the planner and the pre-check never overlap, so
-    /// the prompt prefill is charged once. Three gates decide whether it runs
-    /// at all — a wired decider, a known goal (the turn's own request text),
-    /// and a live turn. A hard [`STEP_DONE_BUDGET`] bounds the question, and
-    /// every other outcome (timeout, unavailable backend, transport failure,
-    /// an answer below the backend's own threshold, or a plain "no") returns
-    /// `None`, which means "continue the normal loop". The arm can therefore
-    /// shorten a turn and never steer one: no plan, no tool call and no
-    /// approval decision is ever taken from it.
-    ///
-    /// On a confident "yes" the turn closes through
-    /// [`Self::close_turn_with_text`] — one persisted assistant message, no
-    /// extra tool rows — so the history stays structurally valid for the next
-    /// request.
-    async fn step_done_precheck(
-        &self,
-        ctx: &TurnContext,
-        goal: &str,
-        turn_usage: &TurnUsage,
-    ) -> AgentResult<Option<String>> {
-        let decider = self.decider_for_bot(&ctx.bot_id);
-        let goal = goal.trim();
-        if goal.is_empty() || ctx.cancel.is_cancelled() {
-            return Ok(None);
-        }
-        let screen = self
-            .computer_control()
-            .and_then(|control| control.observation(&ctx.bot_id))
-            .as_ref()
-            .map(observation_digest)
-            .unwrap_or_else(|| "(no observation recorded)".to_string());
-        let input = format!(
-            "goal: {}\ncurrent screen:\n{screen}",
-            clip_chars(goal, STEP_DONE_GOAL_CHARS)
-        );
-        let question = kumo_computer::decider::PredicateQuestion {
-            id: "step_done".to_string(),
-            instructions: STEP_DONE_INSTRUCTIONS.to_string(),
-            input,
-        };
-        // The confidence gate belongs to the backend (`DeciderBackend::threshold`):
-        // an answer below it comes back as `BelowThreshold`, never as `true`.
-        // Only a clean `Ok(true)` inside the budget closes the turn.
-        let reached =
-            match tokio::time::timeout(STEP_DONE_BUDGET, decider.predicate(&question)).await {
-                Ok(Ok(true)) => true,
-                Ok(Ok(false)) | Ok(Err(_)) | Err(_) => false,
-            };
-        if !reached {
-            return Ok(None);
-        }
-        tracing::debug!(
-            bot_id = %ctx.bot_id,
-            turn_id = %ctx.turn_id,
-            decider = decider.name(),
-            "step_done pre-check closed the turn"
-        );
-        // The reply names its own evidence — a decider said "yes" from the
-        // current screen, not the model — and echoes no screen text.
-        let reply = format!(
-            "Goal reached: the step_done pre-check answered yes from the current screen \
-             (decider: {}). No further action was taken.",
-            decider.name()
-        );
-        Ok(Some(
-            self.close_turn_with_text(ctx, reply, turn_usage).await?,
-        ))
-    }
-
     /// Closes a turn with one persisted assistant message: store row, quota
     /// snapshot, `on_turn_end` hook and the `TurnCompleted` event, exactly as a
     /// model-authored final answer produces them — minus the model call.
-    ///
-    /// Shared by the no-tool-call path and the `step_done` pre-check so both
-    /// close a turn the same way (one assistant row, no extra tool rows).
     async fn close_turn_with_text(
         &self,
         ctx: &TurnContext,
@@ -2162,37 +2004,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A decider that always answers "the goal is reached".
-    struct AlwaysDone;
-
-    #[async_trait::async_trait]
-    impl kumo_computer::decider::DeciderBackend for AlwaysDone {
-        fn name(&self) -> &'static str {
-            "always_done"
-        }
-
-        async fn predicate(
-            &self,
-            _question: &kumo_computer::decider::PredicateQuestion,
-        ) -> Result<bool, kumo_computer::decider::DecisionFailure> {
-            Ok(true)
-        }
-
-        async fn choose(
-            &self,
-            _question: &kumo_computer::decider::ChoiceQuestion,
-        ) -> Result<String, kumo_computer::decider::DecisionFailure> {
-            Err(kumo_computer::decider::DecisionFailure::Unavailable)
-        }
-
-        async fn score(
-            &self,
-            _question: &kumo_computer::decider::ScoreQuestion,
-        ) -> Result<f32, kumo_computer::decider::DecisionFailure> {
-            Err(kumo_computer::decider::DecisionFailure::Unavailable)
-        }
-    }
-
     /// First request: one `computer_act` call. Every later request: a
     /// transient (retryable) 429.
     struct ToolThenRateLimited {
@@ -2277,106 +2088,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn step_done_precheck_closes_the_turn_with_a_confident_decider() {
-        // One mutating semantic batch, then a decider that answers "reached":
-        // the turn must close with a persisted assistant message and never
-        // pay for a second planner call.
-        let env = LoopEnv::new("precheck_done", AgentConfig::default()).await;
-        wire_semantic_surface(&env.agent);
-        env.agent.set_decider(Some(Arc::new(AlwaysDone)));
-        let mock = Arc::new(kumo_provider::MockProvider::from_turns([
-            kumo_provider::MockTurn::tool_call(
-                "c1",
-                "mcp__computer-p1__computer_act",
-                serde_json::json!({ "steps": [{ "verb": "click", "target": "snap:0" }] }),
-            ),
-            kumo_provider::MockTurn::text("planner ran"),
-        ]));
-        env.agent.register_provider(&env.bot_id, mock.clone());
-
-        let ctx = computer_ctx(&env, "turn_precheck").await;
-        let reply = env
-            .agent
-            .execute_turn_loop(ctx, "add 2+2 in the calculator")
-            .await
-            .expect("the turn must close cleanly");
-        assert!(
-            reply.contains("step_done") && reply.contains("always_done"),
-            "the reply names its own evidence: {reply}"
-        );
-        assert_eq!(
-            mock.recorded_requests().len(),
-            1,
-            "only the tool-call request was paid for: the planner never ran again"
-        );
-
-        let messages = env.agent.inner.db.list_messages(&env.bot_id).await.unwrap();
-        let closing = messages
-            .iter()
-            .filter(|message| {
-                message.role == MessageRole::Assistant && message.tool_calls.is_empty()
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            closing.len(),
-            1,
-            "exactly one plain assistant row: the pre-check's closing message"
-        );
-        assert!(closing[0].content_text.contains("step_done"));
-        let tool_declaring = messages
-            .iter()
-            .filter(|message| {
-                message.role == MessageRole::Assistant && !message.tool_calls.is_empty()
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            tool_declaring.len(),
-            1,
-            "only the executed batch's own assistant row declares tool calls"
-        );
-    }
-
-    #[tokio::test]
-    async fn step_done_precheck_falls_through_without_a_decider() {
-        // Same turn, no decider wired: the pre-check must not run at all and
-        // the planner continues normally (the second scripted turn answers).
-        let env = LoopEnv::new("precheck_absent", AgentConfig::default()).await;
-        wire_semantic_surface(&env.agent);
-        let mock = Arc::new(kumo_provider::MockProvider::from_turns([
-            kumo_provider::MockTurn::tool_call(
-                "c1",
-                "mcp__computer-p1__computer_act",
-                serde_json::json!({ "steps": [{ "verb": "click", "target": "snap:0" }] }),
-            ),
-            kumo_provider::MockTurn::text("planner ran"),
-        ]));
-        env.agent.register_provider(&env.bot_id, mock.clone());
-
-        let ctx = computer_ctx(&env, "turn_precheck_absent").await;
-        let reply = env
-            .agent
-            .execute_turn_loop(ctx, "add 2+2 in the calculator")
-            .await
-            .expect("the turn must close cleanly");
-        assert_eq!(
-            reply, "planner ran",
-            "without a decider the ordinary loop answers the turn"
-        );
-        assert_eq!(
-            mock.recorded_requests().len(),
-            2,
-            "the planner really ran again (one tool call, one answer)"
-        );
-        let messages = env.agent.inner.db.list_messages(&env.bot_id).await.unwrap();
-        assert!(
-            messages
-                .iter()
-                .any(|message| message.role == MessageRole::Tool),
-            "the batch's result row is persisted: {messages:?}"
-        );
-    }
-
-    #[tokio::test]
     async fn a_retryable_failure_after_a_tool_executed_is_not_retried() {
         // The first request runs a tool; the second hits a 429. Retrying that
         // request could duplicate side effects already in the world, so the
@@ -2405,34 +2116,6 @@ pub(crate) mod tests {
             *calls.lock().unwrap(),
             2,
             "exactly one tool turn and one refused-retry attempt"
-        );
-    }
-
-    #[tokio::test]
-    async fn decider_for_bot_isolates_per_bot_overrides_and_falls_back() {
-        let env = LoopEnv::new("decider_per_bot", AgentConfig::default()).await;
-        assert_eq!(
-            env.agent.decider_for_bot(&env.bot_id).name(),
-            "local_heuristic"
-        );
-
-        env.agent.set_decider(Some(Arc::new(AlwaysDone)));
-        assert_eq!(env.agent.decider_for_bot(&env.bot_id).name(), "always_done");
-        assert_eq!(env.agent.decider_for_bot("other_bot").name(), "always_done");
-
-        env.agent.set_decider(None);
-        env.agent
-            .set_decider_for_bot(&env.bot_id, Some(Arc::new(AlwaysDone)));
-        assert_eq!(env.agent.decider_for_bot(&env.bot_id).name(), "always_done");
-        assert_eq!(
-            env.agent.decider_for_bot("other_bot").name(),
-            "local_heuristic"
-        );
-
-        env.agent.set_decider_for_bot(&env.bot_id, None);
-        assert_eq!(
-            env.agent.decider_for_bot(&env.bot_id).name(),
-            "local_heuristic"
         );
     }
 }

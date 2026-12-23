@@ -4,14 +4,14 @@
 //! height, font size and line height comes from this module; call sites name a
 //! token instead of inventing a number, so the interface reads as one system.
 //!
-//! Surface ramp (Obsidian Dark & Porcelain Light — tonal elevation + 1px hairlines):
+//! Surface ramp (Linear Graphite Dark & Porcelain Light — tonal elevation + 1px hairlines):
 //!
 //! | level     | role                                        | dark      | light     |
 //! |-----------|---------------------------------------------|-----------|-----------|
-//! | `canvas`  | the well behind everything (`inset` base)   | `#0D0E11` | `#F1F3F6` |
-//! | `surface` | chrome: rail, bot list, header, chat ground | `#141519` | `#FAFBFD` |
-//! | `raised`  | cards, tool rows, composer pill             | `#1C1E24` | `#FFFFFF` |
-//! | `overlay` | floating layers: palette, drawer, right panel| `#23262E`| `#FFFFFF` |
+//! | `canvas`  | the well behind everything (`inset` base)   | `#08090A` | `#F1F3F6` |
+//! | `surface` | chrome: rail, bot list, header, chat ground | `#0F1011` | `#FAFBFD` |
+//! | `raised`  | cards, tool rows, composer pill             | `#151618` | `#FFFFFF` |
+//! | `overlay` | floating layers: palette, drawer, right panel| `#1D1E21`| `#FFFFFF` |
 //!
 //! Elevation separates via monotonic tonal stepping, 1px hairline borders, and
 //! soft drop shadows on overlay layers only (computed and verified by
@@ -27,9 +27,9 @@ use rune::{tok::type_, Color, TextStyle};
 use rune_kit::{Kit, Palette, PaletteFocus, PaletteSeed, Radius, StateColors, Type};
 
 /// Surface ramp, darkest (canvas) first: `canvas`, `surface`, `raised`, `overlay`.
-const DARK_SURFACES: [u32; 4] = [0x0D0E11, 0x141519, 0x1C1E24, 0x23262E];
+const DARK_SURFACES: [u32; 4] = [0x08090A, 0x0F1011, 0x151618, 0x1D1E21];
 /// Ink ramp: `text`, `secondary`, `faint`, `focus` ring.
-const DARK_INKS: [u32; 4] = [0xF3F4F6, 0xA6ADB9, 0x8A919E, 0x60A5FA];
+const DARK_INKS: [u32; 4] = [0xF7F8F8, 0xAEB4BE, 0x848A94, 0x828FFF];
 /// Surface ramp, darkest (canvas) first.
 const LIGHT_SURFACES: [u32; 4] = [0xF1F3F6, 0xFAFBFD, 0xFFFFFF, 0xFFFFFF];
 /// Ink ramp: `text`, `secondary`, `faint`, `focus` ring.
@@ -222,8 +222,8 @@ impl UiTheme {
         let focus_ring = token(inks[3]);
         let (accent, accent_fg, success, warning, danger) = if dark {
             (
-                rgb(0x5B, 0x9C, 0xF6),
-                rgb(0x09, 0x11, 0x1E),
+                rgb(0xF7, 0xF8, 0xF8),
+                rgb(0x08, 0x09, 0x0A),
                 rgb(0x34, 0xD3, 0x99),
                 rgb(0xFB, 0xBF, 0x24),
                 rgb(0xF8, 0x71, 0x71),
@@ -239,11 +239,11 @@ impl UiTheme {
         };
         let (border, border_strong, separator, hover_fill, selected_fill) = if dark {
             (
-                with_alpha(text, 0.09),
-                with_alpha(text, 0.18),
-                with_alpha(text, 0.06),
-                with_alpha(text, 0.055),
-                rgb(0x26, 0x2A, 0x34),
+                with_alpha(text, 0.065),
+                with_alpha(text, 0.125),
+                with_alpha(text, 0.05),
+                with_alpha(text, 0.045),
+                rgb(0x1F, 0x20, 0x24),
             )
         } else {
             (
@@ -381,14 +381,15 @@ impl UiTheme {
         kit
     }
 
-    /// The user's own message: a subtle accent wash over the surface, so their
-    /// voice reads apart from the assistant's cardless prose without leaving the family.
+    /// The user's own message: a subtle tonal lift over the surface in dark
+    /// Linear Graphite (avoiding over-bright silver wash in linear space), and
+    /// a light accent wash in light mode.
     pub fn bubble_fill(&self) -> Color {
-        mix(
-            self.surface,
-            self.accent,
-            if self.dark { 0.18 } else { 0.12 },
-        )
+        if self.dark {
+            mix(self.surface, self.accent, 0.025)
+        } else {
+            mix(self.surface, self.accent, 0.12)
+        }
     }
 
     /// Drop-shadow ink for floating overlay layers.

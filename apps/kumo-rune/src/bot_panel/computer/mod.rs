@@ -1,10 +1,10 @@
 //! "Bilgisayar" section of the bot tab: computer-use mode, flight
 //! (execution), permission level, approval timeout, browser profile,
-//! CAPTCHA policy, the opt-in decision layer, the MCP-server allowlist
-//! and the audit list (`ComputerConfig`, committed whole through
+//! CAPTCHA policy, the MCP-server allowlist and the audit list
+//! (`ComputerConfig`, committed whole through
 //! `AppState::update_computer_config`). Chips and switches commit
 //! immediately (the provider_config selector pattern); there is no
-//! text field here besides the decision block's, so nothing debounces.
+//! text field here, so nothing debounces.
 //! The section reads the BotEditState draft, not the profile: a server
 //! echo cannot rewind a pending pick. `vm_placement` has no picker yet
 //! (Faz D), so the VM mode shows it as one read-only line instead of
@@ -14,23 +14,21 @@
 //! its own module and each block returns the exact sibling sequence it
 //! used to append inline, so the element keys and the measured rects stay
 //! byte-identical: `mode` (surface + gate + timeout), `flight` (how an
-//! action may run), `browser` (profile + CAPTCHA), `decision` (the opt-in
-//! slow/fast layer), `mcp` (the computer-surface allowlist) and `audit`
-//! (the stored decisions). The dictionary is `crate::computer_labels`.
+//! action may run), `browser` (profile + CAPTCHA), `mcp` (the
+//! computer-surface allowlist) and `audit` (the stored decisions). The
+//! dictionary is `crate::computer_labels`.
 
 use super::*;
 use crate::computer_labels;
 
 mod audit;
 mod browser;
-mod decision;
 mod flight;
 mod mcp;
 mod mode;
 
 use audit::audit_block;
 use browser::{captcha_block, profile_block};
-use decision::decision_block;
 use flight::flight_block;
 use mcp::mcp_block;
 use mode::{mode_block, permission_block};
@@ -97,9 +95,6 @@ pub(super) fn computer_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         out = out.child(block);
     }
     for block in captcha_block(s, theme) {
-        out = out.child(block);
-    }
-    for block in decision_block(s, kit, theme) {
         out = out.child(block);
     }
     for block in mcp_block(s, kit, theme) {

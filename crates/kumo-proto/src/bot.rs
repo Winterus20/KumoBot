@@ -541,12 +541,11 @@ pub enum ComputerMode {
 /// the mode, never the prompt rules inside it. A reader comparing an old
 /// `sor` audit trail with a new one must therefore expect read rows where the
 /// old trail shows prompts — no mode asks for a read today.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS, Default)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum ComputerPermissionLevel {
     /// HerŞeyiSor: changing actions ask, reads pass.
-    #[serde(alias = "sor", alias = "siki")]
     AskAll,
     /// Otomatik: the model declares the risk in the tool's `risk` argument;
     /// the hard-class baseline still asks regardless of that claim.
@@ -564,8 +563,25 @@ pub enum ComputerPermissionLevel {
     /// (see [`ComputerConfig`]); a bot that wants the prompts picks
     /// [`Self::AskAll`] or [`Self::Automatic`].
     #[default]
-    #[serde(alias = "rahat")]
     Open,
+}
+
+impl<'de> Deserialize<'de> for ComputerPermissionLevel {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        match raw.as_str() {
+            "ask_all" | "sor" | "siki" => Ok(Self::AskAll),
+            "automatic" => Ok(Self::Automatic),
+            "open" | "rahat" => Ok(Self::Open),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["ask_all", "automatic", "open"],
+            )),
+        }
+    }
 }
 
 /// Which browser profile computer use drives.
@@ -649,15 +665,6 @@ pub struct ComputerConfig {
     /// approvals; other kinds keep the loop-wide wait timeout.
     #[serde(default)]
     pub approval_timeout_secs: Option<u64>,
-    /// Decision-layer drive config (opt-in). When `enabled` and a Vault key
-    /// exists under `vault_key`, routine computer steps may be chosen and
-    /// executed by the fast closed-set decision model instead of a full
-    /// main-model turn; every such action still passes the approval gate and
-    /// the hard-class filter, and a confidence below `threshold_pct` falls
-    /// back to the main model. `None` (the default) means "not configured",
-    /// which behaves exactly like `enabled: false` for every existing bot.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decision: Option<ComputerDecisionConfig>,
     /// Flight (execution) config: *whether* computer use may act at all, a
     /// separate axis from [`Self::mode`] (which says *which surface* exists).
     /// `None` (the default) means "actions may run", byte-identical to the
@@ -773,65 +780,6 @@ impl ComputerFlightConfig {
     }
 }
 
-/// Opt-in configuration for driving computer use with a decision model.
-///
-/// The threshold is stored as a whole percentage (`threshold_pct`) so the
-/// surrounding DTO keeps `Eq`; the runtime converts it to a probability.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
-pub struct ComputerDecisionConfig {
-    /// Master switch. Default off: nothing changes until the user turns it on.
-    #[serde(default)]
-    pub enabled: bool,
-    /// Provider-side model id. The Decisions API currently serves exactly one.
-    #[serde(default = "default_decision_model")]
-    pub model: String,
-    /// Confidence gate: at or above this percentage the decision layer acts;
-    /// below it the main model keeps the step. Stored 50..=99.
-    #[serde(default = "default_decision_threshold_pct")]
-    pub threshold_pct: u8,
-    /// Vault key name holding the provider API key. The key itself never
-    /// enters this DTO, the audit log, or the model context.
-    #[serde(default = "default_decision_vault_key")]
-    pub vault_key: String,
-}
-
-pub fn default_decision_model() -> String {
-    "gemini-decision-1".to_string()
-}
-
-pub fn default_decision_threshold_pct() -> u8 {
-    85
-}
-
-pub fn default_decision_vault_key() -> String {
-    "gemini_decision".to_string()
-}
-
-impl Default for ComputerDecisionConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            model: default_decision_model(),
-            threshold_pct: default_decision_threshold_pct(),
-            vault_key: default_decision_vault_key(),
-        }
-    }
-}
-
-impl ComputerDecisionConfig {
-    /// Runtime probability form of [`Self::threshold_pct`], clamped so a
-    /// mis-stored value can never make the layer act on noise or never act.
-    pub fn threshold(&self) -> f32 {
-        f32::from(self.threshold_pct.clamp(50, 99)) / 100.0
-    }
-
-    /// True only when the switch is on and both fields are usable.
-    pub fn is_usable(&self) -> bool {
-        self.enabled && !self.model.trim().is_empty() && !self.vault_key.trim().is_empty()
-    }
-}
-
 impl Default for ComputerConfig {
     fn default() -> Self {
         Self {
@@ -843,7 +791,6 @@ impl Default for ComputerConfig {
             mcp_servers: Vec::new(),
             visual_input: false,
             approval_timeout_secs: None,
-            decision: None,
             flight: None,
         }
     }

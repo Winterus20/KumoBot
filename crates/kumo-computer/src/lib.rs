@@ -1,29 +1,27 @@
 //! `kumo-computer` — the single computer-use engine surface.
 //!
 //! The crate holds the engine core: flight modes ([`flight`]), target
-//! resolution ([`resolve`]), decider backends ([`decider`]), adaptive settle
-//! ([`settle`]), semantic step planning and UFO2 predicates ([`semantic`]),
-//! verified replay ([`replay`]), browser routing ([`browser_route`]) and the
-//! driver ports ([`ports`]) — plus the earlier slices that already lived here:
-//! six-clocks telemetry ([`clocks`]), the zero-LLM instant parser
-//! ([`instant`]), the local IPC transport ([`ipc`]), the overlay filter
-//! ([`overlay_filter`]) and the VM supervisor surface ([`supervisor`]).
+//! resolution ([`resolve`]), adaptive settle ([`settle`]), semantic step
+//! planning and UFO2 predicates ([`semantic`]), verified replay ([`replay`]),
+//! browser routing ([`browser_route`]) and the driver ports ([`ports`]) — plus
+//! the earlier slices that already lived here: six-clocks telemetry ([`clocks`]),
+//! the zero-LLM instant parser ([`instant`]), the local IPC transport ([`ipc`]),
+//! the overlay filter ([`overlay_filter`]) and the VM supervisor surface
+//! ([`supervisor`]).
 //!
 //! Nothing in this crate captures the desktop or spawns a process on its own:
-//! screen access goes through an injected [`engine::DriverPort`], the picture
-//! probe is an injected [`settle::ChangeProbe`], and the only network client it
-//! wraps is `kumo_provider::decisions`. The VM slice (D4) still delivers the
-//! trait surface plus a fail-closed stub: no hypervisor calls, no provisioning,
-//! no bridge/proxy. Until then [`StubVmSupervisor`] refuses every operation with
-//! an honest error — a silent success would let a session believe a VM exists
-//! when none does (contract `brain/research/2026-12-12-computer-use-faz-d-kontrat.md`
-//! §2 and §5.1).
+//! screen access goes through an injected [`engine::DriverPort`], and the
+//! picture probe is an injected [`settle::ChangeProbe`]. The VM slice (D4) still
+//! delivers the trait surface plus a fail-closed stub: no hypervisor calls, no
+//! provisioning, no bridge/proxy. Until then [`StubVmSupervisor`] refuses every
+//! operation with an honest error — a silent success would let a session
+//! believe a VM exists when none does (contract
+//! `brain/research/2026-12-12-computer-use-faz-d-kontrat.md` §2 and §5.1).
 
 pub mod normalize;
 
 pub mod browser_route;
 pub mod clocks;
-pub mod decider;
 pub mod engine;
 pub mod flight;
 pub mod instant;
@@ -43,10 +41,6 @@ pub use supervisor::{
 
 pub use browser_route::{is_browser_window, route_target, RouteTarget};
 pub use clocks::{DriverWiring, SixClocksEntry, SixClocksSink};
-pub use decider::{
-    ChoiceQuestion, DeciderBackend, DecisionFailure, GeminiDecisions, LocalHeuristic,
-    PredicateQuestion, ScoreQuestion, DEFAULT_DECIDER_THRESHOLD,
-};
 pub use engine::{
     ComputerEngineHandler, ComputerToolCall, ComputerToolResult, DriverPort,
 };

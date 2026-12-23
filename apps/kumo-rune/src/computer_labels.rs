@@ -110,127 +110,6 @@ pub(crate) const AUDIT_EMPTY_LINE: &str =
 pub(crate) const AUDIT_LIMITED_LINE: &str =
     "En yeni {count} karar gösteriliyor; daha eskileri bu listede yok.";
 
-// -- Karar modeli (opt-in decision layer) --------------------------------
-//
-// Wording only: the default model id, the threshold bounds and the
-// default vault key name are the proto's (`ComputerDecisionConfig`),
-// and the tests at the bottom pin the placeholders to those defaults
-// so the panel can never advertise a value the runtime does not use.
-
-/// Heading of the decision block (the expander title).
-pub(crate) const DECISION_TITLE: &str = "Karar modeli";
-
-/// The two states the closed summary reads. "Açık"/"Kapalı" are the
-/// section's own words for every switch, not new names for this one.
-pub(crate) const DECISION_ON_WORD: &str = "Açık";
-pub(crate) const DECISION_OFF_WORD: &str = "Kapalı";
-
-/// The fact that makes an "Açık" line untrue while it applies: the
-/// switch is on but no Vault key backs it, so the layer cannot run.
-/// Lowercase on purpose — it rides a summary row, not a sentence.
-pub(crate) const DECISION_KEY_MISSING_SHORT: &str = "anahtar yok";
-
-/// Closed-header summary: state, model and threshold on one line (a
-/// closed section that hides its own setting is a black box), plus the
-/// missing-key fact when it applies. An empty model reads as its own
-/// honest word instead of a blank gap.
-pub(crate) fn decision_summary(
-    enabled: bool,
-    model: &str,
-    threshold_pct: u8,
-    key_missing: bool,
-) -> String {
-    let state = if enabled {
-        DECISION_ON_WORD
-    } else {
-        DECISION_OFF_WORD
-    };
-    let model = model.trim();
-    let model = if model.is_empty() {
-        DECISION_MODEL_MISSING
-    } else {
-        model
-    };
-    let key_note = if key_missing {
-        format!(" · {DECISION_KEY_MISSING_SHORT}")
-    } else {
-        String::new()
-    };
-    format!("{state} · {model} · eşik %{threshold_pct}{key_note}")
-}
-
-/// What the layer is for, in one line: what may be handed to it and what
-/// never is (the approval gate and the hard-class floor are untouched).
-pub(crate) const DECISION_SCOPE_NOTE: &str = "Hızlı karar modeli rutin adımları seçer; her eylem onay kapısından ve sert sınıf filtresinden geçer, güven eşiğinin altında kalan adımı ana model sürer.";
-
-/// The switch row's label and description. The description states the
-/// cost of turning it off too, so neither side is a guess.
-pub(crate) const DECISION_SWITCH_LABEL: &str = "Karar modelini kullan";
-pub(crate) const DECISION_SWITCH_DESC: &str = "Kapalıyken her adımı ana model sürer. Açıkken rutin adımları hızlı karar modeli seçer; onay kapısı ve sert sınıf filtresi aynen çalışır.";
-
-/// Field labels of the block.
-pub(crate) const DECISION_MODEL_FIELD: &str = "Model";
-pub(crate) const DECISION_THRESHOLD_FIELD: &str = "Güven eşiği";
-pub(crate) const DECISION_KEY_NAME_FIELD: &str = "Vault anahtar adı";
-pub(crate) const DECISION_API_KEY_FIELD: &str = "API anahtarı";
-
-/// Empty-model word the summary falls back to (the proto needs a model
-/// for `is_usable`, so the field is never stored empty).
-pub(crate) const DECISION_MODEL_MISSING: &str = "model yok";
-
-/// Placeholders carry the proto's defaults so a fresh bot shows the id
-/// the runtime actually serves (never an invented one).
-pub(crate) const DECISION_MODEL_PLACEHOLDER: &str = "gemini-decision-1";
-pub(crate) const DECISION_KEY_NAME_PLACEHOLDER: &str = "gemini_decision";
-
-/// What the key field invites the user to do (the value itself is never
-/// shown, so the placeholder carries the action, not a sample value).
-pub(crate) const DECISION_API_KEY_PLACEHOLDER: &str = "API anahtarını yapıştır";
-
-/// One line under the threshold: what the number does and where it sits.
-pub(crate) const DECISION_THRESHOLD_NOTE: &str =
-    "Güven bu eşiğin altında kalırsa adımı ana model sürer.";
-
-/// The threshold's value as the user reads it (a percentage, not a
-/// probability: the stored field is a whole percent).
-pub(crate) fn decision_threshold_value_text(pct: u8) -> String {
-    format!("%{pct}")
-}
-
-/// Save button of the API-key field (the saving state is its own word,
-/// the Settings Vault pane's pattern).
-pub(crate) const DECISION_SAVE: &str = "Kaydet";
-pub(crate) const DECISION_SAVING: &str = "Kaydediliyor…";
-
-/// The honest line while the switch is on and no key backs it: the layer
-/// cannot run, so the block says so instead of letting the switch promise
-/// something it cannot deliver.
-pub(crate) const DECISION_KEY_MISSING_LINE: &str =
-    "Anahtar yok — karar modeli çalışmaz. API anahtarını gir ve kaydet.";
-
-/// The key exists: the server's masked preview, never the value.
-pub(crate) fn decision_key_saved_line(masked: &str) -> String {
-    format!("Kayıtlı: {masked}")
-}
-
-/// The list is on its way (first answer or an explicit refresh).
-pub(crate) const DECISION_KEY_LOADING_LINE: &str = "Anahtar listesi yükleniyor…";
-
-/// Where the value goes and what this field will never do again.
-pub(crate) const DECISION_KEY_STORAGE_NOTE: &str =
-    "Anahtar Vault'ta şifreli saklanır; kaydedildikten sonra değeri burada bir daha görünmez.";
-
-/// The key state could not be read: the list request failed.
-pub(crate) fn decision_key_failed_line(message: &str) -> String {
-    format!("Anahtar listesi alınamadı: {message}")
-}
-
-/// Field-level refusals (recorded in the block's own error slot; nothing
-/// is sent when one of them applies).
-pub(crate) const DECISION_MODEL_EMPTY: &str = "Model boş olamaz.";
-pub(crate) const DECISION_KEY_NAME_EMPTY: &str = "Vault anahtar adı boş olamaz.";
-pub(crate) const DECISION_KEY_EMPTY: &str = "API anahtarı boş olamaz.";
-
 /// The mode token the gate stored (`ask_all` / `automatic` / `open`) as its
 /// pick text. An unknown token stays visible verbatim: a mode this build
 /// does not know yet is still a stored fact.
@@ -418,8 +297,6 @@ pub(crate) const EGRESS_SCOPE_NOTE: &str =
 pub(crate) const EGRESS_SCREEN: &str = "Ekran";
 pub(crate) const EGRESS_VISUAL: &str = "Ekran görseli";
 pub(crate) const EGRESS_SERVER: &str = "Bilgisayar MCP";
-/// The decision row wears the block's own title: one thing, one name.
-pub(crate) const EGRESS_DECISION: &str = DECISION_TITLE;
 /// The action channel: what the bot may do on that surface *without being
 /// asked*. It shares the surface's destination, so it is a second channel
 /// on the same machine, and the sheet says which one it is.
@@ -460,23 +337,18 @@ pub(crate) fn egress_surface_target(mode: ComputerMode, placement: VmPlacement) 
 /// The privacy sheet's rows, derived from the stored config only.
 ///
 /// Fixed order: Ekran, Ekran görseli, one row per computer-surface MCP
-/// server (allowlist order preserved), Karar modeli, Sorulmadan eylem.
+/// server (allowlist order preserved), Sorulmadan eylem.
 ///
 /// Every row is a *channel* with the destination it reaches: the surface
-/// rows name the real sink, the server rows the granted server id, the
-/// decision row the stored model. The flight mode and the permission
-/// level gate the action channel instead of adding rows of their own —
-/// Guide withholds the mutating tool and Deneme refuses it, and only the
-/// open level runs an action unattended. `decision_ready` is the caller's
-/// proven fact that the decision layer can actually run (switch on *and* a
-/// Vault key listing it); a disabled surface yields `enabled: false`,
-/// general MCP ids never get a row (Settings owns them), and a row that
-/// cannot name a destination stays targetless so the header count never
-/// claims a host the config does not prove.
-pub(crate) fn egress_rows(
-    config: &kumo_proto::ComputerConfig,
-    decision_ready: bool,
-) -> Vec<ComputerEgressRow> {
+/// rows name the real sink and the server rows the granted server id.
+/// The flight mode and the permission level gate the action channel
+/// instead of adding rows of their own — Guide withholds the mutating
+/// tool and Deneme refuses it, and only the open level runs an action
+/// unattended. A disabled surface yields `enabled: false`, general MCP
+/// ids never get a row (Settings owns them), and a row that cannot name
+/// a destination stays targetless so the header count never claims a
+/// host the config does not prove.
+pub(crate) fn egress_rows(config: &kumo_proto::ComputerConfig) -> Vec<ComputerEgressRow> {
     let surface_on = config.mode != ComputerMode::Off;
     let surface_target = egress_surface_target(config.mode, config.vm_placement).to_string();
     let flight = config.flight.unwrap_or_default().effective_mode();
@@ -510,17 +382,6 @@ pub(crate) fn egress_rows(
             enabled: true,
         });
     }
-    let decision = config.decision.clone().unwrap_or_default();
-    let decision_model = decision.model.trim();
-    rows.push(ComputerEgressRow {
-        name: EGRESS_DECISION.to_string(),
-        target: if decision_model.is_empty() {
-            String::new()
-        } else {
-            decision_model.to_string()
-        },
-        enabled: decision_ready && !decision_model.is_empty(),
-    });
     rows.push(ComputerEgressRow {
         name: EGRESS_ACTION.to_string(),
         target: if surface_on {
@@ -549,13 +410,12 @@ pub(crate) fn egress_target_text(target: &str) -> String {
     }
 }
 
-/// A row's on/off word (the colour never carries it alone). Reuses the
-/// dictionary's own switch words instead of minting a second pair.
+/// A row's on/off word (the colour never carries it alone).
 pub(crate) fn egress_state_word(enabled: bool) -> &'static str {
     if enabled {
-        DECISION_ON_WORD
+        "Açık"
     } else {
-        DECISION_OFF_WORD
+        "Kapalı"
     }
 }
 
@@ -1196,63 +1056,6 @@ mod tests {
     }
 
     #[test]
-    fn decision_block_wording_names_the_proto_defaults_and_the_missing_key() {
-        // The placeholders are the proto's defaults, not this file's
-        // opinion: a fresh bot must show the id and key name the runtime
-        // actually serves.
-        let defaults = kumo_proto::ComputerDecisionConfig::default();
-        assert_eq!(DECISION_MODEL_PLACEHOLDER, defaults.model);
-        assert_eq!(DECISION_KEY_NAME_PLACEHOLDER, defaults.vault_key);
-
-        // The closed summary carries state, model and threshold — and the
-        // one fact that makes "Açık" untrue when it applies.
-        assert_eq!(
-            decision_summary(false, "gemini-decision-1", 85, false),
-            "Kapalı · gemini-decision-1 · eşik %85"
-        );
-        assert_eq!(
-            decision_summary(true, "gemini-decision-1", 85, false),
-            "Açık · gemini-decision-1 · eşik %85"
-        );
-        assert_eq!(
-            decision_summary(true, "gemini-decision-1", 85, true),
-            "Açık · gemini-decision-1 · eşik %85 · anahtar yok"
-        );
-        // An empty model is said, not left as a gap.
-        assert_eq!(
-            decision_summary(true, "   ", 85, false),
-            "Açık · model yok · eşik %85"
-        );
-
-        // The missing-key warning is the promise the switch cannot keep.
-        assert!(
-            DECISION_KEY_MISSING_LINE
-                .to_lowercase()
-                .contains("anahtar yok — karar modeli çalışmaz"),
-            "an enabled switch with no key says the layer cannot run"
-        );
-        assert!(
-            DECISION_SCOPE_NOTE.contains("onay kapısından"),
-            "the opt-in never claims to bypass the approval gate"
-        );
-        assert!(
-            DECISION_SCOPE_NOTE.contains("sert sınıf filtresinden"),
-            "the hard-class floor stays stated on the opt-in itself"
-        );
-        assert!(DECISION_SWITCH_DESC.contains("ana model"));
-        assert_eq!(decision_threshold_value_text(85), "%85");
-        assert_eq!(decision_key_saved_line("sk-••••1c3f"), "Kayıtlı: sk-••••1c3f");
-        assert_eq!(
-            decision_key_failed_line("bağlantı yok"),
-            "Anahtar listesi alınamadı: bağlantı yok"
-        );
-        assert_eq!(DECISION_SAVE, "Kaydet");
-        assert_ne!(DECISION_SAVING, DECISION_SAVE);
-        assert!(DECISION_KEY_STORAGE_NOTE.contains("şifreli saklanır"));
-        assert_eq!(DECISION_TITLE, "Karar modeli");
-    }
-
-    #[test]
     fn frame_labels_say_freshness_in_plain_words() {        assert_eq!(
             frame_label(ComputerFrameState::Waiting),
             "İlk kare bekleniyor…",
@@ -1327,41 +1130,6 @@ mod tests {
         lines.push(frame_reason_label("no bound window"));
         lines.push(frame_reason_label("timeout"));
         lines.push(frame_reason_label("frame too large"));
-        // The "Karar modeli" block's wording joins the same sweep: a
-        // repeated label or a banned synonym there is the same bug.
-        lines.extend(
-            [
-                DECISION_TITLE,
-                DECISION_ON_WORD,
-                DECISION_OFF_WORD,
-                DECISION_SCOPE_NOTE,
-                DECISION_SWITCH_LABEL,
-                DECISION_SWITCH_DESC,
-                DECISION_MODEL_FIELD,
-                DECISION_THRESHOLD_FIELD,
-                DECISION_KEY_NAME_FIELD,
-                DECISION_API_KEY_FIELD,
-                DECISION_API_KEY_PLACEHOLDER,
-                DECISION_MODEL_MISSING,
-                DECISION_KEY_MISSING_SHORT,
-                DECISION_THRESHOLD_NOTE,
-                DECISION_SAVE,
-                DECISION_SAVING,
-                DECISION_KEY_MISSING_LINE,
-                DECISION_KEY_LOADING_LINE,
-                DECISION_KEY_STORAGE_NOTE,
-                DECISION_MODEL_EMPTY,
-                DECISION_KEY_NAME_EMPTY,
-                DECISION_KEY_EMPTY,
-            ]
-            .into_iter()
-            .map(str::to_string),
-        );
-        lines.push(decision_summary(true, "gemini-decision-1", 85, true));
-        lines.push(decision_summary(false, "gemini-decision-1", 85, false));
-        lines.push(decision_key_saved_line("sk-••••1c3f"));
-        lines.push(decision_key_failed_line("transport error"));
-        lines.push(decision_threshold_value_text(85));
         // The flight picks and the privacy sheet join the same sweep: a
         // repeated label or a banned synonym there is the same bug.
         lines.extend(flight_labels().into_iter().map(str::to_string));
@@ -1611,17 +1379,17 @@ mod tests {
 
     #[test]
     fn egress_rows_come_only_from_the_stored_config_in_a_fixed_order() {
-        use kumo_proto::{ComputerConfig, ComputerDecisionConfig, ComputerMode};
+        use kumo_proto::{ComputerConfig, ComputerMode};
 
         // A fresh config: computer mode on (proto default), permission
-        // Open (proto default), visual input off, no servers, decision
-        // not configured. Exactly these rows, in this order.
+        // Open (proto default), visual input off, no servers. Exactly
+        // these rows, in this order.
         let cfg = ComputerConfig::default();
-        let rows = egress_rows(&cfg, false);
+        let rows = egress_rows(&cfg);
         let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(
             names,
-            vec![EGRESS_SCREEN, EGRESS_VISUAL, EGRESS_DECISION, EGRESS_ACTION],
+            vec![EGRESS_SCREEN, EGRESS_VISUAL, EGRESS_ACTION],
             "no invented rows: only the config's own axes"
         );
         assert!(rows[0].enabled, "the default surface is on");
@@ -1631,22 +1399,14 @@ mod tests {
             "visual input is off by default and says so"
         );
         assert!(rows[1].target.is_empty(), "no target is invented for it");
-        assert_eq!(
-            rows[2].target, "gemini-decision-1",
-            "the decision row names the stored model"
-        );
+        assert_eq!(rows[2].target, SURFACE_LOCAL, "the action channel lands on the same machine");
         assert!(
-            !rows[2].enabled,
-            "an unconfigured layer is never a live channel"
-        );
-        assert_eq!(rows[3].target, SURFACE_LOCAL, "the action channel lands on the same machine");
-        assert!(
-            rows[3].enabled,
+            rows[2].enabled,
             "Open + Sürüş runs an action unattended (the demo default)"
         );
 
         // Same config twice: byte-identical rows (deterministic order).
-        assert_eq!(egress_rows(&cfg, false), rows);
+        assert_eq!(egress_rows(&cfg), rows);
 
         // Mode off: the surface is disabled and names no destination — both
         // channels of that surface close with it.
@@ -1654,29 +1414,29 @@ mod tests {
             mode: ComputerMode::Off,
             ..ComputerConfig::default()
         };
-        let off_rows = egress_rows(&off, false);
+        let off_rows = egress_rows(&off);
         assert!(
             !off_rows[0].enabled,
             "a disabled surface yields enabled: false"
         );
         assert!(off_rows[0].target.is_empty(), "nothing leaves through it");
         assert!(!off_rows[1].enabled, "no picture leaves an off surface");
-        assert!(!off_rows[3].enabled, "no action lands on an off surface");
-        assert!(off_rows[3].target.is_empty());
+        assert!(!off_rows[2].enabled, "no action lands on an off surface");
+        assert!(off_rows[2].target.is_empty());
 
         // Browser surface, VM surface: the target is the real sink.
         let browser = ComputerConfig {
             mode: ComputerMode::Browser,
             ..ComputerConfig::default()
         };
-        assert_eq!(egress_rows(&browser, false)[0].target, SURFACE_BROWSER);
+        assert_eq!(egress_rows(&browser)[0].target, SURFACE_BROWSER);
         let vm = ComputerConfig {
             mode: ComputerMode::Vm,
             vm_placement: kumo_proto::VmPlacement::Vps,
             ..ComputerConfig::default()
         };
         assert_eq!(
-            egress_rows(&vm, false)[0].target,
+            egress_rows(&vm)[0].target,
             "Kendi VPS'im",
             "the VM row names the placement the config stores"
         );
@@ -1687,8 +1447,8 @@ mod tests {
             visual_input: true,
             ..ComputerConfig::default()
         };
-        assert!(egress_rows(&visual, false)[1].enabled);
-        assert!(egress_rows(&visual, false)[1].target.is_empty());
+        assert!(egress_rows(&visual)[1].enabled);
+        assert!(egress_rows(&visual)[1].target.is_empty());
 
         // Surface servers: one row per granted server, allowlist order
         // preserved; a general id never gets a row.
@@ -1700,7 +1460,7 @@ mod tests {
             ],
             ..ComputerConfig::default()
         };
-        let server_rows = egress_rows(&servers, false);
+        let server_rows = egress_rows(&servers);
         let server_targets: Vec<&str> = server_rows
             .iter()
             .filter(|r| r.name == EGRESS_SERVER)
@@ -1717,42 +1477,8 @@ mod tests {
         );
         assert_eq!(
             server_rows.len(),
-            4 + 2,
-            "two surface rows join the four axis rows"
-        );
-
-        // The decision row: on only when the caller proved it can run,
-        // and its target is the stored model id.
-        let decision = ComputerConfig {
-            decision: Some(ComputerDecisionConfig {
-                enabled: true,
-                model: "gemini-decision-1".to_string(),
-                threshold_pct: 85,
-                vault_key: "gemini_decision".to_string(),
-            }),
-            ..ComputerConfig::default()
-        };
-        let not_ready = egress_rows(&decision, false);
-        let ready = egress_rows(&decision, true);
-        assert_eq!(not_ready[2].target, "gemini-decision-1");
-        assert!(
-            !not_ready[2].enabled,
-            "switch on but no proven key: the row stays off"
-        );
-        assert!(ready[2].enabled, "a ready layer is on");
-        // No model stored: the row exists but claims nothing.
-        let no_model = ComputerConfig {
-            decision: Some(ComputerDecisionConfig {
-                model: "   ".to_string(),
-                ..ComputerDecisionConfig::default()
-            }),
-            ..ComputerConfig::default()
-        };
-        let no_model_rows = egress_rows(&no_model, true);
-        assert!(no_model_rows[2].target.is_empty());
-        assert!(
-            !no_model_rows[2].enabled,
-            "an empty model cannot be a live decision destination"
+            3 + 2,
+            "two surface rows join the three axis rows"
         );
     }
 
@@ -1781,7 +1507,7 @@ mod tests {
                     }),
                     ..ComputerConfig::default()
                 };
-                let rows = egress_rows(&cfg, false);
+                let rows = egress_rows(&cfg);
                 let action = rows.iter().find(|r| r.name == EGRESS_ACTION).unwrap();
                 assert_eq!(
                     action.enabled,
@@ -1804,9 +1530,9 @@ mod tests {
             }),
             ..ComputerConfig::default()
         };
-        let legacy_rows = egress_rows(&legacy, false);
+        let legacy_rows = egress_rows(&legacy);
         assert!(
-            !legacy_rows[3].enabled,
+            !legacy_rows[2].enabled,
             "a plan-only row cannot act, so the channel is off"
         );
     }

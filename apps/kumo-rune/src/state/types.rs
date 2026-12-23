@@ -896,31 +896,6 @@ pub struct BotEditState {
     /// Survives same-bot syncs while the commit is pending and is
     /// dropped by the next sync once it is not.
     pub computer_rollback: Option<ComputerConfig>,
-    /// "Karar modeli" sub-block of the Bilgisayar section, open state.
-    /// Closed by default: the opt-in decision layer is not the section's
-    /// headline setting, and its closed header already carries state,
-    /// model and threshold.
-    pub decision_open: bool,
-    /// Model-id draft of the decision block. Seeded from
-    /// `ComputerDecisionConfig::model` by `sync_decision_edits` and
-    /// committed on Enter/blur (no debounce: a half-typed id must never
-    /// reach the server). While `focused_field` names it, the sync
-    /// leaves the typed value alone.
-    pub decision_model_edit: TextEdit,
-    /// Vault key-name draft, same seeding/commit rule as
-    /// [`Self::decision_model_edit`].
-    pub decision_vault_key_edit: TextEdit,
-    /// API-key draft: write-only. It is seeded from nowhere, leaves this
-    /// slot only as the `SetVaultKey` payload, and is wiped
-    /// (`TextEdit::replace_text`) once the save lands — the value is
-    /// never rendered back, logged, or stored on the profile.
-    pub decision_api_key_edit: TextEdit,
-    /// One in-flight `SetVaultKey` for the decision block's API key.
-    pub decision_key_saving: bool,
-    /// The decision block's own error line (validation and key-save
-    /// failures). Separate from `vault_error`, which belongs to the
-    /// Settings Vault pane's list.
-    pub decision_error: Option<String>,
 }
 
 impl Default for BotEditState {
@@ -957,12 +932,6 @@ impl Default for BotEditState {
             bot_id: None,
             computer: ComputerConfig::default(),
             computer_rollback: None,
-            decision_open: false,
-            decision_model_edit: TextEdit::default(),
-            decision_vault_key_edit: TextEdit::default(),
-            decision_api_key_edit: TextEdit::default(),
-            decision_key_saving: false,
-            decision_error: None,
         }
     }
 }

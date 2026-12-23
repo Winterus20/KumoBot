@@ -2378,7 +2378,8 @@ mod tests {
         // User holding control refuses computer_act before spawning.
         write_takeover_flag_at(&home, HOLDER_BOT, now_unix_secs()).expect("flag");
         let mut held = ComputerProxyHandler::new(id.clone(), None)
-            .with_takeover_flag_source(home.clone(), HOLDER_BOT);
+            .with_takeover_flag_source(home.clone(), HOLDER_BOT)
+            .with_takeover_park_timeout(Duration::from_millis(50));
         let refused = held
             .handle(&json!({
                 "jsonrpc": "2.0",

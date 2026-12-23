@@ -191,27 +191,6 @@ impl AppState {
             } else {
                 None
             },
-            decision_open: old.decision_open,
-            // A secret draft never rides a bot switch: the incoming bot
-            // has its own decision block, and an outgoing key draft is
-            // wiped with the outgoing draft.
-            decision_model_edit: if same_bot {
-                old.decision_model_edit
-            } else {
-                TextEdit::default()
-            },
-            decision_vault_key_edit: if same_bot {
-                old.decision_vault_key_edit
-            } else {
-                TextEdit::default()
-            },
-            decision_api_key_edit: if same_bot {
-                old.decision_api_key_edit
-            } else {
-                TextEdit::default()
-            },
-            decision_key_saving: same_bot && old.decision_key_saving,
-            decision_error: if same_bot { old.decision_error } else { None },
         };
         if let (Some(field), Some(value)) = (focused.as_deref(), focused_value) {
             self.bot_set_text_value(field, value);
@@ -225,12 +204,6 @@ impl AppState {
         if let Some(computer) = computer_draft {
             self.bot_edit.computer = computer;
         }
-        // The decision block's text drafts follow the stored
-        // `ComputerDecisionConfig` (never a field the user is typing in):
-        // a bot switch seeds fresh ids, a server echo adopts the
-        // confirmed copy, and a rejected commit's rollback rewinds them
-        // here instead of leaving the rejected text looking saved.
-        self.sync_decision_edits();
     }
 
     /// Record a text edit and (re)arm the ~700 ms debounce deadline.
@@ -640,18 +613,10 @@ mod computer_tests {
             // must ride along untouched when any surfaced field
             // changes, exactly like vm_placement above.
             approval_timeout_secs: Some(60),
-            // The decision layer rides along untouched too: a mode pick
-            // must never drop an opt-in the user configured.
-            decision: Some(kumo_proto::ComputerDecisionConfig {
-                enabled: true,
-                model: "gemini-decision-1".to_string(),
-                threshold_pct: 90,
-                vault_key: "gemini_decision".to_string(),
-            }),
-            // The flight axis rides along untouched for the same reason the
-            // decision block does: a mode pick must never clear a safety
-            // opt-in. A legacy plan-only row (`dry_run: true`, no written
-            // mode) still reads as Deneme through `effective_mode`.
+            // The flight axis rides along untouched: a mode pick must
+            // never clear a safety opt-in. A legacy plan-only row
+            // (`dry_run: true`, no written mode) still reads as Deneme
+            // through `effective_mode`.
             flight: Some(kumo_proto::ComputerFlightConfig {
                 dry_run: true,
                 ..Default::default()

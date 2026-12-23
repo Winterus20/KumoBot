@@ -3,16 +3,16 @@
 //!
 //! The order of operations is the security rule, not a detail: hard-class and
 //! password elements are rejected **before** any scoring, so a refused element
-//! can never appear as a candidate the decider might pick. Non-interactive and
+//! can never appear as a candidate. Non-interactive and
 //! offscreen elements are rejected next (they cannot be acted on).
 //!
 //! Scoring is lexical + role + order, with the order axis being the stable
 //! index tie-break only: two equally-named elements keep a `top_margin` of `0`,
-//! which is exactly the "ambiguous" signal the decider needs.
+//! which is exactly the "ambiguous" signal the caller needs.
 
 use crate::normalize::Key;
 
-/// Truncation ceiling for the candidate list (the decider's closed set).
+/// Truncation ceiling for the candidate list.
 pub const MAX_CANDIDATES: usize = 24;
 
 /// Minimum top score for a single candidate to count as a resolved target.
@@ -49,8 +49,7 @@ pub struct Candidate {
     pub element_token: String,
     /// Lexical + role score (`0.0..=0.95`).
     pub score: f32,
-    /// True for candidates inside the `0.15` ambiguity band of the top score
-    /// (the set a decider may arbitrate between).
+    /// True for candidates inside the `0.15` ambiguity band of the top score.
     pub is_margin: bool,
 }
 

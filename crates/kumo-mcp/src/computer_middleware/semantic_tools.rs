@@ -230,6 +230,112 @@ fn window_hint(state: &ComputerMiddlewareState, args: &Value) -> Option<(u32, i6
     state.semantic_window(args)
 }
 
+/// Extract a usable `(pid, window_id)` from a driver `list_windows` payload.
+///
+/// Prefers an explicitly focused/active/foreground window when present, skips
+/// KumoBot's own overlay windows, and parses either direct JSON objects or
+/// MCP `content[0].text` JSON strings.
+fn pick_window_from_list_payload(payload: &Value) -> Option<(u32, i64)> {
+    let sc = payload.get("structuredContent");
+    let windows = sc
+        .and_then(|s| {
+            s.get("windows")
+                .or_else(|| s.get("state").and_then(|st| st.get("windows")))
+                .and_then(Value::as_array)
+        })
+        .or_else(|| {
+            payload
+                .get("windows")
+                .or_else(|| payload.get("state").and_then(|st| st.get("windows")))
+                .and_then(Value::as_array)
+        })
+        .or_else(|| payload.as_array());
+
+    let parsed_text = if windows.is_none() {
+        payload
+            .get("content")
+            .and_then(Value::as_array)
+            .and_then(|blocks| {
+                blocks.iter().find_map(|block| {
+                    block
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .and_then(|t| serde_json::from_str::<Value>(t).ok())
+                })
+            })
+    } else {
+        None
+    };
+
+    let windows = windows.or_else(|| {
+        parsed_text.as_ref().and_then(|root| {
+            root.get("windows")
+                .or_else(|| root.get("state").and_then(|st| st.get("windows")))
+                .and_then(Value::as_array)
+                .or_else(|| root.as_array())
+        })
+    })?;
+
+    let mut fallback: Option<(u32, i64)> = None;
+    for win in windows {
+        let Some(obj) = win.as_object() else {
+            continue;
+        };
+        if obj.get("is_minimized").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let pid = obj
+            .get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let window_id = obj
+            .get("window_id")
+            .or_else(|| obj.get("windowId"))
+            .or_else(|| obj.get("hwnd"))
+            .or_else(|| obj.get("id"))
+            .and_then(Value::as_i64);
+        let (Some(pid), Some(window_id)) = (pid, window_id) else {
+            continue;
+        };
+        if pid == 0 || window_id == 0 {
+            continue;
+        }
+        let focused = obj
+            .get("is_focused")
+            .or_else(|| obj.get("focused"))
+            .or_else(|| obj.get("is_active"))
+            .or_else(|| obj.get("is_foreground"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if focused {
+            return Some((pid, window_id));
+        }
+        if fallback.is_none() {
+            fallback = Some((pid, window_id));
+        }
+    }
+    fallback
+}
+
+/// Resolve the target window from explicit args or the last read, and if
+/// neither is known yet (the model surface hides `list_windows`), auto-discover
+/// the foreground/first usable window from the driver once.
+async fn resolve_or_discover_window(
+    state: &ComputerMiddlewareState,
+    invoker: &mut dyn RawDriverInvoker,
+    args: &Value,
+) -> Option<(u32, i64)> {
+    if let Some(target) = window_hint(state, args) {
+        return Some(target);
+    }
+    let mut payload = invoker.invoke_raw("list_windows", json!({})).await.ok()?;
+    if is_error_result(&payload) {
+        return None;
+    }
+    crate::computer_middleware::filter_list_windows_result(&mut payload);
+    pick_window_from_list_payload(&payload)
+}
+
 /// The single fresh read these tools take: `content_only` (browser chrome
 /// skipped) and `compact` (decorative rows dropped) so the digest/tree stays
 /// bounded, and no screenshot (a text tool never pays for a frame).
@@ -881,7 +987,7 @@ pub(super) async fn execute_computer_find(
         }
     }
 
-    let Some((pid, window_id)) = window_hint(state, &args) else {
+    let Some((pid, window_id)) = resolve_or_discover_window(state, invoker, &args).await else {
         return Ok(tool_error_payload(
             "computer_find: hedef pencere bilinmiyor; bir pencere okuyun ya da `window`/`pid`+`window_id` verin"
                 .to_string(),
@@ -1150,7 +1256,7 @@ pub(super) async fn execute_computer_check(
         ));
     };
 
-    let Some((pid, window_id)) = window_hint(state, &args) else {
+    let Some((pid, window_id)) = resolve_or_discover_window(state, invoker, &args).await else {
         return Ok(tool_error_payload(
             "computer_check: hedef pencere bilinmiyor; bir pencere okuyun ya da `window`/`pid`+`window_id` verin"
                 .to_string(),
