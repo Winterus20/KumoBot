@@ -71,7 +71,8 @@ Toplam 112 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En 
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 224 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 225 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-24** — [2026-12-24 — Masaüstü Tek Tık Kısayolu (kumod + kumo-rune)](log/2026-12-24-masaustu-tek-tik-kisayolu.md)
 - **2026-12-23** — [2026-12-23 — Decision Katmanı Tamamen Kaldırıldı](log/2026-12-23-decision-katmani-kaldirildi.md)
 - **2026-12-23** — [2026-12-23 — Computer Use Denetim ve Düzeltme Dalgası](log/2026-12-23-computer-use-audit-fixes.md)
 - **2026-12-16** — [2026-12-16 — Computer Engine v2 — Faz 1, 2, 3 (kilitli plan v2.1 uygulaması)](log/2026-12-16-computer-engine-v2-faz-1-3.md)
@@ -86,7 +87,6 @@ Toplam 224 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-14** — [2026-12-14 — Sağ panel sadeleştirme (Bot/İş)](log/2026-12-14-sag-panel-sadelestirme.md)
 - **2026-12-14** — [MCP Klon Tembel Başlatma + Boşta Uyutma (2026-12-14)](log/2026-12-14-mcp-klon-tembel-uyutma.md)
 - **2026-12-14** — [2026-12-14 — KumoBot Uygulama İkonu (`E3 — Silk Hammock`) ve Native Rune Entegrasyonu](log/2026-12-14-uygulama-ikonu.md)
-- **2026-12-14** — [2026-12-14 — Computer Use: onay üçlüsü, araç sadeleştirme, hız ve etiket](log/2026-12-14-computer-use-onay-uclu-hiz-etiket.md)
 <!-- END GENERATED:log -->
 
 ---
