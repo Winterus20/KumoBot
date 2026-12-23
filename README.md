@@ -305,7 +305,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - **Katmanlı kapılar:** `-Fast` yalnız `cargo check`, `-Medium` check+test, varsayılan tam kapı (test+clippy+drift) yalnız push/teslim öncesi koşulur. Aynı anda tek cargo derlemesi çalıştırın (`Blocking waiting for file lock` görürseniz bekleyin).
 - **Test koşucusu:** `cargo nextest run -p <crate>` varsayılandır (doctestler nextest'te koşmaz; `kumo-proto` için ayrıca `cargo test -p kumo-proto` gerekir). Editörde `bacon [check|test|clippy]` izlemesi tanımlıdır.
 - **Hızlı başlatma:** `scripts/dev.ps1` kumod + kumo-rune debug derlemesini hazırlar ve kumod'u başlatır (taze binary'lerde hızlı yol); Rune arayüzünü ayrı terminalde `cargo run -p kumo-rune` ile açın.
-- **Masaüstü kısayolu (tek tık):** `KumoBot.lnk` → `scripts/start.ps1`; kumod çalışmıyorsa arka planda başlatır (loglar `.kumo-data\logs` altında), kaynaklar bayatsa debug derlemeyi tazeler, `/api/health` yeşil olunca `kumo-rune` penceresini açar. Rune kapanınca kumod arka planda kalır; Rune zaten açıksa ikinci pencere açmaz.
+- **Masaüstü kısayolu (tek tık):** `KumoBot.lnk` → `scripts/start.ps1`; kumod çalışmıyorsa arka planda başlatır (loglar `.kumo-data\logs` altında), kaynaklar bayatsa debug derlemeyi tazeler, `/api/health` yeşil olunca `kumo-rune` penceresini açar. Kısayolun başlattığı kumod, Rune penceresi kapanınca gizli bekçi tarafından durdurulur (log: `.kumo-data\logs\launcher-watcher.log`); `dev.ps1`/elle başlatılan hazır daemon etkilenmez ve açık kalır. Rune zaten açıksa ikinci pencere açmaz.
 
 ## Dokümantasyon
 

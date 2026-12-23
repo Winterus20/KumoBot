@@ -12,7 +12,11 @@
       - Otherwise a detached kumod is started (logs under <data-dir>\logs)
         and waited on until /api/health reports ok.
       - kumo-rune is launched detached and connected to the same base URL.
-        Closing Rune leaves kumod running (it is a 24/7 daemon).
+        When the launcher started kumod, a hidden watcher waits until no
+        kumo-rune process is left and then stops that kumod (brief Ctrl-C
+        attempt, forced termination if it is still alive after 2s). A kumod
+        that was already running (dev.ps1, another checkout) is never
+        stopped by the watcher.
 
     The shortcut runs this with Windows PowerShell:
       powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\start.ps1 -ShowErrorDialog
@@ -25,7 +29,10 @@ param(
     [string]$PluginsDir = "plugins",
     [switch]$ForceBuild,
     # Show a message box on failure (used by the desktop shortcut).
-    [switch]$ShowErrorDialog
+    [switch]$ShowErrorDialog,
+    # Internal: hidden watcher mode spawned by the launcher; waits for the
+    # Rune window to close and then stops the kumod PID the launcher started.
+    [int]$WatchKumodPid = 0
 )
 
 $ErrorActionPreference = "Stop"
@@ -149,7 +156,89 @@ function Test-SourcesNewer {
     return $false
 }
 
+# Sends CTRL_C_EVENT to kumod's (hidden) console so tokio's ctrl_c handler
+# runs the graceful daemon shutdown. Returns $false when the console cannot
+# be attached; the caller then falls back to Stop-Process -Force.
+function Send-KumodCtrlC {
+    param([int]$TargetPid)
+
+    try {
+        if (-not ("KumoConsoleCtrl" -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class KumoConsoleCtrl {
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool FreeConsole();
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool AttachConsole(uint dwProcessId);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool SetConsoleCtrlHandler(IntPtr handler, bool add);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GenerateConsoleCtrlEvent(uint ctrlEvent, uint processGroupId);
+}
+"@
+        }
+        [KumoConsoleCtrl]::FreeConsole() | Out-Null
+        if (-not [KumoConsoleCtrl]::AttachConsole([uint32]$TargetPid)) { return $false }
+        [KumoConsoleCtrl]::SetConsoleCtrlHandler([IntPtr]::Zero, $true) | Out-Null
+        $sent = [KumoConsoleCtrl]::GenerateConsoleCtrlEvent(0, 0)
+        [KumoConsoleCtrl]::FreeConsole() | Out-Null
+        [KumoConsoleCtrl]::SetConsoleCtrlHandler([IntPtr]::Zero, $false) | Out-Null
+        return $sent
+    }
+    catch {
+        return $false
+    }
+}
+
+# --- Hidden watcher mode: stop the launcher-owned daemon with the UI -------
+if ($WatchKumodPid -gt 0) {
+    $watchLog = Join-Path $logDir "launcher-watcher.log"
+    function Write-WatchLog {
+        param([string]$Message)
+        try {
+            Add-Content -Path $watchLog -Encoding UTF8 `
+                -Value ("[{0}] {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $Message)
+        }
+        catch {
+            # Best effort: the watcher must not die just because logging failed.
+        }
+    }
+
+    try {
+        Write-WatchLog "watcher started for kumod PID $WatchKumodPid"
+        while (@(Get-Process -Name kumo-rune -ErrorAction SilentlyContinue).Count -gt 0) {
+            Start-Sleep -Milliseconds 500
+        }
+        Start-Sleep -Milliseconds 300
+        $watched = Get-Process -Id $WatchKumodPid -ErrorAction SilentlyContinue
+        if ($watched -and $watched.ProcessName -eq "kumod") {
+            Write-WatchLog "kumo-rune closed; stopping kumod PID $WatchKumodPid"
+            $signaled = Send-KumodCtrlC -TargetPid $WatchKumodPid
+            if ($signaled) {
+                # Short grace only: a detached kumod often sits in its own
+                # process group where CTRL_C is ignored, so do not stall the
+                # close for the full daemon grace window with a dead signal.
+                try { $watched.WaitForExit(2000) | Out-Null } catch { }
+            }
+            if (Get-Process -Id $WatchKumodPid -ErrorAction SilentlyContinue) {
+                Write-WatchLog "kumod still alive after Ctrl-C wait; forcing stop"
+                try { Stop-Process -Id $WatchKumodPid -Force -ErrorAction Stop } catch { }
+            }
+            else {
+                Write-WatchLog "kumod stopped cleanly"
+            }
+        }
+        else {
+            Write-WatchLog "kumod PID $WatchKumodPid already gone"
+        }
+    }
+    catch {
+        Write-WatchLog ("watcher error: " + $_.Exception.Message)
+        try { Stop-Process -Id $WatchKumodPid -Force -ErrorAction SilentlyContinue } catch { }
+    }
+    exit 0
+}
+
 Push-Location $repoRoot
+$startedKumodPid = 0
 try {
     # --- Build when binaries are missing or stale --------------------------
     $referenceTime = $null
@@ -230,6 +319,7 @@ try {
         $kumodProc = Start-Process -FilePath $kumodExe -ArgumentList $kumodArgs `
             -WorkingDirectory $repoRoot -WindowStyle Hidden `
             -RedirectStandardOutput $kumodOut -RedirectStandardError $kumodErr -PassThru
+        $startedKumodPid = [int]$kumodProc.Id
     }
 
     # --- Wait for a healthy daemon -----------------------------------------
@@ -257,10 +347,12 @@ try {
     }
 
     # --- Open the Rune UI --------------------------------------------------
+    $uiPid = 0
     $runningRune = @(Get-Process -Name kumo-rune -ErrorAction SilentlyContinue |
         Where-Object { $_.Id -ne $selfPid })
     if ($runningRune.Count -gt 0) {
-        Write-Host "[start] kumo-rune is already open (PID $($runningRune[0].Id)); not opening a second window." -ForegroundColor Yellow
+        $uiPid = [int]$runningRune[0].Id
+        Write-Host "[start] kumo-rune is already open (PID $uiPid); not opening a second window." -ForegroundColor Yellow
     }
     else {
         $runeOut = Join-Path $logDir "kumo-rune.out.log"
@@ -284,12 +376,33 @@ try {
             Show-LogTail -Path $runeErr -Label "kumo-rune stderr"
             throw "kumo-rune exited right after launch (exit code $($runeProc.ExitCode))."
         }
-        Write-Host "[start] kumo-rune launched (PID $($runeProc.Id)), connected to $baseUrl." -ForegroundColor Green
+        $uiPid = [int]$runeProc.Id
+        Write-Host "[start] kumo-rune launched (PID $uiPid), connected to $baseUrl." -ForegroundColor Green
+    }
+
+    # --- Tie the launcher-owned daemon to the Rune window lifetime ---------
+    if ($startedKumodPid -gt 0 -and $uiPid -gt 0) {
+        $watchArgs = '-NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" -WatchKumodPid ' + $startedKumodPid
+        Start-Process -FilePath "powershell.exe" -ArgumentList $watchArgs `
+            -WorkingDirectory $repoRoot -WindowStyle Hidden | Out-Null
+        Write-Host "[start] kumod (PID $startedKumodPid) will stop automatically when the Rune window closes." -ForegroundColor Green
+    }
+    elseif ($reuseDaemon) {
+        Write-Host "[start] Reused kumod keeps running after Rune closes (it was not started by this launcher)." -ForegroundColor DarkGray
     }
 }
 catch {
     $message = $_.Exception.Message
     Write-Host "[start] ERROR: $message" -ForegroundColor Red
+    # If this run started kumod and no Rune window ended up open, do not leave
+    # the daemon behind: stop it the same way the watcher would have.
+    if ($startedKumodPid -gt 0 -and -not (Get-Process -Name kumo-rune -ErrorAction SilentlyContinue)) {
+        $null = Send-KumodCtrlC -TargetPid $startedKumodPid
+        Start-Sleep -Milliseconds 800
+        if (Get-Process -Id $startedKumodPid -ErrorAction SilentlyContinue) {
+            try { Stop-Process -Id $startedKumodPid -Force -ErrorAction SilentlyContinue } catch { }
+        }
+    }
     if ($ShowErrorDialog.IsPresent) {
         try {
             Add-Type -AssemblyName System.Windows.Forms
