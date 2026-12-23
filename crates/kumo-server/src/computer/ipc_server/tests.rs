@@ -23,8 +23,8 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use super::{
-    flight_gate_denial, flight_gate_verbs, model_surface_tools, model_tool_visible,
-    DaemonComputerEngineHandler,
+    detect_hard_class, flight_gate_denial, flight_gate_verbs, model_surface_tools,
+    model_tool_visible, DaemonComputerEngineHandler,
 };
 use crate::computer::replay_wire::{ReplayAttempt, MISS_PREDICATE};
 
@@ -614,5 +614,146 @@ async fn a_stored_plan_is_reused_only_over_the_picture_it_was_verified_on() {
         1,
         "a plan over a password field is never cached"
     );
+}
+
+#[test]
+fn detect_hard_class_folds_turkish_and_uses_word_boundaries() {
+    for (label, expected) in [
+        ("ŞİFRE", "identity_change"),
+        ("Şifre Gir", "identity_change"),
+        ("PAROLA", "identity_change"),
+        ("GÖNDER", "send"),
+        ("Send Email", "send"),
+        ("ÖDE", "pay"),
+        ("pay_now", "pay"),
+        ("YAYINLA", "publish"),
+        ("PAYLAŞ", "share"),
+        ("SİL", "delete"),
+        ("SIL", "delete"),
+    ] {
+        assert_eq!(
+            detect_hard_class("computer_act", &json!({ "target": label })),
+            Some(expected),
+            "expected hard class {expected} for {label:?}"
+        );
+    }
+
+    // Substring false positives must not trigger hard class.
+    for benign in ["silver", "payload", "display", "Silver Button", "display_name"] {
+        assert_eq!(
+            detect_hard_class("computer_act", &json!({ "target": benign })),
+            None,
+            "benign label {benign:?} must not trigger hard class"
+        );
+    }
+}
+
+#[tokio::test]
+async fn takeover_park_cancels_on_shutdown_signal() {
+    let mut h = harness("park_shutdown", ComputerMode::Computer, None).await;
+    let cc = std::sync::Arc::new(ComputerControl::new());
+    cc.take(&h.bot_id, "req_take");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    h.handler = DaemonComputerEngineHandler::new(
+        h.db.clone(),
+        kumo_mcp::McpManager::new(),
+        ApprovalGate::with_broadcaster(h.db.clone(), {
+            let (tx, _) = broadcast::channel(8);
+            tx
+        }),
+        crate::computer::ComputerSessionManager::new(Some(cc.clone())),
+        Some(cc.clone()),
+        std::sync::Arc::new(SixClocksSink::new(h.clocks_dir.clone())),
+        {
+            let (tx, _) = broadcast::channel(8);
+            tx
+        },
+    )
+    .with_shutdown(shutdown_rx);
+
+    let handler = h.handler.clone();
+    let bot_id = h.bot_id.clone();
+    let task = tokio::spawn(async move {
+        handler
+            .call_tool(ComputerToolCall {
+                bot_id,
+                tool_name: "computer_act".to_string(),
+                arguments: json!({ "steps": [{ "verb": "click", "target": "Kaydet" }] }),
+                action_id: Some("act_park_shutdown".to_string()),
+            })
+            .await
+    });
+
+    // Wait briefly until the call enters the parked state, then fire shutdown.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while cc.parked_calls(&h.bot_id) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("call must enter takeover park");
+
+    shutdown_tx.send(true).unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .expect("parked call must cancel promptly on shutdown")
+        .unwrap()
+        .unwrap();
+    assert!(result.is_error);
+    assert!(result.content.to_string().contains("shutdown_cancelled"));
+    assert_eq!(cc.parked_calls(&h.bot_id), 0);
+}
+
+#[tokio::test]
+async fn takeover_park_cancels_on_control_stop() {
+    let mut h = harness("park_stop", ComputerMode::Computer, None).await;
+    let cc = std::sync::Arc::new(ComputerControl::new());
+    cc.take(&h.bot_id, "req_take");
+    h.handler = DaemonComputerEngineHandler::new(
+        h.db.clone(),
+        kumo_mcp::McpManager::new(),
+        ApprovalGate::with_broadcaster(h.db.clone(), {
+            let (tx, _) = broadcast::channel(8);
+            tx
+        }),
+        crate::computer::ComputerSessionManager::new(Some(cc.clone())),
+        Some(cc.clone()),
+        std::sync::Arc::new(SixClocksSink::new(h.clocks_dir.clone())),
+        {
+            let (tx, _) = broadcast::channel(8);
+            tx
+        },
+    );
+
+    let handler = h.handler.clone();
+    let bot_id = h.bot_id.clone();
+    let task = tokio::spawn(async move {
+        handler
+            .call_tool(ComputerToolCall {
+                bot_id,
+                tool_name: "computer_act".to_string(),
+                arguments: json!({ "steps": [{ "verb": "click", "target": "Kaydet" }] }),
+                action_id: Some("act_park_stop".to_string()),
+            })
+            .await
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while cc.parked_calls(&h.bot_id) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("call must enter takeover park");
+
+    cc.stop(&h.bot_id);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .expect("parked call must cancel promptly on control stop")
+        .unwrap()
+        .unwrap();
+    assert!(result.is_error);
+    assert!(result.content.to_string().contains("takeover_stopped"));
+    assert_eq!(cc.parked_calls(&h.bot_id), 0);
 }
 

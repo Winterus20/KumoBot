@@ -189,12 +189,22 @@ fn spawn_browser_clone_ensure(state: &AppState, bot: &BotProfile) {
 const COMPUTER_ENSURE_FAILURE_THROTTLE: Duration = Duration::from_secs(60);
 
 /// Per-bot time of the last *failed* computer-clone ensure (see
-/// [`COMPUTER_ENSURE_FAILURE_THROTTLE`]). Entries are never pruned beyond
-/// a success clear below; they are as bounded as the bot ids ever warmed.
+/// [`COMPUTER_ENSURE_FAILURE_THROTTLE`]). Cleared on success and pruned on
+/// bot teardown (`forget_computer_ensure_failure`).
 static COMPUTER_ENSURE_LAST_FAILURE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 
 fn computer_ensure_failures() -> &'static Mutex<HashMap<String, Instant>> {
     COMPUTER_ENSURE_LAST_FAILURE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn forget_computer_ensure_failure(bot_id: &str) {
+    let Some(failures) = COMPUTER_ENSURE_LAST_FAILURE.get() else {
+        return;
+    };
+    let mut guard = failures
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.remove(bot_id);
 }
 
 fn computer_ensure_recently_failed(
@@ -937,6 +947,7 @@ async fn teardown_browser_clone(state: &AppState, bot_id: &str, remove_profile: 
     // counterpart lives in `kumo-agent` (outside this file's ownership)
     // and is intentionally not pruned from here.
     forget_clone_lock(bot_id);
+    forget_computer_ensure_failure(bot_id);
 }
 
 /// `<home>/computer/<bot_id>`, the parent of the profile/output dirs that
@@ -3016,6 +3027,44 @@ fn main() {
         assert!(
             !Arc::ptr_eq(&first, &second),
             "a pruned lock is recreated fresh on demand"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_bot_prunes_computer_ensure_failure_entry() {
+        let h = harness().await;
+        let bot = h
+            .state
+            .bot_manager
+            .create_bot(create_request(
+                "Failure Prune",
+                Some(computer_config(ComputerMode::Computer)),
+            ))
+            .await
+            .unwrap();
+        {
+            let failures = computer_ensure_failures();
+            let mut guard = failures.lock().unwrap_or_else(|p| p.into_inner());
+            record_computer_ensure_failure(&mut guard, &bot.id, Instant::now());
+            assert!(guard.contains_key(&bot.id), "precondition: failure recorded");
+        }
+
+        let Json(resp) = delete_bot(
+            State(h.state.clone()),
+            Path(bot.id.clone()),
+            Json(DeleteBotRequest {
+                mode: BotDeleteMode::Complete,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.mode, BotDeleteMode::Complete);
+
+        let failures = computer_ensure_failures();
+        let guard = failures.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(
+            !guard.contains_key(&bot.id),
+            "delete_bot must prune COMPUTER_ENSURE_LAST_FAILURE entry"
         );
     }
 }

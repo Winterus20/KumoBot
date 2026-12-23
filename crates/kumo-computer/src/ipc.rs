@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -17,6 +17,9 @@ use crate::engine::{ComputerEngineHandler, ComputerToolCall, ComputerToolResult}
 
 /// Maximum allowed size of a single NDJSON frame (16 MiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+const MAX_CONCURRENT_IPC_CONNECTIONS: usize = 32;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Returns the platform-appropriate local IPC endpoint for a given daemon PID.
 pub fn pipe_name_for_pid(pid: u32) -> String {
@@ -38,7 +41,7 @@ pub fn nonce_file_path(data_dir: &Path) -> PathBuf {
     data_dir.join("computer").join("ipc.nonce")
 }
 
-/// Generates a 256-bit random hex nonce (64 lowercase hex characters).
+/// Generates a 64-character lowercase hex nonce from two UUIDv4s (244-bit effective entropy).
 pub fn generate_nonce() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
@@ -119,19 +122,20 @@ pub enum PipeResponse {
 
 async fn read_frame<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<Option<String>> {
     let mut line = String::new();
-    let mut limited = reader.take((MAX_IPC_FRAME_BYTES + 1) as u64);
+    // Allow up to MAX_IPC_FRAME_BYTES payload plus `\r\n`.
+    let mut limited = reader.take((MAX_IPC_FRAME_BYTES + 2) as u64);
     let n = limited.read_line(&mut line).await?;
     if n == 0 {
         return Ok(None);
     }
-    if n > MAX_IPC_FRAME_BYTES || (n == MAX_IPC_FRAME_BYTES + 1 && !line.ends_with('\n')) {
+    while line.ends_with('\n') || line.ends_with('\r') {
+        line.pop();
+    }
+    if line.len() > MAX_IPC_FRAME_BYTES {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             format!("IPC frame exceeds {MAX_IPC_FRAME_BYTES} byte limit"),
         ));
-    }
-    while line.ends_with('\n') || line.ends_with('\r') {
-        line.pop();
     }
     Ok(Some(line))
 }
@@ -160,19 +164,41 @@ async fn handle_connection<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    handle_connection_with_timeout(stream, expected_nonce, handler, HANDSHAKE_TIMEOUT).await;
+}
+
+async fn handle_connection_with_timeout<S>(
+    stream: S,
+    expected_nonce: String,
+    handler: Arc<dyn ComputerEngineHandler>,
+    handshake_timeout: Duration,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
 
-    // First frame MUST be a valid Handshake; fail closed on anything else.
-    let first_line = match read_frame(&mut reader).await {
-        Ok(Some(line)) => line,
-        Ok(None) => return,
-        Err(err) => {
+    // First frame MUST be a valid Handshake within the timeout; fail closed on anything else.
+    let first_line = match tokio::time::timeout(handshake_timeout, read_frame(&mut reader)).await {
+        Ok(Ok(Some(line))) => line,
+        Ok(Ok(None)) => return,
+        Ok(Err(err)) => {
             let _ = write_frame(
                 &mut write_half,
                 &PipeResponse::Error {
                     code: "framing_error".to_string(),
                     message: err.to_string(),
+                },
+            )
+            .await;
+            return;
+        }
+        Err(_) => {
+            let _ = write_frame(
+                &mut write_half,
+                &PipeResponse::Error {
+                    code: "handshake_timeout".to_string(),
+                    message: "IPC handshake timed out".to_string(),
                 },
             )
             .await;
@@ -195,8 +221,8 @@ async fn handle_connection<S>(
         }
     };
 
-    match first_req {
-        PipeRequest::Handshake { nonce, bot_id: _ } => {
+    let bound_bot_id = match first_req {
+        PipeRequest::Handshake { nonce, bot_id } => {
             if !verify_nonce(&expected_nonce, &nonce) {
                 let _ = write_frame(
                     &mut write_half,
@@ -214,6 +240,7 @@ async fn handle_connection<S>(
             {
                 return;
             }
+            bot_id
         }
         _ => {
             let _ = write_frame(
@@ -226,7 +253,7 @@ async fn handle_connection<S>(
             .await;
             return;
         }
-    }
+    };
 
     // Authenticated request loop (no 180s request timeout).
     loop {
@@ -263,34 +290,50 @@ async fn handle_connection<S>(
 
         let resp = match req {
             PipeRequest::Ping => PipeResponse::Pong,
-            PipeRequest::ListTools { bot_id } => match handler.list_tools(&bot_id).await {
-                Ok(tools) => PipeResponse::ToolsList { tools },
-                Err(message) => PipeResponse::Error {
-                    code: "handler_error".to_string(),
-                    message,
-                },
-            },
+            PipeRequest::ListTools { bot_id } => {
+                if !bound_bot_id.is_empty() && bot_id != bound_bot_id {
+                    PipeResponse::Error {
+                        code: "unauthorized".to_string(),
+                        message: "bot_id does not match handshake".to_string(),
+                    }
+                } else {
+                    match handler.list_tools(&bot_id).await {
+                        Ok(tools) => PipeResponse::ToolsList { tools },
+                        Err(message) => PipeResponse::Error {
+                            code: "handler_error".to_string(),
+                            message,
+                        },
+                    }
+                }
+            }
             PipeRequest::CallTool {
                 bot_id,
                 tool_name,
                 arguments,
                 action_id,
             } => {
-                let call = ComputerToolCall {
-                    bot_id,
-                    tool_name,
-                    arguments,
-                    action_id,
-                };
-                match handler.call_tool(call).await {
-                    Ok(res) => PipeResponse::ToolResult {
-                        content: res.content,
-                        is_error: res.is_error,
-                    },
-                    Err(message) => PipeResponse::Error {
-                        code: "handler_error".to_string(),
-                        message,
-                    },
+                if !bound_bot_id.is_empty() && bot_id != bound_bot_id {
+                    PipeResponse::Error {
+                        code: "unauthorized".to_string(),
+                        message: "bot_id does not match handshake".to_string(),
+                    }
+                } else {
+                    let call = ComputerToolCall {
+                        bot_id,
+                        tool_name,
+                        arguments,
+                        action_id,
+                    };
+                    match handler.call_tool(call).await {
+                        Ok(res) => PipeResponse::ToolResult {
+                            content: res.content,
+                            is_error: res.is_error,
+                        },
+                        Err(message) => PipeResponse::Error {
+                            code: "handler_error".to_string(),
+                            message,
+                        },
+                    }
                 }
             }
             PipeRequest::Handshake { .. } => PipeResponse::Error {
@@ -312,6 +355,8 @@ pub fn spawn_ipc_server(
     handler: Arc<dyn ComputerEngineHandler>,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<JoinHandle<()>> {
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CONNECTIONS));
+
     #[cfg(windows)]
     {
         use tokio::net::windows::named_pipe::ServerOptions;
@@ -326,6 +371,18 @@ pub fn spawn_ipc_server(
                 if *shutdown.borrow() {
                     break;
                 }
+                let permit = tokio::select! {
+                    res = Arc::clone(&semaphore).acquire_owned() => match res {
+                        Ok(permit) => permit,
+                        Err(_) => break,
+                    },
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                };
                 tokio::select! {
                     res = server.connect() => {
                         match res {
@@ -334,6 +391,7 @@ pub fn spawn_ipc_server(
                                 let next_nonce = expected_nonce.clone();
                                 let next_handler = Arc::clone(&handler);
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     handle_connection(connected, next_nonce, next_handler).await;
                                 });
                                 match ServerOptions::new()
@@ -383,6 +441,18 @@ pub fn spawn_ipc_server(
                 if *shutdown.borrow() {
                     break;
                 }
+                let permit = tokio::select! {
+                    res = Arc::clone(&semaphore).acquire_owned() => match res {
+                        Ok(permit) => permit,
+                        Err(_) => break,
+                    },
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                };
                 tokio::select! {
                     res = listener.accept() => {
                         match res {
@@ -390,6 +460,7 @@ pub fn spawn_ipc_server(
                                 let next_nonce = expected_nonce.clone();
                                 let next_handler = Arc::clone(&handler);
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     handle_connection(stream, next_nonce, next_handler).await;
                                 });
                             }
@@ -702,5 +773,145 @@ mod tests {
 
         let _ = tx.send(true);
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn read_frame_accepts_exact_limit_and_rejects_oversized() {
+        let exact_lf = vec![b'a'; MAX_IPC_FRAME_BYTES];
+        let mut buf_lf = exact_lf.clone();
+        buf_lf.push(b'\n');
+        let mut reader_lf = BufReader::new(std::io::Cursor::new(buf_lf));
+        let parsed_lf = read_frame(&mut reader_lf)
+            .await
+            .expect("exact LF frame succeeds")
+            .expect("frame present");
+        assert_eq!(parsed_lf.len(), MAX_IPC_FRAME_BYTES);
+
+        let mut buf_crlf = exact_lf;
+        buf_crlf.extend_from_slice(b"\r\n");
+        let mut reader_crlf = BufReader::new(std::io::Cursor::new(buf_crlf));
+        let parsed_crlf = read_frame(&mut reader_crlf)
+            .await
+            .expect("exact CRLF frame succeeds")
+            .expect("frame present");
+        assert_eq!(parsed_crlf.len(), MAX_IPC_FRAME_BYTES);
+
+        let mut oversized = vec![b'a'; MAX_IPC_FRAME_BYTES + 1];
+        oversized.push(b'\n');
+        let mut reader_over = BufReader::new(std::io::Cursor::new(oversized));
+        let err = read_frame(&mut reader_over)
+            .await
+            .expect_err("oversized frame must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn bound_bot_id_rejects_mismatched_requests() {
+        let (server_stream, client_stream) = tokio::io::duplex(4096);
+        let nonce = generate_nonce();
+        let expected_nonce = nonce.clone();
+        let server_task = tokio::spawn(async move {
+            handle_connection(server_stream, expected_nonce, Arc::new(EchoHandler)).await;
+        });
+
+        let (r, mut w) = tokio::io::split(client_stream);
+        let mut reader = BufReader::new(r);
+
+        write_frame(
+            &mut w,
+            &PipeRequest::Handshake {
+                nonce,
+                bot_id: "bot_alpha".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        let hs: PipeResponse =
+            serde_json::from_str(&read_frame(&mut reader).await.unwrap().unwrap()).unwrap();
+        assert_eq!(hs, PipeResponse::HandshakeOk);
+
+        // Mismatched ListTools must be rejected with unauthorized.
+        write_frame(
+            &mut w,
+            &PipeRequest::ListTools {
+                bot_id: "bot_beta".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        let list_resp: PipeResponse =
+            serde_json::from_str(&read_frame(&mut reader).await.unwrap().unwrap()).unwrap();
+        assert!(matches!(
+            list_resp,
+            PipeResponse::Error { ref code, .. } if code == "unauthorized"
+        ));
+
+        // Mismatched CallTool must also be rejected with unauthorized.
+        write_frame(
+            &mut w,
+            &PipeRequest::CallTool {
+                bot_id: "bot_beta".to_string(),
+                tool_name: "click".to_string(),
+                arguments: json!({}),
+                action_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        let call_resp: PipeResponse =
+            serde_json::from_str(&read_frame(&mut reader).await.unwrap().unwrap()).unwrap();
+        assert!(matches!(
+            call_resp,
+            PipeResponse::Error { ref code, .. } if code == "unauthorized"
+        ));
+
+        // Matching bot_id continues to succeed on the same connection.
+        write_frame(
+            &mut w,
+            &PipeRequest::ListTools {
+                bot_id: "bot_alpha".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        let ok_resp: PipeResponse =
+            serde_json::from_str(&read_frame(&mut reader).await.unwrap().unwrap()).unwrap();
+        assert!(matches!(ok_resp, PipeResponse::ToolsList { .. }));
+
+        drop(w);
+        drop(reader);
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("server task closes promptly after client disconnects")
+            .expect("server task join");
+    }
+
+    #[tokio::test]
+    async fn handshake_timeout_rejects_idle_client() {
+        let (server_stream, client_stream) = tokio::io::duplex(1024);
+        let nonce = generate_nonce();
+        let server_task = tokio::spawn(async move {
+            handle_connection_with_timeout(
+                server_stream,
+                nonce,
+                Arc::new(EchoHandler),
+                Duration::from_millis(30),
+            )
+            .await;
+        });
+
+        let (r, _w) = tokio::io::split(client_stream);
+        let mut reader = BufReader::new(r);
+        let raw = read_frame(&mut reader)
+            .await
+            .expect("read timeout error frame")
+            .expect("error frame present");
+        let resp: PipeResponse = serde_json::from_str(&raw).unwrap();
+        assert!(matches!(
+            resp,
+            PipeResponse::Error { ref code, .. } if code == "handshake_timeout"
+        ));
+        assert!(read_frame(&mut reader).await.unwrap().is_none());
+        let _ = server_task.await;
     }
 }

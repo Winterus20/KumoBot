@@ -113,11 +113,90 @@ fn overlay_api_base(opts: &DaemonOptions) -> String {
     format!("http://{host}:{}", opts.port)
 }
 
+/// Owns the daemon's ComputerEngine IPC server task, shutdown channel, and
+/// on-disk nonce file so [`crate::lifecycle::RunningDaemon::shutdown`] can stop
+/// the server cleanly and remove the nonce file instead of leaking them.
+pub(crate) struct IpcServerHandle {
+    shutdown_tx: Option<tokio::sync::watch::Sender<bool>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    nonce_file: std::path::PathBuf,
+}
+
+impl IpcServerHandle {
+    pub(crate) async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(mut task) = self.task.take() {
+            tokio::select! {
+                res = &mut task => {
+                    if let Err(err) = res {
+                        warn!(error = %err, "computer-engine IPC server task join error");
+                    }
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
+                    warn!("shutdown: aborting computer-engine IPC server task after 2s");
+                    task.abort();
+                }
+            }
+        }
+        Self::remove_nonce_file(&self.nonce_file);
+    }
+
+    fn remove_nonce_file(path: &std::path::Path) {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to remove computer-engine IPC nonce file"
+            ),
+        }
+    }
+}
+
+impl Drop for IpcServerHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(true);
+            if let Some(task) = self.task.take() {
+                task.abort();
+            }
+            Self::remove_nonce_file(&self.nonce_file);
+        }
+    }
+}
+
 /// Initialize SQLite, Vault, ApprovalGate, PluginManager, MemoryEngine, BotManager, McpManager,
 /// and AgentLoop without binding a TCP listener yet.
 pub async fn bootstrap_state(
     opts: &DaemonOptions,
 ) -> Result<(AppState, mpsc::Receiver<LuauChannelMessage>)> {
+    let (state, channel_rx, _) = bootstrap_inner(opts, false).await?;
+    Ok((state, channel_rx))
+}
+
+/// Initialize daemon state plus the ComputerEngine IPC server handle owned by
+/// [`crate::lifecycle::RunningDaemon`].
+pub(crate) async fn bootstrap_daemon_state(
+    opts: &DaemonOptions,
+) -> Result<(
+    AppState,
+    mpsc::Receiver<LuauChannelMessage>,
+    Option<IpcServerHandle>,
+)> {
+    bootstrap_inner(opts, true).await
+}
+
+async fn bootstrap_inner(
+    opts: &DaemonOptions,
+    start_ipc: bool,
+) -> Result<(
+    AppState,
+    mpsc::Receiver<LuauChannelMessage>,
+    Option<IpcServerHandle>,
+)> {
     std::fs::create_dir_all(&opts.data_dir)
         .with_context(|| format!("failed to create data dir {}", opts.data_dir.display()))?;
 
@@ -334,7 +413,8 @@ pub async fn bootstrap_state(
 
     // Start the unified Named-Pipe / UDS ComputerEngine IPC server and publish
     // its endpoint + nonce file to `kumo-mcp::proxy` (never via env vars).
-    {
+    let mut ipc_handle = None;
+    if start_ipc {
         let nonce = kumo_computer::ipc::generate_nonce();
         let nonce_file = kumo_computer::ipc::nonce_file_path(&opts.data_dir);
         let pipe_name = kumo_computer::ipc::pipe_name_for_pid(std::process::id());
@@ -356,20 +436,20 @@ pub async fn bootstrap_state(
                     handler,
                     ipc_shutdown_rx,
                 ) {
-                    Ok(_handle) => {
-                        static IPC_SHUTDOWN_KEEPALIVE: std::sync::OnceLock<
-                            std::sync::Mutex<Vec<tokio::sync::watch::Sender<bool>>>,
-                        > = std::sync::OnceLock::new();
-                        if let Ok(mut guard) = IPC_SHUTDOWN_KEEPALIVE
-                            .get_or_init(|| std::sync::Mutex::new(Vec::new()))
-                            .lock()
-                        {
-                            guard.push(ipc_shutdown_tx);
-                        }
-                        kumo_mcp::proxy::publish_daemon_ipc_target(pipe_name.clone(), nonce_file);
+                    Ok(task) => {
+                        kumo_mcp::proxy::publish_daemon_ipc_target(
+                            pipe_name.clone(),
+                            nonce_file.clone(),
+                        );
+                        ipc_handle = Some(IpcServerHandle {
+                            shutdown_tx: Some(ipc_shutdown_tx),
+                            task: Some(task),
+                            nonce_file,
+                        });
                         info!(pipe = %pipe_name, "started computer-engine IPC server");
                     }
                     Err(err) => {
+                        IpcServerHandle::remove_nonce_file(&nonce_file);
                         warn!(
                             pipe = %pipe_name,
                             error = %err,
@@ -452,7 +532,7 @@ pub async fn bootstrap_state(
         }
     });
 
-    Ok((state, channel_rx))
+    Ok((state, channel_rx, ipc_handle))
 }
 
 #[cfg(test)]
@@ -485,7 +565,7 @@ mod tests {
         let daemon = start_daemon(DaemonOptions {
             host: "127.0.0.1".to_string(),
             port: 0,
-            data_dir,
+            data_dir: data_dir.clone(),
             plugins_dir,
             workspace_dir: root.clone(),
             auto_approve_builtin_plugins: true,
@@ -504,7 +584,17 @@ mod tests {
         );
         assert_ne!(daemon.addr.port(), 0);
 
+        let nonce_file = kumo_computer::ipc::nonce_file_path(&data_dir);
+        assert!(
+            nonce_file.exists(),
+            "IPC nonce file should exist while daemon is running"
+        );
+
         daemon.shutdown().await.expect("graceful shutdown");
+        assert!(
+            !nonce_file.exists(),
+            "IPC nonce file must be removed on daemon shutdown"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -146,12 +146,36 @@ fn parse_markdown_element_index(line: &str) -> Option<(usize, u64)> {
 }
 
 fn is_markdown_tree_line(line: &str) -> Option<usize> {
-    let trimmed = line.trim_start();
-    if trimmed.starts_with("- ") {
-        Some(line.len() - trimmed.len())
-    } else {
-        None
+    if let Some((indent, _)) = parse_markdown_element_index(line) {
+        return Some(indent);
     }
+    let trimmed = line.trim_start();
+    let after_dash = trimmed.strip_prefix("- ")?;
+    let indent = line.len() - trimmed.len();
+    // Unindexed tree rows (such as `- Window "Edge"`) start with a
+    // PascalCase UIA role token (ASCII uppercase initial, alphanumeric or
+    // `_` only), optionally followed by whitespace + `"label"`, `[attrs]`,
+    // `actions=`, or `value=`. Indented markdown list continuations inside
+    // multi-line node labels (e.g. `- item`, `- foo bar`, `- 1. step`)
+    // fail this check instead of masquerading as tree nodes.
+    let (role, rest) = match after_dash.find(char::is_whitespace) {
+        Some(pos) => (&after_dash[..pos], after_dash[pos..].trim_start()),
+        None => (after_dash, ""),
+    };
+    let mut chars = role.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_uppercase() || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    if !rest.is_empty()
+        && !rest.starts_with('"')
+        && !rest.starts_with('[')
+        && !rest.starts_with("actions=")
+        && !rest.starts_with("value=")
+    {
+        return None;
+    }
+    Some(indent)
 }
 
 fn normalize_element_role(role: &str) -> String {
@@ -516,12 +540,15 @@ fn compress_structural_wrappers(lines: Vec<String>) -> (Vec<String>, usize) {
     // A removed wrapper's shift is only known once its first child shows up.
     let mut awaiting_child: Option<usize> = None;
     let mut dropped = 0usize;
+    let mut last_line_kept = true;
     let mut out = Vec::with_capacity(lines.len());
 
     for line in lines {
         let Some(orig_indent) = is_markdown_tree_line(&line) else {
-            // Continuation / blank rows stay verbatim.
-            out.push(line);
+            // Continuation / blank rows stay verbatim only when their owning row survived.
+            if last_line_kept {
+                out.push(line);
+            }
             continue;
         };
         // Rows whose indent is not deeper than a removed wrapper are outside
@@ -544,8 +571,10 @@ fn compress_structural_wrappers(lines: Vec<String>) -> (Vec<String>, usize) {
         if structural_wrapper_indent(&line).is_some() {
             awaiting_child = Some(orig_indent);
             dropped += 1;
+            last_line_kept = false;
             continue;
         }
+        last_line_kept = true;
         if shift_total > 0 && orig_indent >= shift_total {
             out.push(format!(
                 "{}{}",
@@ -2036,6 +2065,62 @@ mod tests {
                 .unwrap()
                 .len(),
             10
+        );
+    }
+
+    #[test]
+    fn continuation_bullet_lines_are_not_misclassified_as_tree_nodes() {
+        assert_eq!(is_markdown_tree_line("- [47] Document \"Home\""), Some(0));
+        assert_eq!(is_markdown_tree_line("- Window \"Edge\""), Some(0));
+        assert_eq!(is_markdown_tree_line("  - Group"), Some(2));
+        assert_eq!(is_markdown_tree_line("  - item one"), None);
+        assert_eq!(is_markdown_tree_line("    - Bullet continuation"), None);
+        assert_eq!(is_markdown_tree_line("  - 1. numbered item"), None);
+        assert_eq!(is_markdown_tree_line("  - [todo] note"), None);
+
+        // Chrome multi-line label with `- item` bullets is dropped with its
+        // owning chrome node, while a Document child's shallow `- item`
+        // continuation does not prematurely terminate `doc_indent`.
+        let md = concat!(
+            "- Window \"Edge\"\n",
+            "  - [0] Button \"Bookmarks:\n",
+            "    - chrome item 1\n",
+            "    - chrome item 2\"\n",
+            "  - [1] Document \"Home\" [value=\"https://x.com/\" id=RootWebArea]\n",
+            "    - [2] StaticText \"Checklist:\n",
+            "- doc item at zero indent\n",
+            "  - Nested bullet\"\n",
+            "    - [3] Button \"Submit\" actions=[invoke]",
+        );
+        let out =
+            annotate_and_project_markdown(md, &fixture_snapshot(&[]), true, false, false, None);
+        assert!(!out.contains("chrome item 1"), "{out}");
+        assert!(!out.contains("chrome item 2"), "{out}");
+        assert!(out.contains("- doc item at zero indent"), "{out}");
+        assert!(out.contains("  - Nested bullet\""), "{out}");
+        assert!(out.contains("[3] Button \"Submit\""), "{out}");
+    }
+
+    #[test]
+    fn compress_structural_wrappers_tracks_last_line_kept_for_continuations() {
+        let lines = vec![
+            "- [1] Document \"Home\"".to_string(),
+            "  - [2] Group".to_string(),
+            "".to_string(),
+            "    - [3] Group".to_string(),
+            "      - [4] Pane".to_string(),
+            "        - [5] StaticText \"Notes:\n  - bullet one\"".to_string(),
+            "  - bullet two".to_string(),
+        ];
+        let (out, dropped) = compress_structural_wrappers(lines);
+        assert_eq!(dropped, 3);
+        assert_eq!(
+            out,
+            vec![
+                "- [1] Document \"Home\"".to_string(),
+                "  - [5] StaticText \"Notes:\n  - bullet one\"".to_string(),
+                "  - bullet two".to_string(),
+            ]
         );
     }
 }

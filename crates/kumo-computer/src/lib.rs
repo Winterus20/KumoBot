@@ -19,7 +19,7 @@
 //! when none does (contract `brain/research/2026-12-12-computer-use-faz-d-kontrat.md`
 //! §2 and §5.1).
 
-mod normalize;
+pub mod normalize;
 
 pub mod browser_route;
 pub mod clocks;
@@ -60,8 +60,9 @@ pub use resolve::{
     lexical_score, resolve, Candidate, ElementDescriptor, ResolveOutcome, MAX_CANDIDATES,
 };
 pub use semantic::{
-    parse_act_steps, plan_step, predicate_holds, unverified_repeat_denial, ActStep, PredicateKind,
-    SemanticError, StepPlan, StepVerb, MAX_REPEAT, MAX_STEPS, MAX_STEP_WAIT_MS,
+    parse_act_steps, plan_step, predicate_holds, unverified_repeat_denial,
+    unverified_repeat_denial_with_elements, unverified_repeat_denial_with_resolved, ActStep,
+    PredicateKind, SemanticError, StepPlan, StepVerb, MAX_REPEAT, MAX_STEPS, MAX_STEP_WAIT_MS,
 };
 pub use settle::{
     settle_class, settle_plan, wait_for_settle, ChangeProbe, ProbeOutcome, SettleClass, SettlePlan,

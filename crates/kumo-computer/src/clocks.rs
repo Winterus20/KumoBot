@@ -113,7 +113,7 @@ mod tests {
             action_id: "act_1".to_string(),
             tool_name: "click".to_string(),
             driver_wiring: DriverWiring::NamedPipeRpc,
-            flight_mode: "assisted".to_string(),
+            flight_mode: "drive".to_string(),
             outcome: "ok".to_string(),
             observe_ms: Some(12),
             transport_ms: None,
@@ -144,6 +144,7 @@ mod tests {
         let parsed: serde_json::Value =
             serde_json::from_str(lines[0]).expect("line should be valid JSON");
         assert_eq!(parsed["driver_wiring"], "named_pipe_rpc");
+        assert_eq!(parsed["flight_mode"], "drive");
         assert_eq!(parsed["observe_ms"], 12);
         assert!(parsed["transport_ms"].is_null());
         assert!(parsed["settle_ms"].is_null());

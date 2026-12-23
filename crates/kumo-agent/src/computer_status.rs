@@ -45,11 +45,12 @@ pub(crate) fn build_computer_status_update(config: &ComputerConfig) -> Option<St
         return None;
     }
     Some(format!(
-        "<system-update type=\"computer\">mode={} permission={} profile={} captcha={} {}</system-update>",
+        "<system-update type=\"computer\">mode={} permission={} profile={} captcha={} flight={} {}</system-update>",
         mode_str(config.mode),
         permission_str(config.permission_level),
         profile_str(config.browser_profile),
         captcha_str(config.captcha_policy),
+        kumo_computer::flight_label(config.flight.as_ref()),
         risk_expectation_str(config.permission_level),
     ))
 }
@@ -250,7 +251,7 @@ mod tests {
             ))
             .as_deref(),
             Some(
-                "<system-update type=\"computer\">mode=browser permission=open profile=isolated captcha=try \
+                "<system-update type=\"computer\">mode=browser permission=open profile=isolated captcha=try flight=drive \
                  risk=ignored: open mode asks nothing, hard classes included; `risk` only labels the audit row</system-update>"
             )
         );
@@ -267,7 +268,7 @@ mod tests {
             ))
             .as_deref(),
             Some(
-                "<system-update type=\"computer\">mode=computer permission=ask_all profile=real captcha=handback \
+                "<system-update type=\"computer\">mode=computer permission=ask_all profile=real captcha=handback flight=drive \
                  risk=optional: ask_all mode asks for every changing action regardless of the claim; `risk` only labels the audit row</system-update>"
             )
         );
@@ -284,7 +285,7 @@ mod tests {
             ))
             .as_deref(),
             Some(
-                "<system-update type=\"computer\">mode=vm permission=ask_all profile=isolated captcha=never \
+                "<system-update type=\"computer\">mode=vm permission=ask_all profile=isolated captcha=never flight=drive \
                  risk=optional: ask_all mode asks for every changing action regardless of the claim; `risk` only labels the audit row</system-update>"
             )
         );
@@ -304,7 +305,7 @@ mod tests {
         .expect("automatic mode produces a block");
         assert_eq!(
             block,
-            "<system-update type=\"computer\">mode=computer permission=automatic profile=isolated captcha=try \
+            "<system-update type=\"computer\">mode=computer permission=automatic profile=isolated captcha=try flight=drive \
              risk=required: automatic mode requires every computer action to carry `risk` (\"low\" for a routine, harmless step, \"high\" for an irreversible or hard consequence); a call with no claim asks, and the hard class (send/delete/pay/share/publish/identity) always asks</system-update>"
         );
         assert!(block.contains("a call with no claim asks"), "{block}");
@@ -339,7 +340,7 @@ mod tests {
                     BrowserProfileKind::Real,
                     CaptchaPolicy::Never,
                 ),
-                "<system-update type=\"computer\">mode=browser permission=ask_all profile=real captcha=never risk=optional: ask_all mode asks for every changing action regardless of the claim; `risk` only labels the audit row</system-update>",
+                "<system-update type=\"computer\">mode=browser permission=ask_all profile=real captcha=never flight=drive risk=optional: ask_all mode asks for every changing action regardless of the claim; `risk` only labels the audit row</system-update>",
             ),
             (
                 cfg(
@@ -348,7 +349,7 @@ mod tests {
                     BrowserProfileKind::Isolated,
                     CaptchaPolicy::Try,
                 ),
-                "<system-update type=\"computer\">mode=computer permission=automatic profile=isolated captcha=try risk=required: automatic mode requires every computer action to carry `risk` (\"low\" for a routine, harmless step, \"high\" for an irreversible or hard consequence); a call with no claim asks, and the hard class (send/delete/pay/share/publish/identity) always asks</system-update>",
+                "<system-update type=\"computer\">mode=computer permission=automatic profile=isolated captcha=try flight=drive risk=required: automatic mode requires every computer action to carry `risk` (\"low\" for a routine, harmless step, \"high\" for an irreversible or hard consequence); a call with no claim asks, and the hard class (send/delete/pay/share/publish/identity) always asks</system-update>",
             ),
             (
                 cfg(
@@ -357,7 +358,7 @@ mod tests {
                     BrowserProfileKind::Real,
                     CaptchaPolicy::Handback,
                 ),
-                "<system-update type=\"computer\">mode=vm permission=open profile=real captcha=handback risk=ignored: open mode asks nothing, hard classes included; `risk` only labels the audit row</system-update>",
+                "<system-update type=\"computer\">mode=vm permission=open profile=real captcha=handback flight=drive risk=ignored: open mode asks nothing, hard classes included; `risk` only labels the audit row</system-update>",
             ),
         ];
         for (config, expected) in cases {
@@ -457,5 +458,61 @@ mod tests {
             suffix.contains(UWP_HINT) && !suffix.contains("priority="),
             "UWP hint stays, priority line must not be duplicated: {suffix}"
         );
+    }
+
+    #[test]
+    fn flight_field_reflects_configured_flight_mode() {
+        use kumo_proto::bot::{ComputerFlightConfig, ComputerFlightMode};
+
+        for (flight, expected_token) in [
+            (
+                ComputerFlightConfig {
+                    mode: ComputerFlightMode::Drive,
+                    dry_run: false,
+                },
+                "flight=drive",
+            ),
+            (
+                ComputerFlightConfig {
+                    mode: ComputerFlightMode::Background,
+                    dry_run: false,
+                },
+                "flight=background",
+            ),
+            (
+                ComputerFlightConfig {
+                    mode: ComputerFlightMode::Guide,
+                    dry_run: false,
+                },
+                "flight=guide",
+            ),
+            (
+                ComputerFlightConfig {
+                    mode: ComputerFlightMode::DryRun,
+                    dry_run: false,
+                },
+                "flight=dry_run",
+            ),
+            (
+                ComputerFlightConfig {
+                    mode: ComputerFlightMode::Drive,
+                    dry_run: true,
+                },
+                "flight=dry_run",
+            ),
+        ] {
+            let mut config = cfg(
+                ComputerMode::Computer,
+                ComputerPermissionLevel::AskAll,
+                BrowserProfileKind::Isolated,
+                CaptchaPolicy::Try,
+            );
+            config.flight = Some(flight);
+            let block = build_computer_status_update(&config).expect("computer block");
+            assert!(
+                block.contains(expected_token),
+                "expected {expected_token} in {block}"
+            );
+        }
     }
 }

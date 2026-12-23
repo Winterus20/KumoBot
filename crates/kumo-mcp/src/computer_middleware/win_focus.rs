@@ -83,8 +83,65 @@ pub fn should_skip_z_order_window(
     class_name.starts_with("KumoComputerOverlay") || matches!(class_name, "Progman" | "WorkerW")
 }
 
-/// Compute whether higher-Z windows significantly occlude `target` (>= 25% of
-/// target area or covering the target center).
+/// Exact union area of axis-aligned rectangles via horizontal scanline sweep.
+fn union_area(rects: &[ScreenRect]) -> i64 {
+    if rects.is_empty() {
+        return 0;
+    }
+    if rects.len() == 1 {
+        return rects[0].area();
+    }
+    let mut by_left = rects.to_vec();
+    by_left.sort_unstable_by_key(|r| r.left);
+
+    let mut ys: Vec<i32> = Vec::with_capacity(by_left.len() * 2);
+    for r in &by_left {
+        ys.push(r.top);
+        ys.push(r.bottom);
+    }
+    ys.sort_unstable();
+    ys.dedup();
+
+    let mut total: i64 = 0;
+    for win in ys.windows(2) {
+        let y0 = win[0];
+        let y1 = win[1];
+        let dy = (y1 - y0) as i64;
+        if dy <= 0 {
+            continue;
+        }
+        let mut x_covered: i64 = 0;
+        let mut cur_start: Option<i32> = None;
+        let mut cur_end: i32 = 0;
+        for r in &by_left {
+            if r.top <= y0 && r.bottom >= y1 {
+                match cur_start {
+                    None => {
+                        cur_start = Some(r.left);
+                        cur_end = r.right;
+                    }
+                    Some(start) => {
+                        if r.left <= cur_end {
+                            cur_end = cur_end.max(r.right);
+                        } else {
+                            x_covered += (cur_end - start) as i64;
+                            cur_start = Some(r.left);
+                            cur_end = r.right;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(start) = cur_start {
+            x_covered += (cur_end - start) as i64;
+        }
+        total += x_covered * dy;
+    }
+    total
+}
+
+/// Compute whether higher-Z windows significantly occlude `target` (>= 25%
+/// cumulative union coverage of target area or covering the target center).
 pub fn compute_occlusion(
     target: ScreenRect,
     higher_windows: &[(String, ScreenRect)],
@@ -99,24 +156,27 @@ pub fn compute_occlusion(
     let mut best_area: i64 = 0;
     let mut best_title: Option<String> = None;
     let mut center_cover: Option<String> = None;
-    let mut center_cover_pct: u8 = 0;
+    let mut clipped: Vec<ScreenRect> = Vec::new();
 
     for (title, r) in higher_windows {
         let ix1 = target.left.max(r.left);
         let iy1 = target.top.max(r.top);
         let ix2 = target.right.min(r.right);
         let iy2 = target.bottom.min(r.bottom);
-        let iw = (ix2 - ix1).max(0) as i64;
-        let ih = (iy2 - iy1).max(0) as i64;
-        let area = iw * ih;
+        let clipped_rect = ScreenRect {
+            left: ix1,
+            top: iy1,
+            right: ix2,
+            bottom: iy2,
+        };
+        let area = clipped_rect.area();
         if area <= 0 {
             continue;
         }
-        let pct = ((area * 100) / target_area).min(100) as u8;
+        clipped.push(clipped_rect);
         let covers_center = cx >= r.left && cx < r.right && cy >= r.top && cy < r.bottom;
         if covers_center && center_cover.is_none() {
             center_cover = Some(title.clone());
-            center_cover_pct = pct;
         }
         if area > best_area {
             best_area = area;
@@ -124,14 +184,14 @@ pub fn compute_occlusion(
         }
     }
 
-    let best_pct = ((best_area * 100) / target_area).min(100) as u8;
-    if best_pct >= 25 {
-        return (best_title, best_pct);
+    let union_pct = ((union_area(&clipped) * 100) / target_area).min(100) as u8;
+    if union_pct >= 25 {
+        return (best_title, union_pct);
     }
     if let Some(title) = center_cover {
-        return (Some(title), best_pct.max(center_cover_pct));
+        return (Some(title), union_pct);
     }
-    (None, best_pct)
+    (None, union_pct)
 }
 
 pub fn format_visibility_warning(info: &WindowVisibilityInfo) -> Option<String> {
@@ -164,6 +224,7 @@ mod imp {
     const GWL_EXSTYLE: i32 = -20;
     const DWMWA_CLOAKED: u32 = 14;
     const MAX_Z_WALK: usize = 512;
+    const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -203,6 +264,7 @@ mod imp {
         fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
         fn SetForegroundWindow(hwnd: isize) -> i32;
         fn SwitchToThisWindow(hwnd: isize, f_alt_tab: i32);
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
         fn EnumWindows(
             lp_enum_func: unsafe extern "system" fn(isize, isize) -> i32,
             l_param: isize,
@@ -254,6 +316,28 @@ mod imp {
             for tid in self.attached.into_iter().flatten() {
                 unsafe {
                     let _ = AttachThreadInput(self.cur_tid, tid, 0);
+                }
+            }
+        }
+    }
+
+    struct ThreadDpiAwarenessGuard {
+        previous: isize,
+    }
+
+    impl ThreadDpiAwarenessGuard {
+        fn enter_per_monitor_v2() -> Self {
+            let previous =
+                unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+            Self { previous }
+        }
+    }
+
+    impl Drop for ThreadDpiAwarenessGuard {
+        fn drop(&mut self) {
+            if self.previous != 0 {
+                unsafe {
+                    let _ = SetThreadDpiAwarenessContext(self.previous);
                 }
             }
         }
@@ -393,6 +477,9 @@ mod imp {
         let mut overlap_ratio_pct = 0;
 
         if is_visible && !is_minimized && !is_cloaked {
+            // Match `screens.rs`: resolve window rects in physical
+            // per-monitor-DPI-aware pixels on this thread only.
+            let _dpi_guard = ThreadDpiAwarenessGuard::enter_per_monitor_v2();
             if let Some(target_rect) = window_rect(hwnd) {
                 let mut higher = Vec::new();
                 let mut cur = unsafe { GetWindow(hwnd, GW_HWNDPREV) };

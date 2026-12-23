@@ -33,7 +33,7 @@
 //! prompt the desktop is unlocked again — accepted, and noted
 //! here rather than worked around.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -404,6 +404,9 @@ static LAST_INSTALL_FAIL_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_INSTALL_POST_MS: AtomicU64 = AtomicU64::new(0);
 /// UIPI warning emitted once per lock episode if foreground is elevated.
 static UIPI_WARNED: AtomicBool = AtomicBool::new(false);
+/// Last foreground PID checked by `check_uipi_once` so steady-state polls
+/// do not reopen the same non-elevated process every second.
+static LAST_CHECKED_FG_PID: AtomicU32 = AtomicU32::new(0);
 /// Pill window handle for `WM_APP_EMERGENCY_TAKEOVER` on hardware `Esc`.
 #[allow(dead_code)] // read inside the Windows LL keyboard hook
 static PILL_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -478,6 +481,7 @@ pub fn uninstall() {
     LAST_INSTALL_FAIL_MS.store(0, Ordering::SeqCst);
     LAST_INSTALL_POST_MS.store(0, Ordering::SeqCst);
     UIPI_WARNED.store(false, Ordering::SeqCst);
+    LAST_CHECKED_FG_PID.store(0, Ordering::Relaxed);
     #[cfg(windows)]
     imp::request_uninstall();
 }
@@ -519,9 +523,9 @@ mod imp {
     use std::sync::Mutex;
 
     use super::{
-        classify_key_event, lock_allows_mouse, monotonic_ms, KeyLockAction, LAST_INSTALL_FAIL_MS,
-        LLKHF_INJECTED, LLMHF_INJECTED, PILL_HWND, STATE, UIPI_WARNED, WANT_ACTIVE,
-        WM_APP_EMERGENCY_TAKEOVER,
+        classify_key_event, lock_allows_mouse, monotonic_ms, KeyLockAction, LAST_CHECKED_FG_PID,
+        LAST_INSTALL_FAIL_MS, LLKHF_INJECTED, LLMHF_INJECTED, PILL_HWND, STATE, UIPI_WARNED,
+        WANT_ACTIVE, WM_APP_EMERGENCY_TAKEOVER,
     };
 
     type Hhook = *mut c_void;
@@ -827,7 +831,7 @@ mod imp {
         if ok == 0 {
             return None;
         }
-        let label = &*(buf.as_ptr().cast::<SidAndAttributes>());
+        let label = std::ptr::read_unaligned(buf.as_ptr().cast::<SidAndAttributes>());
         if label.sid.is_null() {
             return None;
         }
@@ -855,11 +859,16 @@ mod imp {
         unsafe {
             let fg = GetForegroundWindow();
             if fg.is_null() {
+                LAST_CHECKED_FG_PID.store(0, Ordering::Relaxed);
                 return;
             }
             let mut fg_pid: u32 = 0;
             GetWindowThreadProcessId(fg, &mut fg_pid);
             if fg_pid == 0 || fg_pid == std::process::id() {
+                LAST_CHECKED_FG_PID.store(0, Ordering::Relaxed);
+                return;
+            }
+            if LAST_CHECKED_FG_PID.load(Ordering::Relaxed) == fg_pid {
                 return;
             }
             let Some(self_il) = process_integrity_level(GetCurrentProcess()) else {
@@ -867,8 +876,10 @@ mod imp {
             };
             let fg_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, fg_pid);
             if fg_proc.is_null() {
+                let err = GetLastError();
+                LAST_CHECKED_FG_PID.store(fg_pid, Ordering::Relaxed);
                 // ERROR_ACCESS_DENIED (5) also commonly indicates elevated target.
-                if GetLastError() == 5 && !UIPI_WARNED.swap(true, Ordering::Relaxed) {
+                if err == 5 && !UIPI_WARNED.swap(true, Ordering::Relaxed) {
                     tracing::warn!(
                         fg_pid,
                         self_il,
@@ -879,6 +890,7 @@ mod imp {
             }
             let fg_il = process_integrity_level(fg_proc);
             CloseHandle(fg_proc);
+            LAST_CHECKED_FG_PID.store(fg_pid, Ordering::Relaxed);
             if let Some(fg_il) = fg_il {
                 if fg_il > self_il && !UIPI_WARNED.swap(true, Ordering::Relaxed) {
                     tracing::warn!(

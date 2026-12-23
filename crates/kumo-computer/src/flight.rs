@@ -22,7 +22,7 @@ use crate::normalize::{same_name, verb_key};
 /// What one verb does to the desktop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepClass {
-    /// Observes without changing anything (`wait`, `focus`, all reads).
+    /// Observes without changing anything (`wait`, all reads).
     Read,
     /// Changes desktop state; usually deliverable in the background.
     Mutate,
@@ -34,10 +34,9 @@ pub enum StepClass {
 /// Verbs that never change desktop state.
 ///
 /// The driver reading verbs of `COMPUTER_TOOL_ALLOWLIST` (`// Reading.`) plus
-/// `wait`/`focus` (no mutation of their own) and the two read semantic tools.
+/// `wait` (no mutation of its own) and the read semantic tools.
 const READ_VERBS: &[&str] = &[
     "wait",
-    "focus",
     "list_windows",
     "list_apps",
     "get_window_state",
@@ -61,7 +60,13 @@ const READ_VERBS: &[&str] = &[
 ];
 
 /// Verbs that need real foreground input.
+///
+/// `focus` maps to `bring_to_front`, which steals foreground focus and cannot
+/// run in Background flight. `scroll`, `press_key`, and `hotkey` intentionally
+/// stay `StepClass::Mutate` per the Background flight contract (`computer_gate`
+/// tests permit background-able `scroll` batches).
 const FOREGROUND_VERBS: &[&str] = &[
+    "focus",
     "click",
     "double_click",
     "right_click",
@@ -149,7 +154,7 @@ mod tests {
     #[test]
     fn classifies_reads_mutations_and_foreground_verbs() {
         assert_eq!(step_class("wait"), StepClass::Read);
-        assert_eq!(step_class("focus"), StepClass::Read);
+        assert_eq!(step_class("focus"), StepClass::ForegroundRequired);
         assert_eq!(step_class("get_window_state"), StepClass::Read);
         assert_eq!(step_class("computer_find"), StepClass::Read);
         assert_eq!(step_class("scroll"), StepClass::Mutate);
@@ -216,6 +221,9 @@ mod tests {
             flight_denial(Some(&background), "click").expect("foreground step is refused");
         assert!(click.contains("background_foreground_unavailable"));
         assert!(click.contains("Drive"), "the reason must name the fix: {click}");
+        let focus =
+            flight_denial(Some(&background), "focus").expect("focus steals foreground");
+        assert!(focus.contains("background_foreground_unavailable"));
         assert_eq!(flight_denial(Some(&background), "scroll"), None);
         assert_eq!(flight_denial(Some(&background), "press_key"), None);
         assert_eq!(flight_denial(Some(&background), "wait"), None);

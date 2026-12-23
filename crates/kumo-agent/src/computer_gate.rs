@@ -381,26 +381,37 @@ const SENSITIVE_NAME_PATTERNS: &[&str] = &[
     "contraseña",
 ];
 
-/// Comparison form of a free-text element name (§8): Unicode lowercasing
-/// with every non-alphanumeric run folded to a single space, trimmed.
+/// Comparison form of a free-text element name (§8): folded via
+/// [`kumo_computer::normalize::Key`] (Turkish `İ`→`i`, `I`→`ı`, combining dot
+/// `\u{0307}` dropped) with every non-alphanumeric run collapsed to a single
+/// space on both `tr` and `ascii` forms.
 ///
-/// `Gönder ve Kapat` → `gönder ve kapat`; `API-KEY:` → `api key`. The
-/// same folding is what makes the pattern list above separator-agnostic.
-fn normalized_label(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+/// `Gönder ve Kapat` → `gönder ve kapat`; `ŞİFRE` → `şifre`; `PİN` → `pin`;
+/// `API-KEY:` → `api key`. Matching on `Key::contains` covers both Turkish
+/// (`kart numarası`) and English/ASCII (`pin`, `api key`) patterns.
+fn collapse_non_alnum(folded: &str) -> String {
+    let mut out = String::with_capacity(folded.len());
     let mut pending_separator = false;
-    for c in raw.chars() {
+    for c in folded.chars() {
         if c.is_alphanumeric() {
             if pending_separator && !out.is_empty() {
                 out.push(' ');
             }
             pending_separator = false;
-            out.extend(c.to_lowercase());
+            out.push(c);
         } else {
             pending_separator = true;
         }
     }
     out
+}
+
+fn normalized_label(raw: &str) -> kumo_computer::normalize::Key {
+    let key = kumo_computer::normalize::Key::new(raw);
+    kumo_computer::normalize::Key {
+        tr: collapse_non_alnum(&key.tr),
+        ascii: collapse_non_alnum(&key.ascii),
+    }
 }
 
 /// Classifies one pre-tree element (§8). Two signals, both one-way:
@@ -425,7 +436,7 @@ pub(crate) fn classify_form_target(meta: &ElementMeta) -> Sensitivity {
     }
     if SENSITIVE_NAME_PATTERNS
         .iter()
-        .any(|pattern| normalized.contains(pattern))
+        .any(|pattern| normalized.contains(&kumo_computer::normalize::Key::new(pattern)))
     {
         return Sensitivity::Sensitive;
     }
@@ -2266,6 +2277,36 @@ struct GateRecord<'a> {
 }
 
 impl GateRecord<'_> {
+    /// Emits a SixClocks telemetry entry without touching `last_action`.
+    fn record_clocks(
+        &self,
+        outcome: ControlOutcome,
+        observe_ms: Option<u64>,
+        dispatch_ms: Option<u64>,
+        total_ms: u64,
+    ) {
+        if let Some(sink) = self.six_clocks {
+            sink.record(&kumo_computer::clocks::SixClocksEntry {
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                bot_id: self.bot_id.to_string(),
+                turn_id: self.turn_id.map(str::to_string),
+                action_id: self.action_id.to_string(),
+                tool_name: self.raw_tool.to_string(),
+                driver_wiring: kumo_computer::clocks::DriverWiring::InProcess,
+                flight_mode: self.flight_label.to_string(),
+                outcome: outcome.log_label().to_string(),
+                observe_ms,
+                transport_ms: None,
+                infer_ms: None,
+                dispatch_ms,
+                settle_ms: None,
+                feedback_ms: None,
+                approval_ms: None,
+                total_ms: Some(total_ms),
+            });
+        }
+    }
+
     /// One `ActionRecord` plus one clocks entry for this call's true outcome.
     ///
     /// A phase that was never measured stays `None`: coercing it to `0`
@@ -2289,26 +2330,7 @@ impl GateRecord<'_> {
                 detail: Some(detail.to_string()),
             },
         );
-        if let Some(sink) = self.six_clocks {
-            sink.record(&kumo_computer::clocks::SixClocksEntry {
-                timestamp: chrono::Utc::now().to_rfc3339(),
-                bot_id: self.bot_id.to_string(),
-                turn_id: self.turn_id.map(str::to_string),
-                action_id: self.action_id.to_string(),
-                tool_name: self.raw_tool.to_string(),
-                driver_wiring: kumo_computer::clocks::DriverWiring::InProcess,
-                flight_mode: self.flight_label.to_string(),
-                outcome: outcome.log_label().to_string(),
-                observe_ms,
-                transport_ms: None,
-                infer_ms: None,
-                dispatch_ms,
-                settle_ms: None,
-                feedback_ms: None,
-                approval_ms: None,
-                total_ms: Some(total_ms),
-            });
-        }
+        self.record_clocks(outcome, observe_ms, dispatch_ms, total_ms);
     }
 
     /// A refusal that never reached the driver: nothing was measured.
@@ -2675,6 +2697,12 @@ pub(crate) async fn execute_computer_tool_call_with_clocks(
                 obs.compact = true;
             }
             control.note_observation(bot_id, obs);
+            record.record_clocks(
+                ControlOutcome::Confirmed,
+                Some(action_ms),
+                None,
+                elapsed_ms(gate_started),
+            );
         } else if raw_tool == "bring_to_front" {
             if payload
                 .structured
@@ -2829,22 +2857,24 @@ pub(crate) async fn execute_computer_tool_call_with_clocks(
         let post_payload = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
+                let post_read_ms = Some(elapsed_ms(post_read_started));
                 record.record_gate_outcome(
                     ControlOutcome::Unverified,
                     structured_delivery_mode(&payload),
                     "cancelled during the post-read",
-                    None,
+                    post_read_ms,
                     Some(action_ms),
                     elapsed_ms(gate_started),
                 );
                 return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
             }
             _ = control.wait_for_takeover(bot_id) => {
+                let post_read_ms = Some(elapsed_ms(post_read_started));
                 record.record_gate_outcome(
                     ControlOutcome::Unverified,
                     structured_delivery_mode(&payload),
                     USER_TOOK_CONTROL_REFUSAL,
-                    None,
+                    post_read_ms,
                     Some(action_ms),
                     elapsed_ms(gate_started),
                 );
@@ -3867,6 +3897,131 @@ mod tests {
             entries[0]
         );
         assert!(entries[0].observe_ms.is_none(), "no post-read was taken");
+        let _ = std::fs::remove_dir_all(&clock_dir);
+    }
+
+    #[tokio::test]
+    async fn fresh_read_writes_six_clocks_observe_ms_without_overwriting_actions() {
+        let clock_dir =
+            std::env::temp_dir().join(format!("kumo-gate-read-clocks-{}", uuid::Uuid::new_v4()));
+        let sink = kumo_computer::clocks::SixClocksSink::new(&clock_dir);
+        let control = FakeControl::new();
+        let provider = FakeProvider::new(vec![(
+            "get_window_state",
+            payload("tree", Some(window_state_structured(3, "s1", ""))),
+        )])
+        .with_call_delay(Duration::from_millis(2));
+
+        let outcome = run_with_sink(
+            &provider,
+            &control,
+            "get_window_state",
+            serde_json::json!({ "pid": 42, "window_id": 1001 }),
+            None,
+            &sink,
+        )
+        .await;
+        assert!(!outcome.is_error, "{outcome:?}");
+        assert!(
+            control.actions().is_empty(),
+            "fresh reads must not overwrite last_action: {:?}",
+            control.actions()
+        );
+
+        let entries = clocks_entries(&sink);
+        assert_eq!(entries.len(), 1, "one clocks line for one fresh read");
+        assert_eq!(entries[0].tool_name, "get_window_state");
+        assert_eq!(entries[0].outcome, "confirmed");
+        assert!(
+            entries[0].observe_ms.is_some_and(|ms| ms > 0),
+            "fresh read records observe_ms: {:?}",
+            entries[0]
+        );
+        assert!(
+            entries[0].dispatch_ms.is_none(),
+            "fresh read must leave dispatch_ms as None: {:?}",
+            entries[0]
+        );
+        assert!(entries[0].total_ms.is_some());
+        let _ = std::fs::remove_dir_all(&clock_dir);
+    }
+
+    #[tokio::test]
+    async fn cancelled_during_post_read_records_post_read_ms() {
+        struct CancelDuringPostRead {
+            cancel: CancelToken,
+        }
+
+        #[async_trait::async_trait]
+        impl ExternalToolProvider for CancelDuringPostRead {
+            async fn list_tools(&self) -> Vec<ChatToolDef> {
+                Vec::new()
+            }
+
+            async fn call_tool(&self, _name: &str, _args: Value) -> anyhow::Result<String> {
+                Ok(String::new())
+            }
+
+            async fn call_tool_payload(
+                &self,
+                name: &str,
+                _args: Value,
+            ) -> anyhow::Result<ToolCallPayload> {
+                let raw = name.rsplit("__").next().unwrap_or(name);
+                if raw == "click" {
+                    Ok(payload("clicked", None))
+                } else {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    self.cancel.cancel();
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    Ok(payload("tree", Some(window_state_structured(2, "s2", ""))))
+                }
+            }
+        }
+
+        let clock_dir = std::env::temp_dir().join(format!(
+            "kumo-gate-cancel-post-read-clocks-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let sink = kumo_computer::clocks::SixClocksSink::new(&clock_dir);
+        let control = FakeControl::new();
+        control.seed(window_observation(1, "s1", ""));
+        let cancel = CancelToken::default();
+        let provider = CancelDuringPostRead {
+            cancel: cancel.clone(),
+        };
+        let exposed = format_mcp_tool_name(SERVER, "click");
+        let outcome = execute_computer_tool_call_with_clocks(
+            &provider,
+            &control,
+            &cancel,
+            BOT,
+            Some("turn_gate"),
+            "call_1",
+            SERVER,
+            "click",
+            &exposed,
+            serde_json::json!({ "element_token": "s1:0" }),
+            ComputerMode::Computer,
+            None,
+            VisualPolicy::default(),
+            Duration::from_secs(5),
+            None,
+            Some(&sink),
+        )
+        .await;
+        assert!(outcome.is_error);
+        assert_eq!(outcome.text, CANCELLED_REFUSAL);
+
+        let entries = clocks_entries(&sink);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].outcome, "unverified");
+        assert!(entries[0].dispatch_ms.is_some());
+        assert!(
+            entries[0].observe_ms.is_some_and(|ms| ms > 0),
+            "cancel during post-read must still record post_read_ms: {:?}",
+            entries[0]
+        );
         let _ = std::fs::remove_dir_all(&clock_dir);
     }
 
@@ -5967,20 +6122,27 @@ mod tests {
         for name in [
             "Password",
             "Şifre",
+            "ŞİFRE",
             "Parola",
+            "PAROLA",
             "PIN",
+            "PİN",
             "CVV",
             "Kart Numarası",
+            "KART NUMARASI",
             "Card number",
             "Security code",
             "Güvenlik Kodu",
+            "GÜVENLİK KODU",
             "Doğrulama Kodu",
+            "DOĞRULAMA KODU",
             "API_KEY",
             "API-Key field",
             "api key",
             "access key",
             "Access Token",
             "client secret",
+            "CLIENT_SECRET",
             "Secret",
             "OTP",
             "2FA code",

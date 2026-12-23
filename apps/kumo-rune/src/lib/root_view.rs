@@ -241,6 +241,10 @@ pub(super) fn palette_shortcut(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
             }
         }
     }
+    if matches!(ev.key, Key::Escape) && s.privacy_sheet_open {
+        s.close_privacy_sheet();
+        return true;
+    }
     if matches!(ev.key, Key::Escape) && s.bot_context_menu.is_some() {
         s.bot_context_menu = None;
         return true;
@@ -346,6 +350,23 @@ mod tests {
         assert!(
             s.bot_edit.gorunum_open,
             "the popover survives while the palette took the Esc"
+        );
+
+        // Privacy sheet open: Esc closes it and wins over underlying
+        // surfaces like the command palette.
+        let mut s = live_session();
+        s.open_privacy_sheet();
+        assert!(esc(&mut s));
+        assert!(!s.privacy_sheet_open, "the privacy sheet took the Esc");
+
+        let mut s = live_session();
+        s.open_privacy_sheet();
+        s.palette_open = true;
+        assert!(esc(&mut s));
+        assert!(!s.privacy_sheet_open, "the topmost privacy sheet took the Esc first");
+        assert!(
+            s.palette_open,
+            "the palette underneath survives for the next Esc"
         );
     }
 

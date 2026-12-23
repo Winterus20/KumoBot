@@ -1110,7 +1110,8 @@ impl McpManager {
                 let browser_id = self.enabled_browser_server_for(bot_id.as_deref()).await;
                 match browser_id {
                     Some(browser_id) => {
-                        let window = window_for_route(&mw, &args);                        match window {
+                        let window = window_for_route(&mw, &args);
+                        match window {
                             Some((pid, window_id)) => {
                                 let listed = invoker.invoke_raw("list_windows", json!({})).await;
                                 // One light enumeration: the class/title the

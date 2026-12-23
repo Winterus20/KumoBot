@@ -56,6 +56,15 @@ pub fn filter_list_windows_markdown(markdown: &str, own_pids: &[u32]) -> String 
     let mut skipping_continuations = false;
 
     for line in markdown.lines() {
+        let is_blank = line.trim().is_empty();
+        if is_blank {
+            if skipping_continuations {
+                continue;
+            }
+            kept.push(line);
+            continue;
+        }
+
         let is_indented = line.starts_with(' ') || line.starts_with('\t');
         if is_indented {
             if skipping_continuations {
@@ -159,6 +168,27 @@ mod tests {
         assert!(!filtered.contains("z-order: topmost"));
         assert!(!filtered.contains("Özel Panel"));
         assert!(!filtered.contains("child: kumo-overlay"));
+    }
+
+    #[test]
+    fn preserves_skip_state_across_blank_continuation_lines() {
+        let md = "\
+- Normal Window (pid 1010)
+  bounds: 0,0,800,600
+
+- KumoComputerOverlay (pid 2020)
+  bounds: 0,0,1920,1080
+
+  z-order: topmost
+- Another Window (pid 3030)
+  bounds: 100,100,1200,900
+";
+        let filtered = filter_list_windows_markdown(md, &[]);
+        assert!(filtered.contains("Normal Window"));
+        assert!(filtered.contains("Another Window"));
+        assert!(!filtered.contains("KumoComputerOverlay"));
+        assert!(!filtered.contains("bounds: 0,0,1920,1080"));
+        assert!(!filtered.contains("z-order: topmost"));
     }
 
     #[test]

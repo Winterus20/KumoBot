@@ -9,8 +9,8 @@
 //! |---|---|
 //! | [`SettleClass::Read`] / [`SettleClass::Focus`] | no wait at all (`cap_ms` 0) |
 //! | [`SettleClass::Scroll`] | poll for a change, 200 ms cap |
-//! | [`SettleClass::Mutate`] | wait for the first change, then 120 ms quiet, 800 ms cap |
-//! | [`SettleClass::MutateWithLoading`] | same quiet rule, 1500 ms cap (spinner/load) |
+//! | [`SettleClass::Mutate`] | wait up to 800 ms for the first change, then 120 ms quiet, 1100 ms cap |
+//! | [`SettleClass::MutateWithLoading`] | wait up to 1500 ms for the first change, same quiet rule, 1800 ms cap (spinner/load) |
 //!
 //! The probe is injected, so this module never captures the screen itself and
 //! never sleeps past the cap.
@@ -87,12 +87,12 @@ pub fn settle_plan(class: SettleClass) -> SettlePlan {
         SettleClass::Mutate => SettlePlan {
             first_change_budget_ms: 800,
             quiet_ms: 120,
-            cap_ms: 800,
+            cap_ms: 1100,
         },
         SettleClass::MutateWithLoading => SettlePlan {
             first_change_budget_ms: 1500,
             quiet_ms: 120,
-            cap_ms: 1500,
+            cap_ms: 1800,
         },
     }
 }
@@ -235,11 +235,34 @@ mod tests {
         let scroll = settle_plan(SettleClass::Scroll);
         assert_eq!(scroll.cap_ms, 200);
         let mutate = settle_plan(SettleClass::Mutate);
+        assert_eq!(mutate.first_change_budget_ms, 800);
         assert_eq!(mutate.quiet_ms, 120);
-        assert_eq!(mutate.cap_ms, 800);
+        assert_eq!(mutate.cap_ms, 1100);
+        assert!(mutate.cap_ms > mutate.first_change_budget_ms);
         let loading = settle_plan(SettleClass::MutateWithLoading);
+        assert_eq!(loading.first_change_budget_ms, 1500);
         assert_eq!(loading.quiet_ms, 120);
-        assert_eq!(loading.cap_ms, 1500);
+        assert_eq!(loading.cap_ms, 1800);
+        assert!(loading.cap_ms > loading.first_change_budget_ms);
+    }
+
+    #[tokio::test]
+    async fn late_change_before_budget_still_finishes_quiet_window() {
+        let plan = SettlePlan {
+            first_change_budget_ms: 60,
+            quiet_ms: 30,
+            cap_ms: 200,
+        };
+        let mut probe = ScriptedProbe::new(vec![
+            ProbeOutcome::Unchanged,
+            ProbeOutcome::Changed(42),
+            ProbeOutcome::Unchanged,
+        ]);
+
+        let report = wait_for_settle(&mut probe, &plan).await;
+        assert!(report.settled, "late change must finish quiet window within cap_ms");
+        assert_eq!(report.changes, 1);
+        assert!(report.waited_ms <= plan.cap_ms);
     }
 
     #[tokio::test]

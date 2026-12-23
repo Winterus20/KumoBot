@@ -27,17 +27,18 @@
 //! *agent's* permission flow on the external surfaces — the ACP/Copilot
 //! permission handlers see the agent's tool requests exactly as before.
 //! The relay owns the advertise/call tool gate plus, since SEC-D, a
-//! takeover *holder* gate: before forwarding a mutating call it probes
-//! the server-written takeover flag file (see [`probe_takeover_holder`])
-//! and refuses the call while the user holds control, or when a present
-//! flag cannot be verified (`Unknown`: fail-closed for mutations; reads
-//! always pass — the native gate *parks* reads and mutations alike
-//! until hand-back, the relay refuses mutations and lets reads through,
-//! a deliberate divergence: the relay cannot park, it can only answer).
-//! A *missing* flag is not `Unknown` — it reads `Bot` by design (see
-//! the probe doc): the server writes the flag before applying a take
-//! and refuses the take when that write fails, so absence means no
-//! takeover was ever applied. Epoch,
+//! takeover *holder* gate: before forwarding any `computer-` tool call
+//! (reads and mutations alike) it probes the server-written takeover
+//! flag file (see [`probe_takeover_holder`]). While the user holds
+//! control (`User`), the relay parks — polling `takeover.flag` every
+//! 200 ms up to `takeover_park_timeout` (or waking early on stdin EOF) —
+//! until hand-back; if the wait expires while `User` still holds
+//! control, or if a present flag cannot be verified (`Unknown`), the
+//! relay refuses the call fail-closed (`isError: true`). A *missing*
+//! flag is not `Unknown` — it reads `Bot` by design (see the probe
+//! doc): the server writes the flag before applying a take and refuses
+//! the take when that write fails, so absence means no takeover was
+//! ever applied. Epoch,
 //! fresh-read, UWP and secure-form rules have no relay counterpart and
 //! remain native-only. The relay is not a permission or session
 //! authority. The driver
@@ -59,9 +60,13 @@ use async_trait::async_trait;
 use kumo_computer::engine::{ComputerEngineHandler, ComputerToolCall, ComputerToolResult};
 use kumo_computer::ipc::{read_nonce_file, IpcClient};
 use kumo_proto::{
-    computer_surface_forbidden_tool, is_computer_semantic_mutation_tool, is_computer_synthetic_tool,
-    is_model_hidden_computer_tool, is_model_surface_tool_allowed, is_model_visible_computer_tool,
-    single_line_echo, McpServerConfig, COMPUTER_TOOL_ALLOWLIST, MCP_NONASCII_SEGMENT_MARKER,
+    computer_surface_forbidden_tool, is_model_hidden_computer_tool,
+    is_model_visible_computer_tool, single_line_echo, McpServerConfig, MCP_NONASCII_SEGMENT_MARKER,
+};
+#[cfg(test)]
+use kumo_proto::{
+    is_computer_semantic_mutation_tool, is_computer_synthetic_tool,
+    is_model_surface_tool_allowed, COMPUTER_TOOL_ALLOWLIST,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -286,6 +291,7 @@ const TAKEOVER_FLAG_MAX_FUTURE_SKEW_SECS: i64 = 300;
 /// above the `// Actions.` section). Pinned by tests at the boundary
 /// names so an allowlist edit that shifts the sections fails loudly here
 /// instead of silently misclassifying tools.
+#[cfg(test)]
 const COMPUTER_READING_SECTION_LEN: usize = 17;
 
 /// Who holds computer control, as far as the relay can prove from the
@@ -484,7 +490,15 @@ fn write_takeover_flag_at(home: &Path, bot_id: &str, now_unix_secs: i64) -> std:
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&path, format!("{now_unix_secs}\n{bot_id}\n"))
+    let body = format!("{now_unix_secs}\n{bot_id}\n");
+    let tmp = path.with_extension("flag.tmp");
+    if std::fs::write(&tmp, &body).is_ok() {
+        if std::fs::rename(&tmp, &path).is_ok() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    std::fs::write(&path, body)
 }
 
 /// Server-side takeover write: stamp the flag at the current time. Called
@@ -568,6 +582,7 @@ pub fn probe_takeover_holder(home: &Path, bot_id: &str, now_unix_secs: i64) -> T
 /// allowlist check uses, or a `Click`/`clickMouse`-style spelling could
 /// pass `is_model_surface_tool_allowed` yet miss the mutation class
 /// below. Keep in sync with proto.
+#[cfg(test)]
 fn normalized_tool_key(raw: &str) -> String {
     let raw_chars: Vec<char> = raw.chars().collect();
     let mut key = String::with_capacity(raw.len());
@@ -620,6 +635,7 @@ fn normalized_tool_key(raw: &str) -> String {
 /// still act on the desktop/session — refusing them while the user
 /// holds control is the safe direction, and every gate mutation is
 /// covered (pinned by test).
+#[cfg(test)]
 pub fn proxy_is_mutation_tool(server_id: &str, name: &str) -> bool {
     if !server_id.starts_with("computer-") {
         return false;
@@ -874,13 +890,23 @@ impl ProxyTransport {
         if let Some(params) = params {
             request["params"] = params;
         }
-        driver.write_line(&request).await?;
-        let response = tokio::time::timeout(DRIVER_REQUEST_TIMEOUT, driver.read_response(id))
-            .await
-            .map_err(|_| {
-                format!("driver request '{method}' timed out after {DRIVER_REQUEST_TIMEOUT:?}")
-            })??;
-        Ok(response)
+        if let Err(err) = driver.write_line(&request).await {
+            self.driver = None;
+            return Err(err);
+        }
+        match tokio::time::timeout(DRIVER_REQUEST_TIMEOUT, driver.read_response(id)).await {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(err)) => {
+                self.driver = None;
+                Err(err)
+            }
+            Err(_) => {
+                self.driver = None;
+                Err(format!(
+                    "driver request '{method}' timed out after {DRIVER_REQUEST_TIMEOUT:?}"
+                ))
+            }
+        }
     }
 }
 
@@ -1268,24 +1294,116 @@ pub async fn run_computer_proxy_stdio(
     Ok(())
 }
 
-/// Adapter exposing a connected [`IpcClient`] as a [`ComputerEngineHandler`].
+fn is_ipc_transport_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::NotConnected
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::WriteZero
+    ) || matches!(err.raw_os_error(), Some(109 | 232 | 233))
+}
+
+/// Adapter exposing a connected [`IpcClient`] as a [`ComputerEngineHandler`],
+/// storing connection parameters so broken-pipe / I/O errors drop the dead
+/// client and reconnect once transparently.
 struct IpcClientEngineAdapter {
-    client: tokio::sync::Mutex<IpcClient>,
+    client: tokio::sync::Mutex<Option<IpcClient>>,
+    pipe_name: String,
+    nonce: String,
+    bot_id: String,
+}
+
+impl IpcClientEngineAdapter {
+    fn new(
+        client: IpcClient,
+        pipe_name: impl Into<String>,
+        nonce: impl Into<String>,
+        bot_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            client: tokio::sync::Mutex::new(Some(client)),
+            pipe_name: pipe_name.into(),
+            nonce: nonce.into(),
+            bot_id: bot_id.into(),
+        }
+    }
+
+    async fn connect(&self) -> Result<IpcClient, String> {
+        IpcClient::connect(&self.pipe_name, &self.nonce, &self.bot_id)
+            .await
+            .map_err(|err| {
+                format!(
+                    "failed to reconnect to daemon IPC pipe {}: {err}",
+                    self.pipe_name
+                )
+            })
+    }
+
+    async fn call_with_reconnect<T, F>(&self, mut op: F) -> Result<T, String>
+    where
+        F: for<'a> FnMut(
+            &'a mut IpcClient,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = std::io::Result<T>> + Send + 'a>,
+        >,
+    {
+        let existing = self.client.lock().await.take();
+        let mut client = match existing {
+            Some(client) => client,
+            None => self.connect().await?,
+        };
+        match op(&mut client).await {
+            Ok(value) => {
+                *self.client.lock().await = Some(client);
+                Ok(value)
+            }
+            Err(err) if is_ipc_transport_error(&err) => {
+                drop(client);
+                let mut fresh = self.connect().await?;
+                match op(&mut fresh).await {
+                    Ok(value) => {
+                        *self.client.lock().await = Some(fresh);
+                        Ok(value)
+                    }
+                    Err(retry_err) => {
+                        if !is_ipc_transport_error(&retry_err) {
+                            *self.client.lock().await = Some(fresh);
+                        }
+                        Err(retry_err.to_string())
+                    }
+                }
+            }
+            Err(err) => {
+                *self.client.lock().await = Some(client);
+                Err(err.to_string())
+            }
+        }
+    }
 }
 
 #[async_trait]
 impl ComputerEngineHandler for IpcClientEngineAdapter {
     async fn list_tools(&self, _bot_id: &str) -> Result<Value, String> {
-        let mut guard = self.client.lock().await;
-        guard.list_tools().await.map_err(|err| err.to_string())
+        self.call_with_reconnect(|client| Box::pin(client.list_tools()))
+            .await
     }
 
     async fn call_tool(&self, req: ComputerToolCall) -> Result<ComputerToolResult, String> {
-        let mut guard = self.client.lock().await;
-        guard
-            .call_tool(&req.tool_name, req.arguments, req.action_id)
-            .await
-            .map_err(|err| err.to_string())
+        let tool_name = req.tool_name;
+        let arguments = req.arguments;
+        let action_id = req.action_id;
+        self.call_with_reconnect(|client| {
+            let name = tool_name.clone();
+            let args = arguments.clone();
+            let action = action_id.clone();
+            Box::pin(async move { client.call_tool(&name, args, action).await })
+        })
+        .await
     }
 }
 
@@ -1410,11 +1528,164 @@ pub async fn handle_ipc_mcp_request(
                 "id": id,
                 "error": {
                     "code": -32601,
-                    "message": format!("method not found: {other}")
+                    "message": format!("method not found: {}", single_line_echo(other))
                 }
             }))
         }
     }
+}
+
+fn is_matching_cancel_notification(line: &str, in_flight_id: Option<&Value>) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return false;
+    };
+    if val.get("method").and_then(Value::as_str) != Some("notifications/cancelled") {
+        return false;
+    }
+    match (
+        in_flight_id,
+        val.get("params").and_then(|p| p.get("requestId")),
+    ) {
+        (Some(active_id), Some(req_id)) => active_id == req_id,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
+async fn write_ipc_json_line<W: tokio::io::AsyncWrite + Unpin>(
+    output: &mut W,
+    value: &Value,
+) -> Result<(), String> {
+    let mut out = serde_json::to_vec(value).map_err(|err| err.to_string())?;
+    out.push(b'\n');
+    output
+        .write_all(&out)
+        .await
+        .map_err(|err| format!("writing relay response failed: {err}"))?;
+    output
+        .flush()
+        .await
+        .map_err(|err| format!("flushing relay response failed: {err}"))
+}
+
+async fn run_ipc_proxy_io<R, W>(
+    bot_id: &str,
+    engine: &dyn ComputerEngineHandler,
+    reader: R,
+    mut output: W,
+) -> Result<(), String>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let (eof_tx, mut eof_rx) = tokio::sync::watch::channel(false);
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::channel::<Result<String, String>>(16);
+    tokio::spawn(async move {
+        let mut input = BufReader::new(reader);
+        loop {
+            let mut line = String::new();
+            match input.read_line(&mut line).await {
+                Ok(0) => {
+                    let _ = eof_tx.send(true);
+                    break;
+                }
+                Ok(_) => {
+                    if line_tx.send(Ok(line)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = eof_tx.send(true);
+                    let _ = line_tx
+                        .send(Err(format!("reading relay stdin failed: {err}")))
+                        .await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut pending_lines = std::collections::VecDeque::<String>::new();
+    loop {
+        let line = if let Some(queued) = pending_lines.pop_front() {
+            queued
+        } else {
+            match line_rx.recv().await {
+                Some(Ok(line)) => line,
+                Some(Err(err)) => return Err(err),
+                None => break,
+            }
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(request) = serde_json::from_str::<Value>(trimmed) else {
+            eprintln!("kumo-computer-proxy: invalid JSON input line");
+            let parse_err = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": {
+                    "code": -32700,
+                    "message": "Parse error"
+                }
+            });
+            write_ipc_json_line(&mut output, &parse_err).await?;
+            continue;
+        };
+
+        let in_flight_id = request.get("id").cloned();
+        let mut req_fut = std::pin::pin!(handle_ipc_mcp_request(&request, bot_id, engine));
+        let mut cancelled = false;
+        let mut stdin_eof = false;
+        let response = loop {
+            tokio::select! {
+                biased;
+                resp = &mut req_fut => break resp,
+                changed = eof_rx.changed() => {
+                    if changed.is_err() || *eof_rx.borrow() {
+                        stdin_eof = true;
+                        break None;
+                    }
+                }
+                item = line_rx.recv() => {
+                    match item {
+                        None => {
+                            stdin_eof = true;
+                            break None;
+                        }
+                        Some(Err(err)) => return Err(err),
+                        Some(Ok(next_line)) => {
+                            if is_matching_cancel_notification(&next_line, in_flight_id.as_ref()) {
+                                cancelled = true;
+                                break None;
+                            }
+                            pending_lines.push_back(next_line);
+                        }
+                    }
+                }
+            }
+        };
+
+        if stdin_eof {
+            break;
+        }
+        if cancelled {
+            eprintln!(
+                "kumo-computer-proxy: cancelled in-flight request {:?}",
+                in_flight_id
+            );
+            continue;
+        }
+        if let Some(response) = response {
+            write_ipc_json_line(&mut output, &response).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Thin Named-Pipe MCP relay: connects to the daemon's `kumo-computer` IPC
@@ -1431,43 +1702,8 @@ pub async fn run_ipc_proxy(bot_id: &str, pipe: &str, nonce_file: &Path) -> Resul
     let client = IpcClient::connect(pipe, &nonce, bot_id)
         .await
         .map_err(|err| format!("failed to connect to daemon IPC pipe {pipe}: {err}"))?;
-    let engine = IpcClientEngineAdapter {
-        client: tokio::sync::Mutex::new(client),
-    };
-
-    let mut input = BufReader::new(tokio::io::stdin());
-    let mut output = tokio::io::stdout();
-    loop {
-        let mut line = String::new();
-        let n = input
-            .read_line(&mut line)
-            .await
-            .map_err(|err| format!("reading relay stdin failed: {err}"))?;
-        if n == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(request) = serde_json::from_str::<Value>(trimmed) else {
-            eprintln!("kumo-computer-proxy: ignoring non-JSON input line");
-            continue;
-        };
-        if let Some(response) = handle_ipc_mcp_request(&request, bot_id, &engine).await {
-            let mut out = serde_json::to_vec(&response).map_err(|err| err.to_string())?;
-            out.push(b'\n');
-            output
-                .write_all(&out)
-                .await
-                .map_err(|err| format!("writing relay response failed: {err}"))?;
-            output
-                .flush()
-                .await
-                .map_err(|err| format!("flushing relay response failed: {err}"))?;
-        }
-    }
-    Ok(())
+    let engine = IpcClientEngineAdapter::new(client, pipe, nonce, bot_id);
+    run_ipc_proxy_io(bot_id, &engine, tokio::io::stdin(), tokio::io::stdout()).await
 }
 
 #[cfg(test)]
@@ -2274,5 +2510,322 @@ mod tests {
         assert!(write_caption_stamp_at(&home, "../escape", 1, "x").is_err());
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn takeover_flag_atomic_write_leaves_no_tmp_and_overwrites_cleanly() {
+        let home = holder_temp_home("atomic_flag");
+        let now = 1_700_000_000_i64;
+        write_takeover_flag_at(&home, HOLDER_BOT, now).expect("initial flag write");
+        write_takeover_flag_at(&home, HOLDER_BOT, now + 42).expect("atomic overwrite");
+
+        let flag_path = takeover_flag_path(&home, HOLDER_BOT);
+        let content = std::fs::read_to_string(&flag_path).expect("read flag");
+        assert_eq!(content, format!("{}\n{HOLDER_BOT}\n", now + 42));
+        assert_eq!(
+            probe_takeover_holder(&home, HOLDER_BOT, now + 42),
+            TakeoverHolderProbe::User
+        );
+
+        let parent = flag_path.parent().expect("flag parent");
+        let leftovers: Vec<_> = std::fs::read_dir(parent)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn ipc_proxy_cancels_hung_call_on_stdin_eof() {
+        struct HungEngine {
+            started: std::sync::Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait]
+        impl ComputerEngineHandler for HungEngine {
+            async fn list_tools(&self, _bot_id: &str) -> Result<Value, String> {
+                Ok(json!([]))
+            }
+
+            async fn call_tool(&self, _req: ComputerToolCall) -> Result<ComputerToolResult, String> {
+                self.started.notify_one();
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+        }
+
+        let started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let engine = HungEngine {
+            started: started.clone(),
+        };
+        let (mut client_in, proxy_in) = tokio::io::duplex(4096);
+        let (proxy_out, _client_out) = tokio::io::duplex(4096);
+
+        let task = tokio::spawn(async move {
+            run_ipc_proxy_io("bot_eof", &engine, proxy_in, proxy_out).await
+        });
+
+        let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"computer_act","arguments":{}}}"#;
+        client_in
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .expect("write request");
+        client_in.flush().await.expect("flush request");
+
+        started.notified().await;
+        drop(client_in);
+
+        let res = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("proxy must exit on stdin EOF instead of hanging")
+            .expect("task join");
+        assert!(res.is_ok(), "{res:?}");
+    }
+
+    #[tokio::test]
+    async fn ipc_proxy_cancels_hung_call_on_notification_and_handles_parse_errors() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        struct CancelEngine {
+            started: Arc<tokio::sync::Notify>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        #[async_trait]
+        impl ComputerEngineHandler for CancelEngine {
+            async fn list_tools(&self, _bot_id: &str) -> Result<Value, String> {
+                Ok(json!([]))
+            }
+
+            async fn call_tool(&self, req: ComputerToolCall) -> Result<ComputerToolResult, String> {
+                if req.tool_name == "hang" {
+                    let _guard = DropFlag(self.dropped.clone());
+                    self.started.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Ok(ComputerToolResult {
+                    content: json!([{ "type": "text", "text": "ok" }]),
+                    is_error: false,
+                })
+            }
+        }
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let engine = CancelEngine {
+            started: started.clone(),
+            dropped: dropped.clone(),
+        };
+        let (mut client_in, proxy_in) = tokio::io::duplex(4096);
+        let (proxy_out, client_out) = tokio::io::duplex(4096);
+
+        let task = tokio::spawn(async move {
+            run_ipc_proxy_io("bot_cancel", &engine, proxy_in, proxy_out).await
+        });
+        let mut out_reader = BufReader::new(client_out);
+
+        // 1. Invalid JSON line returns -32700 Parse error.
+        client_in
+            .write_all(b"{broken json\n")
+            .await
+            .expect("write invalid json");
+        client_in.flush().await.expect("flush invalid json");
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), out_reader.read_line(&mut line))
+            .await
+            .expect("parse error timeout")
+            .expect("read parse error");
+        let parse_resp: Value = serde_json::from_str(line.trim()).expect("valid json error");
+        assert_eq!(parse_resp["id"], Value::Null);
+        assert_eq!(parse_resp["error"]["code"], -32700);
+        assert_eq!(parse_resp["error"]["message"], "Parse error");
+
+        // 2. Unknown method sanitizes echo via single_line_echo.
+        client_in
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"bad\\nmethod\"}\n",
+            )
+            .await
+            .expect("write unknown method");
+        client_in.flush().await.expect("flush unknown method");
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(2), out_reader.read_line(&mut line))
+            .await
+            .expect("unknown method timeout")
+            .expect("read unknown method");
+        let unknown_resp: Value = serde_json::from_str(line.trim()).expect("valid unknown resp");
+        assert_eq!(unknown_resp["id"], 7);
+        assert_eq!(unknown_resp["error"]["code"], -32601);
+        let msg = unknown_resp["error"]["message"].as_str().expect("message");
+        assert!(!msg.contains('\n'), "{msg}");
+        assert!(msg.contains("bad\u{FFFD}method"), "{msg}");
+
+        // 3. Hung tools/call is cancelled by notifications/cancelled, then ping succeeds.
+        client_in
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"hang\",\"arguments\":{}}}\n",
+            )
+            .await
+            .expect("write hang call");
+        client_in.flush().await.expect("flush hang call");
+        started.notified().await;
+
+        client_in
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":10}}\n",
+            )
+            .await
+            .expect("write cancel");
+        client_in
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"ping\"}\n")
+            .await
+            .expect("write ping");
+        client_in.flush().await.expect("flush cancel and ping");
+
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(2), out_reader.read_line(&mut line))
+            .await
+            .expect("ping timeout after cancel")
+            .expect("read ping");
+        let ping_resp: Value = serde_json::from_str(line.trim()).expect("valid ping resp");
+        assert_eq!(ping_resp["id"], 11);
+        assert_eq!(ping_resp["result"], json!({}));
+        assert!(dropped.load(Ordering::SeqCst), "hung future must be dropped");
+
+        drop(client_in);
+        let res = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("proxy exit")
+            .expect("join");
+        assert!(res.is_ok(), "{res:?}");
+    }
+
+    #[tokio::test]
+    async fn ipc_client_adapter_reconnects_once_on_broken_pipe() {
+        use kumo_computer::ipc::{PipeRequest, PipeResponse};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let nonce = format!("nonce_{}_{nanos}", std::process::id());
+        let bot_id = "bot_reconnect";
+
+        #[cfg(windows)]
+        let endpoint = format!(r"\\.\pipe\kumo-proxy-reconn-{}-{nanos}", std::process::id());
+        #[cfg(not(windows))]
+        let endpoint = std::env::temp_dir()
+            .join(format!("kumo-proxy-reconn-{}-{nanos}.sock", std::process::id()))
+            .display()
+            .to_string();
+
+        async fn serve_one<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+            stream: S,
+            expected_nonce: &str,
+            drop_after_handshake: bool,
+        ) {
+            let (read_half, mut write_half) = tokio::io::split(stream);
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                return;
+            }
+            let req: PipeRequest = serde_json::from_str(line.trim()).expect("handshake");
+            match req {
+                PipeRequest::Handshake { nonce, .. } if nonce == expected_nonce => {
+                    let mut ok = serde_json::to_vec(&PipeResponse::HandshakeOk).unwrap();
+                    ok.push(b'\n');
+                    write_half.write_all(&ok).await.unwrap();
+                    write_half.flush().await.unwrap();
+                }
+                _ => panic!("unexpected first request: {req:?}"),
+            }
+            if drop_after_handshake {
+                return;
+            }
+            line.clear();
+            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                return;
+            }
+            let req: PipeRequest = serde_json::from_str(line.trim()).expect("second req");
+            let resp = match req {
+                PipeRequest::ListTools { .. } => PipeResponse::ToolsList {
+                    tools: json!([{ "name": "computer_find" }]),
+                },
+                PipeRequest::CallTool { tool_name, .. } => PipeResponse::ToolResult {
+                    content: json!([{ "type": "text", "text": tool_name }]),
+                    is_error: false,
+                },
+                other => panic!("unexpected request: {other:?}"),
+            };
+            let mut bytes = serde_json::to_vec(&resp).unwrap();
+            bytes.push(b'\n');
+            write_half.write_all(&bytes).await.unwrap();
+            write_half.flush().await.unwrap();
+        }
+
+        let server_endpoint = endpoint.clone();
+        let server_nonce = nonce.clone();
+        #[cfg(windows)]
+        let (s1, s2) = {
+            use tokio::net::windows::named_pipe::ServerOptions;
+            let s1 = ServerOptions::new()
+                .first_pipe_instance(true)
+                .reject_remote_clients(true)
+                .create(&server_endpoint)
+                .expect("pipe 1");
+            let s2 = ServerOptions::new()
+                .reject_remote_clients(true)
+                .create(&server_endpoint)
+                .expect("pipe 2");
+            (s1, s2)
+        };
+        #[cfg(not(windows))]
+        let listener = tokio::net::UnixListener::bind(&server_endpoint).expect("bind");
+
+        let server_task = tokio::spawn(async move {
+            #[cfg(windows)]
+            {
+                s1.connect().await.expect("connect 1");
+                serve_one(s1, &server_nonce, true).await;
+                s2.connect().await.expect("connect 2");
+                serve_one(s2, &server_nonce, false).await;
+            }
+            #[cfg(not(windows))]
+            {
+                let (s1, _) = listener.accept().await.expect("accept 1");
+                serve_one(s1, &server_nonce, true).await;
+                let (s2, _) = listener.accept().await.expect("accept 2");
+                serve_one(s2, &server_nonce, false).await;
+            }
+        });
+
+        // Give listener a brief moment on first bind if needed; connect retries pipe busy.
+        let initial = IpcClient::connect(&endpoint, &nonce, bot_id)
+            .await
+            .expect("initial connect");
+        let adapter = IpcClientEngineAdapter::new(initial, &endpoint, &nonce, bot_id);
+
+        // Connection 1 drops immediately after handshake -> adapter reconnects once to conn 2.
+        let tools = adapter
+            .list_tools(bot_id)
+            .await
+            .expect("transparent reconnect on list_tools");
+        assert_eq!(tools, json!([{ "name": "computer_find" }]));
+
+        server_task.await.expect("server task");
+        #[cfg(not(windows))]
+        let _ = std::fs::remove_file(&endpoint);
     }
 }

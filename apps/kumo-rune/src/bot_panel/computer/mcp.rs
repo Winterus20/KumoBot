@@ -126,7 +126,8 @@ pub(super) fn mcp_block(s: &AppState, kit: &Kit, theme: &UiTheme) -> Vec<El> {
                     st.mcp_loading = true;
                     st.send_command(UiCommand::LoadMcpServers);
                 })
-                .build(kit),
+                .build(kit)
+                .key("bot-computer-mcp-reload"),
         );
     }
     out

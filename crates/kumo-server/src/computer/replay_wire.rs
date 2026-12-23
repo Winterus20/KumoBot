@@ -44,6 +44,8 @@ pub const MISS_PREDICATE: &str = "predicate_mismatch";
 pub const MISS_EMPTY_READ: &str = "observation_empty";
 /// A verified step's role/label no longer resolves to a live element token.
 pub const MISS_TARGET: &str = "fresh_target_missing";
+/// A verified step's role/label matched multiple live elements (ambiguous).
+pub const MISS_AMBIGUOUS: &str = "fresh_target_ambiguous";
 
 /// The read the replay decision was taken against.
 ///
@@ -391,17 +393,21 @@ pub fn replay_steps_from_store(steps_json: &str) -> Result<Vec<ReplayStep>, &'st
 /// Every returned step is `{verb, target: <fresh element_token>}`, the shape
 /// `computer_act` takes, so a hit goes through exactly the same dispatch path
 /// as a planned call. A step whose role/label no longer matches the read
-/// refuses the whole plan ([`MISS_TARGET`]) — a stale selector is never clicked.
+/// refuses the whole plan ([`MISS_TARGET`]), and multiple matches refuse the
+/// plan ([`MISS_AMBIGUOUS`]) — a stale or ambiguous selector is never clicked.
 pub fn act_steps_from_replay(
     steps: &[ReplayStep],
     elements: &[ElementDescriptor],
 ) -> Result<Vec<Value>, &'static str> {
     let mut rebuilt = Vec::with_capacity(steps.len());
     for step in steps {
-        let element = elements
+        let mut matches = elements
             .iter()
-            .find(|element| replay_element_matches(element, step))
-            .ok_or(MISS_TARGET)?;
+            .filter(|element| replay_element_matches(element, step));
+        let element = matches.next().ok_or(MISS_TARGET)?;
+        if matches.next().is_some() {
+            return Err(MISS_AMBIGUOUS);
+        }
         rebuilt.push(json!({
             "verb": step.verb.as_str(),
             "target": element.element_token,
@@ -803,5 +809,21 @@ mod tests {
         let other_key = replay_key(&other, "kaydet".to_string());
         assert_eq!(other_key.intent_norm, "kaydet");
         assert_ne!(other_key.app_id, key.app_id);
+    }
+
+    #[test]
+    fn ambiguous_role_and_label_matches_fail_closed() {
+        let elements = observation_elements(&read(json!([
+            element("s1:1", "Button", "Kaydet", 1),
+            element("s1:2", "Button", "Kaydet", 2),
+        ])));
+        let stored = r#"[{"verb":"click","role":"Button","label":"Kaydet"}]"#;
+        let steps = replay_steps_from_store(stored).unwrap();
+        assert_eq!(act_steps_from_replay(&steps, &elements), Err(MISS_AMBIGUOUS));
+        let sig = tree_signature(&elements);
+        assert_eq!(
+            replay_steps_for_entry(stored, &elements, &sig),
+            Err(MISS_AMBIGUOUS)
+        );
     }
 }

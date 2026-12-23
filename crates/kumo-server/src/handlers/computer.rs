@@ -215,7 +215,12 @@ pub async fn start_computer_session(
                 "computer mode is browser; the computer driver is not available in this mode",
             ));
         }
-        ComputerMode::Computer | ComputerMode::Vm => {}
+        ComputerMode::Vm => {
+            return Err(ApiError::conflict(
+                "VM supervisor is not provisioned yet; refusing to drive host desktop",
+            ));
+        }
+        ComputerMode::Computer => {}
     }
     let home = crate::handlers::resolve_data_home(&state).await;
     let dto = state
@@ -1500,5 +1505,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(capped.len(), 2, "the ceiling bounds, never errors");
+    }
+
+    #[tokio::test]
+    async fn start_computer_session_rejects_vm_mode_with_conflict() {
+        let h = setup_state().await;
+        let vm_bot = create_bot(&h.state, "VmBot", ComputerMode::Vm, None).await;
+        let err = start_computer_session(State(h.state.clone()), Path(vm_bot.id), None)
+            .await
+            .expect_err("Vm mode must fail closed with 409");
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert!(err.message.contains("VM supervisor is not provisioned yet"));
     }
 }

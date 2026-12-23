@@ -347,6 +347,7 @@ pub fn predicate_holds(
 /// Refuse a step that reuses a token whose last action was `Unverified`
 /// (the tree revision did not change), so the loop cannot blind-repeat.
 ///
+/// Matches both exact tokens and Turkish-safe normalized target strings.
 /// Returns the stable code, or `None` when no step reuses such a token.
 pub fn unverified_repeat_denial(
     steps: &[ActStep],
@@ -355,11 +356,87 @@ pub fn unverified_repeat_denial(
     if unverified_tokens.is_empty() {
         return None;
     }
+    let unverified_keys = unverified_keys(unverified_tokens);
+    if unverified_keys.is_empty() {
+        return None;
+    }
     let repeated = steps
         .iter()
         .filter_map(|step| step.target.as_deref())
-        .any(|target| unverified_tokens.contains(target));
+        .any(|target| target_matches_unverified(target, &unverified_keys));
     repeated.then(|| "unverified_token_repeat_refused".to_string())
+}
+
+/// Refuse a step when either its raw target or a caller-resolved token matches
+/// `unverified_tokens` (using Turkish-safe normalized comparison).
+pub fn unverified_repeat_denial_with_resolved(
+    steps: &[ActStep],
+    resolved_tokens: &[Option<&str>],
+    unverified_tokens: &HashSet<String>,
+) -> Option<String> {
+    if unverified_tokens.is_empty() {
+        return None;
+    }
+    let unverified_keys = unverified_keys(unverified_tokens);
+    if unverified_keys.is_empty() {
+        return None;
+    }
+    let raw_repeated = steps
+        .iter()
+        .filter_map(|step| step.target.as_deref())
+        .any(|target| target_matches_unverified(target, &unverified_keys));
+    let resolved_repeated = resolved_tokens
+        .iter()
+        .flatten()
+        .any(|token| target_matches_unverified(token, &unverified_keys));
+    (raw_repeated || resolved_repeated).then(|| "unverified_token_repeat_refused".to_string())
+}
+
+/// Refuse a step when its raw target matches `unverified_tokens` or when a
+/// natural-language target uniquely resolves against `elements` to a token in
+/// `unverified_tokens`.
+pub fn unverified_repeat_denial_with_elements(
+    steps: &[ActStep],
+    elements: &[ElementDescriptor],
+    unverified_tokens: &HashSet<String>,
+) -> Option<String> {
+    if unverified_tokens.is_empty() {
+        return None;
+    }
+    let unverified_keys = unverified_keys(unverified_tokens);
+    if unverified_keys.is_empty() {
+        return None;
+    }
+    let repeated = steps
+        .iter()
+        .filter_map(|step| step.target.as_deref())
+        .any(|target| {
+            if target_matches_unverified(target, &unverified_keys) {
+                return true;
+            }
+            if parse_coords(target).is_some() {
+                return false;
+            }
+            let outcome = crate::resolve::resolve(target, elements, 1);
+            outcome.unique
+                && outcome.candidates.first().is_some_and(|candidate| {
+                    target_matches_unverified(&candidate.element_token, &unverified_keys)
+                })
+        });
+    repeated.then(|| "unverified_token_repeat_refused".to_string())
+}
+
+fn unverified_keys(unverified_tokens: &HashSet<String>) -> Vec<Key> {
+    unverified_tokens
+        .iter()
+        .map(|token| Key::new(token))
+        .filter(|key| !key.is_empty())
+        .collect()
+}
+
+fn target_matches_unverified(raw: &str, unverified_keys: &[Key]) -> bool {
+    let key = Key::new(raw);
+    !key.is_empty() && unverified_keys.iter().any(|unverified| key.same(unverified))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -913,6 +990,34 @@ mod tests {
         let other: HashSet<String> = ["s1:7".to_string()].into_iter().collect();
         assert_eq!(unverified_repeat_denial(&steps, &other), None);
         assert_eq!(unverified_repeat_denial(&steps, &HashSet::new()), None);
+
+        // Normalized target match (whitespace + Turkish-safe case) cannot bypass denial.
+        let mut turkish_target = step(StepVerb::Click);
+        turkish_target.target = Some("  İptal  ".to_string());
+        let norm_unverified: HashSet<String> = ["iptal".to_string()].into_iter().collect();
+        assert_eq!(
+            unverified_repeat_denial(&[turkish_target], &norm_unverified).as_deref(),
+            Some("unverified_token_repeat_refused")
+        );
+
+        // Natural-language target resolved to an unverified token is also refused.
+        let mut nl_click = step(StepVerb::Click);
+        nl_click.target = Some("Kaydet".to_string());
+        let nl_steps = vec![nl_click];
+        assert_eq!(
+            unverified_repeat_denial_with_resolved(&nl_steps, &[Some("s1:5")], &unverified)
+                .as_deref(),
+            Some("unverified_token_repeat_refused")
+        );
+        let elements = [element("s1:5", "Button", "Kaydet", 1)];
+        assert_eq!(
+            unverified_repeat_denial_with_elements(&nl_steps, &elements, &unverified).as_deref(),
+            Some("unverified_token_repeat_refused")
+        );
+        assert_eq!(
+            unverified_repeat_denial_with_elements(&nl_steps, &elements, &other),
+            None
+        );
     }
 
     #[test]

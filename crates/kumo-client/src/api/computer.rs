@@ -103,8 +103,65 @@ pub struct ComputerAuditEntry {
     pub hard_class: Option<String>,
     /// `isolated` or `real` browser profile at decision time.
     pub profile_kind: String,
+    /// `builtin` or `mcp` (schema v22): which gate produced the row.
+    #[serde(default)]
+    pub gate_kind: String,
     /// RFC3339 UTC stamp the store minted on insert.
     pub created_at: String,
+}
+
+/// One pending approval surfaced to the desktop overlay card.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayPendingApproval {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub tool: String,
+    #[serde(default)]
+    pub deadline_unix_ms: Option<i64>,
+}
+
+/// Latest streamed assistant text for the overlay narration line.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayNarration {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub at_unix_ms: i64,
+    #[serde(default)]
+    pub streaming: bool,
+}
+
+/// `GET /api/bots/{id}/computer/overlay-state` response.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayStateResponse {
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub holder: Option<String>,
+    #[serde(default)]
+    pub pending_approval: Option<OverlayPendingApproval>,
+    #[serde(default)]
+    pub narration: Option<OverlayNarration>,
+}
+
+/// `POST /api/bots/{id}/computer/overlay-decision` request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayDecisionRequest {
+    pub approval_id: String,
+    /// `"allow"` or `"deny"`.
+    pub decision: String,
+}
+
+/// `POST /api/bots/{id}/computer/overlay-decision` response.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayDecisionResponse {
+    #[serde(default)]
+    pub approval_id: String,
+    #[serde(default)]
+    pub status: String,
 }
 
 fn header_u64(get: &impl Fn(&str) -> Option<String>, name: &str) -> u64 {
@@ -165,6 +222,57 @@ impl KumoApiClient {
         );
         self.request(Method::GET, &path, None, DEFAULT_TIMEOUT)
             .await
+    }
+
+    /// `GET /api/computer-audit?bot_id=&limit=N` — trail-wide computer-action
+    /// decisions (newest first). `bot_id` is an optional filter (not an entity
+    /// check), so rows belonging to deleted bots remain readable.
+    pub async fn list_computer_audit_trail(
+        &self,
+        bot_id: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Vec<ComputerAuditEntry>, ClientError> {
+        let mut params: Vec<(String, String)> = Vec::new();
+        if let Some(id) = bot_id.map(str::trim).filter(|id| !id.is_empty()) {
+            params.push(("bot_id".to_string(), id.to_string()));
+        }
+        if let Some(limit) = limit {
+            params.push(("limit".to_string(), limit.to_string()));
+        }
+        let path = format!("/api/computer-audit{}", build_query(&params));
+        self.request(Method::GET, &path, None, DEFAULT_TIMEOUT)
+            .await
+    }
+
+    /// `GET /api/bots/{id}/computer/overlay-state` — desktop overlay snapshot
+    /// (session state, holder, pending computer approval, and narration tail).
+    pub async fn get_overlay_state(
+        &self,
+        bot_id: &str,
+    ) -> Result<OverlayStateResponse, ClientError> {
+        self.request(
+            Method::GET,
+            &Self::bot_path(bot_id, "/computer/overlay-state"),
+            None,
+            DEFAULT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// `POST /api/bots/{id}/computer/overlay-decision` — resolve a pending
+    /// computer-action approval from the desktop overlay (`allow` or `deny`).
+    pub async fn decide_overlay_approval(
+        &self,
+        bot_id: &str,
+        request: &OverlayDecisionRequest,
+    ) -> Result<OverlayDecisionResponse, ClientError> {
+        self.request(
+            Method::POST,
+            &Self::bot_path(bot_id, "/computer/overlay-decision"),
+            Some(&json_body(request)?),
+            DEFAULT_TIMEOUT,
+        )
+        .await
     }
 
     /// `POST /api/bots/{id}/computer/start` — the only call that may spawn
@@ -487,5 +595,83 @@ mod tests {
         assert_eq!(START_TIMEOUT, Duration::from_secs(120));
         assert_eq!(COMPUTER_START_TIMEOUT, START_TIMEOUT);
         assert!(START_TIMEOUT > DEFAULT_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn list_computer_audit_trail_queries_global_route_and_decodes_gate_kind() {
+        let body = br#"[{"id":"a1","bot_id":"bot_1","turn_id":"t1","server_id":"computer-b1","tool_name":"computer_act","permission_level":"open","decision":"auto_allow","reason":"open_mode+replay_hit","risk":"low","hard_class":null,"profile_kind":"unknown","gate_kind":"mcp","created_at":"2026-12-16T00:00:00Z"}]"#;
+        let (base, captured, handle) = serve_raw_once(
+            "200 OK",
+            &[("content-type", "application/json")],
+            body,
+        )
+        .await;
+        let client = KumoApiClient::new(&base);
+        let rows = client
+            .list_computer_audit_trail(Some("bot_1"), Some(25))
+            .await
+            .unwrap();
+        handle.await.unwrap();
+        assert_eq!(
+            request_line(&captured),
+            "GET /api/computer-audit?bot_id=bot_1&limit=25 HTTP/1.1"
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].gate_kind, "mcp");
+        assert_eq!(rows[0].reason, "open_mode+replay_hit");
+    }
+
+    #[tokio::test]
+    async fn overlay_state_and_decision_hit_expected_routes() {
+        let state_body = br#"{"state":"approval_pending","holder":"bot","pending_approval":{"id":"apr_1","summary":"click","tool":"computer_act","deadline_unix_ms":1700000000000},"narration":{"text":"clicking","at_unix_ms":1700000000001,"streaming":true}}"#;
+        let (base, captured, handle) = serve_raw_once(
+            "200 OK",
+            &[("content-type", "application/json")],
+            state_body,
+        )
+        .await;
+        let client = KumoApiClient::new(&base);
+        let overlay = client.get_overlay_state("bot_1").await.unwrap();
+        handle.await.unwrap();
+        assert_eq!(
+            request_line(&captured),
+            "GET /api/bots/bot_1/computer/overlay-state HTTP/1.1"
+        );
+        assert_eq!(overlay.state, "approval_pending");
+        assert_eq!(overlay.holder.as_deref(), Some("bot"));
+        assert_eq!(
+            overlay.pending_approval.as_ref().map(|p| p.id.as_str()),
+            Some("apr_1")
+        );
+        assert_eq!(
+            overlay.narration.as_ref().map(|n| n.streaming),
+            Some(true)
+        );
+
+        let dec_body = br#"{"approval_id":"apr_1","status":"approved"}"#;
+        let (base2, captured2, handle2) = serve_raw_once(
+            "200 OK",
+            &[("content-type", "application/json")],
+            dec_body,
+        )
+        .await;
+        let client2 = KumoApiClient::new(&base2);
+        let resp = client2
+            .decide_overlay_approval(
+                "bot_1",
+                &OverlayDecisionRequest {
+                    approval_id: "apr_1".to_string(),
+                    decision: "allow".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        handle2.await.unwrap();
+        assert_eq!(
+            request_line(&captured2),
+            "POST /api/bots/bot_1/computer/overlay-decision HTTP/1.1"
+        );
+        assert_eq!(resp.approval_id, "apr_1");
+        assert_eq!(resp.status, "approved");
     }
 }

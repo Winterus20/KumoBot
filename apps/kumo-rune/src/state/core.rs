@@ -973,10 +973,16 @@ impl AppState {
                 let parked_text = std::mem::take(&mut self.draft);
                 let parked_atts = std::mem::take(&mut self.draft_attachments);
                 self.parked_drafts.insert(prev.clone(), parked_text);
-                self.parked_attachments.insert(prev, parked_atts);
+                self.parked_attachments.insert(prev.clone(), parked_atts);
+                self.selected_bot = Some(bot_id.to_string());
+                self.evict_non_selected_computer_frames(Some(&prev));
+            } else {
+                self.selected_bot = Some(bot_id.to_string());
             }
+        } else {
+            self.selected_bot = Some(bot_id.to_string());
+            self.evict_non_selected_computer_frames(None);
         }
-        self.selected_bot = Some(bot_id.to_string());
         if let Some(d) = self.parked_drafts.remove(bot_id) {
             self.draft = d;
         }

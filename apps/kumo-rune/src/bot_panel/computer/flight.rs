@@ -16,34 +16,36 @@ use kumo_proto::ComputerFlightMode;
 
 use crate::computer_labels;
 
+fn flight_slug(mode: ComputerFlightMode) -> &'static str {
+    match mode {
+        ComputerFlightMode::Drive => "surus",
+        ComputerFlightMode::Background => "arka-plan",
+        ComputerFlightMode::Guide => "rehber",
+        ComputerFlightMode::DryRun => "deneme",
+    }
+}
+
 pub(super) fn flight_block(s: &AppState, theme: &UiTheme) -> Vec<El> {
     let flight = s.flight_config_draft().effective_mode();
     let mut out = Vec::new();
-    // Four picks, two per row, keys from the proto's snake_case slugs.
-    let slugs: [(ComputerFlightMode, &str); 4] = [
-        (ComputerFlightMode::Drive, "surus"),
-        (ComputerFlightMode::Background, "arka-plan"),
-        (ComputerFlightMode::Guide, "rehber"),
-        (ComputerFlightMode::DryRun, "deneme"),
-    ];
     let mut seg = col()
         .key("bot-computer-flight-field")
         .w_full()
         .gap(6.0)
         .child(field_label(computer_labels::FLIGHT_FIELD, theme));
-    for (ri, chunk) in slugs.chunks(2).enumerate() {
+    for (ri, chunk) in computer_labels::FLIGHT_MODES.chunks(2).enumerate() {
         let mut r = row()
             .key(format!("bot-computer-flight-row-{ri}"))
             .w_full()
             .gap(6.0);
-        for (value, slug) in chunk {
-            let v = *value;
+        for &value in chunk {
+            let slug = flight_slug(value);
             r = r.child(chip(
                 format!("bot-computer-flight-{slug}"),
-                computer_labels::flight_label(v),
-                flight == v,
+                computer_labels::flight_label(value),
+                flight == value,
                 theme,
-                move |st: &mut AppState| st.set_flight_mode(v),
+                move |st: &mut AppState| st.set_flight_mode(value),
             ));
         }
         seg = seg.child(r);

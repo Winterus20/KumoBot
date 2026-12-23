@@ -1,5 +1,7 @@
 //! Strict single-intent EN+TR parser for instant (zero-LLM) computer-use commands.
 
+use crate::normalize::Key;
+
 /// Scroll direction for [`InstantCommand::Scroll`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollDir {
@@ -26,26 +28,6 @@ const QUESTION_WORDS: &[&str] = &[
 
 const CONJUNCTION_WORDS: &[&str] = &["and", "then", "ve", "sonra", "ama", "because"];
 
-/// Turkish-safe lowercase normalization so `İ` -> `i` without combining dot artifacts.
-fn normalize_lower(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            'İ' => out.push('i'),
-            'I' => out.push('i'),
-            '\u{0307}' => {}
-            other => {
-                for lc in other.to_lowercase() {
-                    if lc != '\u{0307}' {
-                        out.push(lc);
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
 fn canonical_safe_key(raw: &str) -> Option<&'static str> {
     let cleaned = raw
         .trim()
@@ -53,32 +35,39 @@ fn canonical_safe_key(raw: &str) -> Option<&'static str> {
     if cleaned.contains('+') || cleaned.contains(' ') {
         return None;
     }
-    match normalize_lower(cleaned).as_str() {
-        "enter" | "return" => Some("Enter"),
-        "tab" => Some("Tab"),
-        "escape" | "esc" => Some("Escape"),
-        "up" | "yukarı" | "yukari" => Some("Up"),
-        "down" | "aşağı" | "asagi" => Some("Down"),
-        "left" | "sol" => Some("Left"),
-        "right" | "sağ" | "sag" => Some("Right"),
-        "pageup" | "pgup" => Some("PageUp"),
-        "pagedown" | "pgdn" => Some("PageDown"),
-        "home" => Some("Home"),
-        "end" => Some("End"),
-        "f1" => Some("F1"),
-        "f2" => Some("F2"),
-        "f3" => Some("F3"),
-        "f4" => Some("F4"),
-        "f5" => Some("F5"),
-        "f6" => Some("F6"),
-        "f7" => Some("F7"),
-        "f8" => Some("F8"),
-        "f9" => Some("F9"),
-        "f10" => Some("F10"),
-        "f11" => Some("F11"),
-        "f12" => Some("F12"),
-        _ => None,
+    let key = Key::new(cleaned);
+    for candidate in [key.tr.as_str(), key.ascii.as_str()] {
+        let matched = match candidate {
+            "enter" | "return" => Some("Enter"),
+            "tab" => Some("Tab"),
+            "escape" | "esc" => Some("Escape"),
+            "up" | "yukarı" | "yukari" => Some("Up"),
+            "down" | "aşağı" | "asagi" => Some("Down"),
+            "left" | "sol" => Some("Left"),
+            "right" | "sağ" | "sag" => Some("Right"),
+            "pageup" | "pgup" => Some("PageUp"),
+            "pagedown" | "pgdn" => Some("PageDown"),
+            "home" => Some("Home"),
+            "end" => Some("End"),
+            "f1" => Some("F1"),
+            "f2" => Some("F2"),
+            "f3" => Some("F3"),
+            "f4" => Some("F4"),
+            "f5" => Some("F5"),
+            "f6" => Some("F6"),
+            "f7" => Some("F7"),
+            "f8" => Some("F8"),
+            "f9" => Some("F9"),
+            "f10" => Some("F10"),
+            "f11" => Some("F11"),
+            "f12" => Some("F12"),
+            _ => None,
+        };
+        if matched.is_some() {
+            return matched;
+        }
     }
+    None
 }
 
 fn strip_tr_dative_suffix(token: &str) -> &str {
@@ -114,7 +103,7 @@ pub fn parse_instant_command(raw: &str) -> Option<InstantCommand> {
         return None;
     }
 
-    let lower = normalize_lower(trimmed);
+    let lower = Key::new(trimmed).tr;
     let words: Vec<&str> = lower.split_whitespace().collect();
     if words.is_empty() {
         return None;
@@ -208,7 +197,7 @@ pub fn parse_instant_command(raw: &str) -> Option<InstantCommand> {
 
     // 5. ClickExact: preserve original casing of `<label>`
     let orig_words: Vec<&str> = trimmed.split_whitespace().collect();
-    if orig_words.len() >= 2 && normalize_lower(orig_words[0]) == "click" {
+    if orig_words.len() >= 2 && Key::new(orig_words[0]).ascii == "click" {
         let label = orig_words[1..]
             .join(" ")
             .trim()
@@ -221,11 +210,11 @@ pub fn parse_instant_command(raw: &str) -> Option<InstantCommand> {
     }
 
     if orig_words.len() >= 2 {
-        let last_lower = normalize_lower(orig_words[orig_words.len() - 1]);
-        if last_lower == "tıkla" || last_lower == "tikla" {
+        let last_lower = Key::new(orig_words[orig_words.len() - 1]).ascii;
+        if last_lower == "tikla" {
             let mut end = orig_words.len() - 1;
             if end >= 2 {
-                let prev_lower = normalize_lower(orig_words[end - 1]);
+                let prev_lower = Key::new(orig_words[end - 1]).ascii;
                 if matches!(
                     prev_lower.as_str(),
                     "düğmesine" | "dugmesine" | "butonuna"
@@ -364,6 +353,25 @@ mod tests {
             parse_instant_command("Gönder'e tıkla"),
             Some(InstantCommand::ClickExact {
                 label: "Gönder".to_string()
+            })
+        );
+        assert_eq!(
+            parse_instant_command("YUKARI KAYDIR 2"),
+            Some(InstantCommand::Scroll {
+                direction: ScrollDir::Up,
+                repeat: 2
+            })
+        );
+        assert_eq!(
+            parse_instant_command("AŞAĞI'ya bas"),
+            Some(InstantCommand::PressKey {
+                key: "Down".to_string()
+            })
+        );
+        assert_eq!(
+            parse_instant_command("İptal düğmesine tıkla"),
+            Some(InstantCommand::ClickExact {
+                label: "İptal".to_string()
             })
         );
     }

@@ -44,7 +44,9 @@ pub const PROVIDER_INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
 
 pub use computer::{
     ComputerAuditEntry, ComputerFrameBytes, FrameHeaders, FrameQuery, FrameQueryTarget,
-    COMPUTER_FRAME_TIMEOUT, COMPUTER_START_TIMEOUT, FRAME_TIMEOUT, START_TIMEOUT,
+    OverlayDecisionRequest, OverlayDecisionResponse, OverlayNarration, OverlayPendingApproval,
+    OverlayStateResponse, COMPUTER_FRAME_TIMEOUT, COMPUTER_START_TIMEOUT, FRAME_TIMEOUT,
+    START_TIMEOUT,
 };
 
 /// Response of `POST /api/bots/{id}/cancel` (api.ts `CancelBotResponse`).

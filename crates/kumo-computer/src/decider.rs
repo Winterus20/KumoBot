@@ -241,11 +241,12 @@ impl DeciderBackend for GeminiDecisions {
         };
         let answer = self.ask(&question.id, &question.input, &wire).await?;
         // For a `choice` answer the gate is the winning option's probability.
-        confidence_gate(answer.probability, self.threshold)?;
-        answer
-            .choice
-            .filter(|choice| !choice.trim().is_empty())
-            .ok_or(DecisionFailure::BadResponse)
+        validate_choice_answer(
+            answer.choice.as_deref(),
+            answer.probability,
+            self.threshold,
+            &question.options,
+        )
     }
 
     async fn score(&self, question: &ScoreQuestion) -> Result<f32, DecisionFailure> {
@@ -287,6 +288,25 @@ pub fn confidence_gate(confidence: f32, threshold: f32) -> Result<(), DecisionFa
         return Err(DecisionFailure::BelowThreshold);
     }
     Ok(())
+}
+
+/// Validate a `choice` decision answer: the probability must clear `threshold`
+/// and the returned option ID must exist in `options`.
+pub fn validate_choice_answer(
+    choice: Option<&str>,
+    probability: f32,
+    threshold: f32,
+    options: &[(String, String)],
+) -> Result<String, DecisionFailure> {
+    confidence_gate(probability, threshold)?;
+    let selected = choice
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or(DecisionFailure::BadResponse)?;
+    if !options.iter().any(|(id, _)| id == selected) {
+        return Err(DecisionFailure::BadResponse);
+    }
+    Ok(selected.to_string())
 }
 
 #[cfg(test)]
@@ -451,6 +471,75 @@ mod tests {
         assert_eq!(backend.threshold(), 1.0);
         let backend = GeminiDecisions::new(DecisionClient::new("key"), -1.0);
         assert_eq!(backend.threshold(), 0.0);
+    }
+
+    #[test]
+    fn validate_choice_rejects_hallucinated_and_empty_ids() {
+        let options = vec![
+            ("t1".to_string(), "Save".to_string()),
+            ("t2".to_string(), "Cancel".to_string()),
+        ];
+        assert_eq!(
+            validate_choice_answer(Some("t1"), 0.90, 0.85, &options),
+            Ok("t1".to_string())
+        );
+        assert_eq!(
+            validate_choice_answer(Some("t999"), 0.95, 0.85, &options),
+            Err(DecisionFailure::BadResponse)
+        );
+        assert_eq!(
+            validate_choice_answer(Some("   "), 0.95, 0.85, &options),
+            Err(DecisionFailure::BadResponse)
+        );
+        assert_eq!(
+            validate_choice_answer(None, 0.95, 0.85, &options),
+            Err(DecisionFailure::BadResponse)
+        );
+        assert_eq!(
+            validate_choice_answer(Some("t1"), 0.50, 0.85, &options),
+            Err(DecisionFailure::BelowThreshold)
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_choose_rejects_hallucinated_option_id_from_api() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let body = serde_json::json!({
+                "answers": {
+                    "next_target": {
+                        "type": "choice",
+                        "choice": "hallucinated_id",
+                        "probabilities": { "t1": 0.1, "hallucinated_id": 0.95 },
+                        "confidence": 0.95
+                    }
+                }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+
+        let client = DecisionClient::new("test-key")
+            .with_endpoint(format!("http://{addr}/decisions"));
+        let backend = GeminiDecisions::new(client, 0.85);
+        let question = choice("save", &[("t1", "Save button"), ("t2", "Cancel button")]);
+        assert_eq!(
+            backend.choose(&question).await,
+            Err(DecisionFailure::BadResponse)
+        );
+        server.abort();
     }
 
     #[test]

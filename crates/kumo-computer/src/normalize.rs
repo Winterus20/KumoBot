@@ -17,32 +17,33 @@
 
 /// One string's two comparison forms.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Key {
+pub struct Key {
     /// Turkish-locale fold: `İ`→`i`, `I`→`ı`, combining dot dropped.
-    pub(crate) tr: String,
+    pub tr: String,
     /// ASCII-unified fold of [`Self::tr`] (`ı`→`i`).
-    pub(crate) ascii: String,
+    pub ascii: String,
 }
 
 impl Key {
     /// Fold `raw` into both comparison forms (whitespace collapsed, trimmed).
-    pub(crate) fn new(raw: &str) -> Self {
+    pub fn new(raw: &str) -> Self {
         let tr = fold_turkish(raw);
         let ascii = tr.replace('ı', "i");
         Self { tr, ascii }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    /// True when the folded string has no non-whitespace characters.
+    pub fn is_empty(&self) -> bool {
         self.ascii.trim().is_empty()
     }
 
     /// True when both strings fold to the same key in either form.
-    pub(crate) fn same(&self, other: &Key) -> bool {
+    pub fn same(&self, other: &Key) -> bool {
         self.tr == other.tr || self.ascii == other.ascii
     }
 
     /// True when `other` is a non-empty prefix of `self` in either form.
-    pub(crate) fn starts_with(&self, other: &Key) -> bool {
+    pub fn starts_with(&self, other: &Key) -> bool {
         if other.is_empty() {
             return false;
         }
@@ -50,7 +51,7 @@ impl Key {
     }
 
     /// True when `other` is a non-empty substring of `self` in either form.
-    pub(crate) fn contains(&self, other: &Key) -> bool {
+    pub fn contains(&self, other: &Key) -> bool {
         if other.is_empty() {
             return false;
         }
@@ -58,24 +59,24 @@ impl Key {
     }
 
     /// The ASCII form with punctuation folded to single spaces.
-    pub(crate) fn words(&self) -> String {
+    pub fn words(&self) -> String {
         self.ascii.clone()
     }
 
     /// Folded alphanumeric tokens of the ASCII form (punctuation separates).
-    pub(crate) fn tokens(&self) -> Vec<String> {
+    pub fn tokens(&self) -> Vec<String> {
         tokenize(&self.ascii)
     }
 }
 
 /// Folded alphanumeric tokens of `raw`.
-pub(crate) fn tokens_of(raw: &str) -> Vec<String> {
+pub fn tokens_of(raw: &str) -> Vec<String> {
     Key::new(raw).tokens()
 }
 
 /// Normalized verb spelling: folded, whitespace turned into `_`
 /// (`"Double Click"` and `"DoubleClick"` fold into `double_click`/`doubleclick`).
-pub(crate) fn verb_key(raw: &str) -> String {
+pub fn verb_key(raw: &str) -> String {
     let collapsed: Vec<String> = raw.split_whitespace().map(Key::new).map(|k| k.ascii).collect();
     let joined = collapsed.join("_");
     let mut out = String::with_capacity(joined.len());
@@ -90,7 +91,7 @@ pub(crate) fn verb_key(raw: &str) -> String {
 }
 
 /// Compare two normalized names, tolerating `double_click` vs `doubleclick`.
-pub(crate) fn same_name(left: &str, right: &str) -> bool {
+pub fn same_name(left: &str, right: &str) -> bool {
     if left == right {
         return true;
     }

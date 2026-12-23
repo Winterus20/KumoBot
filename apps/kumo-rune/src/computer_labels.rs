@@ -283,6 +283,19 @@ pub(crate) fn audit_hard_class_label(token: &str) -> String {
     }
 }
 
+/// Semantic computer-tool names as the user reads them in audit rows.
+/// Unknown tool tokens stay verbatim so non-semantic, driver or custom
+/// tools keep their stored identifier.
+pub(crate) fn semantic_tool_label(token: &str) -> String {
+    match token.trim() {
+        "computer_act" => "Ekran eylemi".to_string(),
+        "computer_find" => "Ekranda bul".to_string(),
+        "computer_check" => "Durum kontrolü".to_string(),
+        "computer_say" => "Kullanıcıya anlat".to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// Approval-wait picks the bot panel offers (seconds; `None` = wait
 /// until the user decides). The store accepts any finite value in
 /// `5..=3600`; these five are the choices the panel presents, in
@@ -1156,6 +1169,13 @@ mod tests {
         assert_eq!(audit_hard_class_label("transfer"), "transfer");
         // Surrounding whitespace from a stored token is not a label.
         assert_eq!(audit_decision_label(" asked_approved "), "Onaylandı");
+        // The 4 semantic computer tools carry user-friendly Turkish labels;
+        // unknown tools stay verbatim.
+        assert_eq!(semantic_tool_label("computer_act"), "Ekran eylemi");
+        assert_eq!(semantic_tool_label("computer_find"), "Ekranda bul");
+        assert_eq!(semantic_tool_label("computer_check"), "Durum kontrolü");
+        assert_eq!(semantic_tool_label("computer_say"), "Kullanıcıya anlat");
+        assert_eq!(semantic_tool_label(" browser_click "), "browser_click");
     }
 
     #[test]
@@ -1371,6 +1391,12 @@ mod tests {
                 .map(str::to_string),
         );
         lines.push(flight_summary(ComputerFlightMode::Drive));
+        lines.extend([
+            semantic_tool_label("computer_act"),
+            semantic_tool_label("computer_find"),
+            semantic_tool_label("computer_check"),
+            semantic_tool_label("computer_say"),
+        ]);
         lines
     }
 

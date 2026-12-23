@@ -10,7 +10,7 @@ use tracing::{info, warn};
 use kumo_agent::AgentLoop;
 use kumo_server::{serve_with_shutdown, AppState};
 
-use crate::bootstrap::bootstrap_state;
+use crate::bootstrap::{bootstrap_daemon_state, IpcServerHandle};
 use crate::options::DaemonOptions;
 
 mod background;
@@ -18,7 +18,7 @@ mod drain;
 #[cfg(test)]
 mod tests;
 
-use background::{spawn_channel_consumer, spawn_quota_ticker};
+use background::{spawn_channel_consumer, spawn_quota_ticker, spawn_retention_sweeper};
 use drain::drain_active_turns;
 
 /// Handle to a running `kumod` HTTP/WebSocket server and background channel consumer.
@@ -29,6 +29,9 @@ pub struct RunningDaemon {
     server_task: Option<JoinHandle<std::io::Result<()>>>,
     channel_task: Option<JoinHandle<()>>,
     quota_ticker: Option<JoinHandle<()>>,
+    retention_shutdown_tx: Option<tokio::sync::watch::Sender<bool>>,
+    retention_sweeper: Option<JoinHandle<()>>,
+    ipc_server: Option<IpcServerHandle>,
     shutdown_grace: Duration,
 }
 
@@ -75,8 +78,23 @@ impl RunningDaemon {
         if let Some(handle) = self.quota_ticker.take() {
             handle.abort();
         }
+        if let Some(tx) = self.retention_shutdown_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(mut handle) = self.retention_sweeper.take() {
+            tokio::select! {
+                _ = &mut handle => {}
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                    warn!("shutdown: aborting retention sweeper task after 2s");
+                    handle.abort();
+                }
+            }
+        }
         self.state.mcp_manager.shutdown_all().await;
         self.state.external_agents.shutdown().await;
+        if let Some(ipc) = self.ipc_server.take() {
+            ipc.shutdown().await;
+        }
         Ok(())
     }
 }
@@ -102,7 +120,7 @@ pub(crate) async fn prune_history_retention(agent_loop: &AgentLoop) {
 
 /// Start `kumod` on `{host}:{port}` and return a [`RunningDaemon`] handle.
 pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
-    let (state, channel_rx) = bootstrap_state(&opts).await?;
+    let (state, channel_rx, ipc_server) = bootstrap_daemon_state(&opts).await?;
 
     let bind_addr: SocketAddr = format!("{}:{}", opts.host, opts.port)
         .parse()
@@ -123,6 +141,8 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
 
     let channel_task = spawn_channel_consumer(state.clone(), channel_rx);
     let quota_ticker = spawn_quota_ticker(state.clone());
+    let (retention_shutdown_tx, retention_shutdown_rx) = tokio::sync::watch::channel(false);
+    let retention_sweeper = spawn_retention_sweeper(state.clone(), retention_shutdown_rx);
 
     Ok(RunningDaemon {
         state,
@@ -131,6 +151,9 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
         server_task: Some(server_task),
         channel_task: Some(channel_task),
         quota_ticker: Some(quota_ticker),
+        retention_shutdown_tx: Some(retention_shutdown_tx),
+        retention_sweeper: Some(retention_sweeper),
+        ipc_server,
         shutdown_grace: Duration::from_secs(opts.shutdown_grace_secs),
     })
 }

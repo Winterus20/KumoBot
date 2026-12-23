@@ -405,7 +405,7 @@
         "batch_calls": {
           "type": ["integer", "null"],
           "minimum": 0,
-          "description": "Number of `batch_actions` tool calls: is the cheap multi-step path used at all?"
+          "description": "Number of `computer_act` or legacy `batch_actions` tool calls: is the cheap multi-step path used at all?"
         },
         "batch_expanded_steps": {
           "type": ["integer", "null"],
@@ -432,6 +432,20 @@
           "type": ["integer", "null"],
           "minimum": 0,
           "description": "Decode (token generation) time. Same null rule as prefill_ms."
+        },
+        "flight_mode": {
+          "type": ["string", "null"],
+          "description": "Configured computer flight mode (drive, background, guide, dry_run) when measured."
+        },
+        "replay_hit": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Verified replay cache hits during the run when measured."
+        },
+        "replay_miss": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Verified replay cache misses during the run when measured."
         },
         "timing_source": {
           "enum": ["dry_run_synthetic", "live_event_timestamps", "not_measured"],

@@ -42,20 +42,21 @@ try {
     # feedback_ms: [null, null] -> count 0, median null
     # total_ms: [200, 600] -> median 400
     $baselineLines = @(
-        '{"timestamp":"2026-12-15T10:00:00Z","bot_id":"bot-1","turn_id":"t-1","action_id":"b-1","tool_name":"computer_click","driver_wiring":"in_process","flight_mode":"direct","outcome":"confirmed","observe_ms":100,"transport_ms":10,"infer_ms":null,"dispatch_ms":20,"settle_ms":50,"feedback_ms":null,"approval_ms":0,"total_ms":200}',
-        '{"timestamp":"2026-12-15T10:00:02Z","bot_id":"bot-1","turn_id":"t-1","action_id":"b-2","tool_name":"computer_type","driver_wiring":"named_pipe_rpc","flight_mode":"direct","outcome":"unverified","observe_ms":200,"transport_ms":30,"infer_ms":400,"dispatch_ms":40,"settle_ms":80,"feedback_ms":null,"approval_ms":10,"total_ms":600}'
+        '{"timestamp":"2026-12-15T10:00:00Z","bot_id":"bot-1","turn_id":"t-1","action_id":"b-1","tool_name":"computer_find","driver_wiring":"in_process","flight_mode":"drive","outcome":"confirmed","observe_ms":100,"transport_ms":10,"infer_ms":null,"dispatch_ms":20,"settle_ms":50,"feedback_ms":null,"approval_ms":0,"total_ms":200}',
+        '{"timestamp":"2026-12-15T10:00:02Z","bot_id":"bot-1","turn_id":"t-1","action_id":"b-2","tool_name":"computer_act","driver_wiring":"named_pipe_rpc","flight_mode":"background","outcome":"unverified","observe_ms":200,"transport_ms":30,"infer_ms":400,"dispatch_ms":40,"settle_ms":80,"feedback_ms":null,"approval_ms":10,"total_ms":600}'
     )
 
-    # Candidate: 3 actions
-    # observe_ms: [80, 120, 160] -> median 120 (delta vs 150 = -30 ms, -20%)
-    # transport_ms: [10, 20, 40] -> median 20 (delta vs 20 = 0 ms, 0%)
-    # infer_ms: [null, 250, 350] -> count 2, median 300 (delta vs 400 = -100 ms, -25%)
-    # feedback_ms: [null, null, null] -> count 0, median null, p95 null
-    # total_ms: [150, 300, 450] -> median 300 (delta vs 400 = -100 ms, -25%)
+    # Candidate: 4 actions (covering the 4 semantic tools and 4 v2 flight modes)
+    # observe_ms: [80, 120, 120, 160] -> median 120 (delta vs 150 = -30 ms, -20%)
+    # transport_ms: [10, 20, 20, 40] -> median 20 (delta vs 20 = 0 ms, 0%)
+    # infer_ms: [null, 250, 300, 350] -> count 3, median 300 (delta vs 400 = -100 ms, -25%)
+    # feedback_ms: [null, null, null, null] -> count 0, median null, p95 null
+    # total_ms: [150, 300, 300, 450] -> median 300 (delta vs 400 = -100 ms, -25%)
     $candidateLines = @(
-        '{"timestamp":"2026-12-15T11:00:00Z","bot_id":"bot-1","turn_id":"t-2","action_id":"c-1","tool_name":"computer_click","driver_wiring":"in_process","flight_mode":"direct","outcome":"confirmed","observe_ms":80,"transport_ms":10,"infer_ms":null,"dispatch_ms":15,"settle_ms":40,"feedback_ms":null,"approval_ms":0,"total_ms":150}',
-        '{"timestamp":"2026-12-15T11:00:02Z","bot_id":"bot-1","turn_id":"t-2","action_id":"c-2","tool_name":"computer_type","driver_wiring":"named_pipe_rpc","flight_mode":"direct","outcome":"confirmed","observe_ms":120,"transport_ms":20,"infer_ms":250,"dispatch_ms":25,"settle_ms":60,"feedback_ms":null,"approval_ms":5,"total_ms":300}',
-        '{"timestamp":"2026-12-15T11:00:04Z","bot_id":"bot-1","turn_id":"t-2","action_id":"c-3","tool_name":"computer_key","driver_wiring":"named_pipe_rpc","flight_mode":"direct","outcome":"unverified","observe_ms":160,"transport_ms":40,"infer_ms":350,"dispatch_ms":30,"settle_ms":70,"feedback_ms":null,"approval_ms":10,"total_ms":450}'
+        '{"timestamp":"2026-12-15T11:00:00Z","bot_id":"bot-1","turn_id":"t-2","action_id":"c-1","tool_name":"computer_find","driver_wiring":"in_process","flight_mode":"drive","outcome":"confirmed","observe_ms":80,"transport_ms":10,"infer_ms":null,"dispatch_ms":15,"settle_ms":40,"feedback_ms":null,"approval_ms":0,"total_ms":150}',
+        '{"timestamp":"2026-12-15T11:00:02Z","bot_id":"bot-1","turn_id":"t-2","action_id":"c-2","tool_name":"computer_act","driver_wiring":"named_pipe_rpc","flight_mode":"background","outcome":"confirmed","observe_ms":120,"transport_ms":20,"infer_ms":250,"dispatch_ms":25,"settle_ms":60,"feedback_ms":null,"approval_ms":5,"total_ms":300}',
+        '{"timestamp":"2026-12-15T11:00:04Z","bot_id":"bot-1","turn_id":"t-2","action_id":"c-3","tool_name":"computer_check","driver_wiring":"named_pipe_rpc","flight_mode":"guide","outcome":"unverified","observe_ms":120,"transport_ms":20,"infer_ms":300,"dispatch_ms":30,"settle_ms":70,"feedback_ms":null,"approval_ms":10,"total_ms":300}',
+        '{"timestamp":"2026-12-15T11:00:06Z","bot_id":"bot-1","turn_id":"t-2","action_id":"c-4","tool_name":"computer_say","driver_wiring":"in_process","flight_mode":"dry_run","outcome":"confirmed","observe_ms":160,"transport_ms":40,"infer_ms":350,"dispatch_ms":30,"settle_ms":70,"feedback_ms":null,"approval_ms":0,"total_ms":450}'
     )
 
     [System.IO.File]::WriteAllLines((Join-Path $baselineDir 'clocks-2026-12-15.jsonl'), $baselineLines, $utf8NoBom)
@@ -70,21 +71,30 @@ try {
     Assert-True ($tableText -match 'named_pipe_rpc') "Table mode must include named_pipe_rpc wiring"
     Assert-True ($tableText -match 'confirmed') "Table mode must include confirmed outcome"
     Assert-True ($tableText -match 'unverified') "Table mode must include unverified outcome"
+    Assert-True ($tableText -match 'Counts by flight_mode:') "Table mode must include Counts by flight_mode section"
+    Assert-True ($tableText -match 'drive') "Table mode must include drive flight_mode"
+    Assert-True ($tableText -match 'background') "Table mode must include background flight_mode"
+    Assert-True ($tableText -match 'guide') "Table mode must include guide flight_mode"
+    Assert-True ($tableText -match 'dry_run') "Table mode must include dry_run flight_mode"
 
     # 2. -Json mode
     $jsonOut = & powershell -NoProfile -ExecutionPolicy Bypass -File $replayScript -Path $candidateDir -Json
     Assert-True ($LASTEXITCODE -eq 0) "-Json mode exited with $LASTEXITCODE"
     $jsonObj = ($jsonOut -join "`n") | ConvertFrom-Json
-    Assert-True ($jsonObj.count -eq 3) "Expected count=3, got $($jsonObj.count)"
+    Assert-True ($jsonObj.count -eq 4) "Expected count=4, got $($jsonObj.count)"
     Assert-True ($jsonObj.clocks.feedback_ms.count -eq 0) "Expected feedback_ms.count=0, got $($jsonObj.clocks.feedback_ms.count)"
     Assert-True ($null -eq $jsonObj.clocks.feedback_ms.median) "Expected feedback_ms.median to be null, got $($jsonObj.clocks.feedback_ms.median)"
     Assert-True ($null -eq $jsonObj.clocks.feedback_ms.p95) "Expected feedback_ms.p95 to be null, got $($jsonObj.clocks.feedback_ms.p95)"
-    Assert-True ($jsonObj.clocks.infer_ms.count -eq 2) "Expected infer_ms.count=2 (skipping null), got $($jsonObj.clocks.infer_ms.count)"
+    Assert-True ($jsonObj.clocks.infer_ms.count -eq 3) "Expected infer_ms.count=3 (skipping null), got $($jsonObj.clocks.infer_ms.count)"
     Assert-True ([double]$jsonObj.clocks.infer_ms.median -eq 300.0) "Expected infer_ms.median=300, got $($jsonObj.clocks.infer_ms.median)"
-    Assert-True ($jsonObj.by_wiring.in_process -eq 1) "Expected in_process=1"
+    Assert-True ($jsonObj.by_wiring.in_process -eq 2) "Expected in_process=2"
     Assert-True ($jsonObj.by_wiring.named_pipe_rpc -eq 2) "Expected named_pipe_rpc=2"
-    Assert-True ($jsonObj.by_outcome.confirmed -eq 2) "Expected confirmed=2"
+    Assert-True ($jsonObj.by_outcome.confirmed -eq 3) "Expected confirmed=3"
     Assert-True ($jsonObj.by_outcome.unverified -eq 1) "Expected unverified=1"
+    Assert-True ($jsonObj.by_flight_mode.drive -eq 1) "Expected by_flight_mode.drive=1"
+    Assert-True ($jsonObj.by_flight_mode.background -eq 1) "Expected by_flight_mode.background=1"
+    Assert-True ($jsonObj.by_flight_mode.guide -eq 1) "Expected by_flight_mode.guide=1"
+    Assert-True ($jsonObj.by_flight_mode.dry_run -eq 1) "Expected by_flight_mode.dry_run=1"
     Assert-True ($null -eq $jsonObj.compare) "Expected compare=null without -Compare"
 
     # 3. -Compare ... -Json mode

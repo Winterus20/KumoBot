@@ -99,20 +99,27 @@ fn compact_time(time: &str) -> Option<String> {
 }
 
 /// The tool name as the user recognizes it: an exposed MCP name
-/// (`mcp__<server_id>__<tool>`) drops its wrapper, so the row reads
-/// `browser_click` instead of the wire spelling. Anything else — a builtin
-/// name, an id with an unexpected shape — stays exactly as stored.
+/// (`mcp__<server_id>__<tool>`) drops its wrapper, and known semantic
+/// computer tools map through `computer_labels::semantic_tool_label`.
+/// Anything else — a builtin name, an id with an unexpected shape —
+/// stays verbatim as stored.
 pub(crate) fn audit_tool_label(tool_name: &str) -> String {
     let trimmed = tool_name.trim();
-    if let Some(rest) = trimmed.strip_prefix("mcp__") {
+    let bare = if let Some(rest) = trimmed.strip_prefix("mcp__") {
         if let Some((server_id, tool)) = rest.rsplit_once("__") {
             let tool = tool.trim();
             if !server_id.trim().is_empty() && !tool.is_empty() {
-                return tool.to_string();
+                tool
+            } else {
+                trimmed
             }
+        } else {
+            trimmed
         }
-    }
-    trimmed.to_string()
+    } else {
+        trimmed
+    };
+    computer_labels::semantic_tool_label(bare)
 }
 
 /// Why the gate decided, in one line: the reason, plus the sert-sınıf class
@@ -132,23 +139,22 @@ pub(crate) fn audit_why_label(reason: &str, hard_class: Option<&str>) -> String 
     }
 }
 
-/// One row's five visible fields, already in words.
+/// One row's four text fields, already in words (the decision badge
+/// renders `entry.decision` directly via `audit_decision_label`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuditRowText {
     pub stamp: String,
     pub mode: String,
     pub tool: String,
-    pub decision: String,
     pub why: String,
 }
 
-/// Turns one stored row into the five fields the row renders.
+/// Turns one stored row into the four text fields the row renders.
 pub(crate) fn row_text(entry: &ComputerAuditEntry) -> AuditRowText {
     AuditRowText {
         stamp: audit_stamp_label(&entry.created_at),
         mode: computer_labels::audit_mode_label(&entry.permission_level),
         tool: audit_tool_label(&entry.tool_name),
-        decision: computer_labels::audit_decision_label(&entry.decision),
         why: audit_why_label(&entry.reason, entry.hard_class.as_deref()),
     }
 }
@@ -174,6 +180,7 @@ mod tests {
             decision: decision.to_string(),
             reason: reason.to_string(),
             risk: "low".to_string(),
+            gate_kind: String::new(),
             hard_class: hard_class.map(str::to_string),
             profile_kind: "isolated".to_string(),
             created_at: "2026-12-13T14:05:09.123456+00:00".to_string(),
@@ -238,6 +245,26 @@ mod tests {
     }
 
     #[test]
+    fn semantic_tools_map_to_turkish_labels_with_or_without_mcp_wrapper() {
+        for (raw, expected) in [
+            ("computer_act", "Ekran eylemi"),
+            ("mcp__computer-c2__computer_act", "Ekran eylemi"),
+            ("computer_find", "Ekranda bul"),
+            ("mcp__computer-c2__computer_find", "Ekranda bul"),
+            ("computer_check", "Durum kontrolü"),
+            ("mcp__computer-c2__computer_check", "Durum kontrolü"),
+            ("computer_say", "Kullanıcıya anlat"),
+            ("mcp__computer-c2__computer_say", "Kullanıcıya anlat"),
+        ] {
+            assert_eq!(
+                audit_tool_label(raw),
+                expected,
+                "{raw} maps to the Turkish dictionary label"
+            );
+        }
+    }
+
+    #[test]
     fn the_why_line_carries_the_reason_and_the_hard_class() {
         assert_eq!(
             audit_why_label("automatic_low_risk", None),
@@ -277,7 +304,6 @@ mod tests {
                 stamp: "13.12 14:05".to_string(),
                 mode: "Otomatik".to_string(),
                 tool: "browser_click".to_string(),
-                decision: "Reddedildi".to_string(),
                 why: "Sert sınıf: gönder".to_string(),
             }
         );
@@ -292,7 +318,6 @@ mod tests {
             None,
         ));
         assert_eq!(passed.mode, "Açık");
-        assert_eq!(passed.decision, "Sorulmadan geçti");
         assert_eq!(passed.why, "Açık mod");
         assert_eq!(passed.tool, "screenshot_desktop");
     }

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Computer-use benchmark runner: fixed task set in, fixed-schema report out.
 
@@ -597,6 +597,9 @@ function New-RunRecord {
         decision_hit_rate = $null
         prefill_ms = $null
         decode_ms = $null
+        flight_mode = $null
+        replay_hit = $null
+        replay_miss = $null
         timing_source = "not_measured"
         manual_verify = [string]$Task.verify.criterion
         checkpoints = @()
@@ -854,6 +857,10 @@ function Invoke-LiveRunRecord {
     $approvalWaitMs = 0
     $batchCalls = 0
     $batchExpanded = 0
+    $flightMode = $script:BenchFlightMode
+    $replayHits = 0
+    $replayMisses = 0
+    $replayObserved = $false
     $timingUsable = $true
     $awaitingModel = $true
     $modelGapStart = $ackAt
@@ -906,21 +913,42 @@ function Invoke-LiveRunRecord {
                             $openToolCalls[[string]$data.tool_call.id] = $at
                         }
                         $shortName = Get-ShortToolName -Name ([string]$data.tool_call.name)
-                        if ($shortName -eq "batch_actions") {
+                        if ($shortName -eq "batch_actions" -or $shortName -eq "computer_act") {
                             # `batch_expanded_steps` counts what the batch really
                             # executes: one entry per `repeat`.
                             $batchCalls++
-                            foreach ($step in @($data.tool_call.arguments.steps)) {
+                            $stepsArg = Get-FieldValue -Object $data.tool_call.arguments -Name "steps"
+                            foreach ($step in @($stepsArg)) {
                                 if ($null -eq $step) { continue }
                                 $repeat = Get-FieldValue -Object $step -Name "repeat"
                                 if ($null -eq $repeat) { $batchExpanded += 1 }
                                 else { $batchExpanded += [int]$repeat }
                             }
                         }
+                        $evFlight = Get-FieldValue -Object $data -Name "flight_mode"
+                        if (-not [string]::IsNullOrWhiteSpace([string]$evFlight)) {
+                            $flightMode = [string]$evFlight
+                        }
                     }
                 }
                 "tool_call_result" {
                     if ([string]$data.turn_id -eq $turnId) {
+                        $evFlight = Get-FieldValue -Object $data -Name "flight_mode"
+                        if (-not [string]::IsNullOrWhiteSpace([string]$evFlight)) {
+                            $flightMode = [string]$evFlight
+                        }
+                        $evHit = Get-FieldValue -Object $data -Name "replay_hit"
+                        if ($null -ne $evHit) {
+                            $replayObserved = $true
+                            if ($evHit -is [bool]) { if ($evHit) { $replayHits++ } }
+                            else { $replayHits += [int]$evHit }
+                        }
+                        $evMiss = Get-FieldValue -Object $data -Name "replay_miss"
+                        if ($null -ne $evMiss) {
+                            $replayObserved = $true
+                            if ($evMiss -is [bool]) { if ($evMiss) { $replayMisses++ } }
+                            else { $replayMisses += [int]$evMiss }
+                        }
                         $at = ConvertTo-EventTime -Text $event.created_at
                         if ($null -eq $at) { $timingUsable = $false }
                         else {
@@ -1017,6 +1045,31 @@ function Invoke-LiveRunRecord {
     }
     $record.batch_calls = [int]$batchCalls
     $record.batch_expanded_steps = [int]$batchExpanded
+    if (-not [string]::IsNullOrWhiteSpace([string]$flightMode)) {
+        $record.flight_mode = [string]$flightMode
+    }
+    if (-not $replayObserved) {
+        try {
+            $auditRows = @(Invoke-KumoApi -Method GET -Path ("/api/bots/" + $script:BenchBotId + "/computer-audit?limit=100"))
+            $turnAuditRows = 0
+            foreach ($row in $auditRows) {
+                $rowTime = ConvertTo-EventTime -Text (Get-FieldValue -Object $row -Name "created_at")
+                if ($null -ne $rowTime -and $rowTime -lt $ackAt) { continue }
+                $turnAuditRows++
+                $reason = [string](Get-FieldValue -Object $row -Name "reason")
+                if ($reason -match "replay_hit") { $replayHits++ }
+                if ($reason -match "replay_miss") { $replayMisses++ }
+            }
+            if ($turnAuditRows -gt 0 -and ($replayHits -gt 0 -or $replayMisses -gt 0)) {
+                $replayObserved = $true
+            }
+        }
+        catch { }
+    }
+    if ($replayObserved) {
+        $record.replay_hit = [int]$replayHits
+        $record.replay_miss = [int]$replayMisses
+    }
     # full_tree_reads / light_polls (`kumo-mcp` middleware counters),
     # decision_* (no decision shadow yet), prefill_ms / decode_ms (no provider
     # split yet) stay null: the event stream does not carry them, and a
@@ -1574,6 +1627,25 @@ function Write-SummaryTables {
         }
     }
 
+    if ($null -ne $script:BenchRunsForSummary) {
+        $flightModes = @($script:BenchRunsForSummary | ForEach-Object { Get-FieldValue -Object $_ -Name "flight_mode" } | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -Unique)
+        $hitTotal = 0
+        $missTotal = 0
+        $anyReplay = $false
+        foreach ($r in $script:BenchRunsForSummary) {
+            $h = Get-FieldValue -Object $r -Name "replay_hit"
+            $m = Get-FieldValue -Object $r -Name "replay_miss"
+            if ($null -ne $h) { $hitTotal += [int]$h; $anyReplay = $true }
+            if ($null -ne $m) { $missTotal += [int]$m; $anyReplay = $true }
+        }
+        if ($flightModes.Count -gt 0 -or $anyReplay) {
+            $v2Parts = @()
+            if ($flightModes.Count -gt 0) { $v2Parts += ("flight_mode=" + ($flightModes -join ",")) }
+            if ($anyReplay) { $v2Parts += ("replay_hit=" + $hitTotal + " replay_miss=" + $missTotal) }
+            Write-Host ("   v2: " + ($v2Parts -join "  "))
+        }
+    }
+
     $classRows = @()
     foreach ($name in $Summary.by_class.Keys) {
         $class = $Summary.by_class[$name]
@@ -1608,6 +1680,8 @@ if (-not $script:BenchToken) { $script:BenchToken = $env:KUMO_BENCH_TOKEN }
 if (-not $script:BenchBotId) { $script:BenchBotId = $env:KUMO_BENCH_BOT }
 $script:BenchCursor = [int64]0
 $script:BaselinePath = $Compare
+$script:BenchFlightMode = $null
+$script:BenchRunsForSummary = $null
 
 if ($DryRun -and $Live) {
     Write-Host "pass either -DryRun or -Live, not both" -ForegroundColor Red
@@ -1733,12 +1807,35 @@ if ($Live) {
         try {
             $session = Invoke-KumoApi -Method GET -Path ("/api/bots/" + $script:BenchBotId + "/computer")
             $state = [string]$session.state
+            $sessionFlight = Get-FieldValue -Object $session -Name "flight_mode"
+            if (-not [string]::IsNullOrWhiteSpace([string]$sessionFlight)) {
+                $script:BenchFlightMode = [string]$sessionFlight
+            }
+            else {
+                try {
+                    $bots = @(Invoke-KumoApi -Method GET -Path "/api/bots")
+                    $matchedBot = $bots | Where-Object { [string]$_.id -eq [string]$script:BenchBotId } | Select-Object -First 1
+                    if ($null -ne $matchedBot) {
+                        $flightCfg = Get-FieldValue -Object $matchedBot.computer -Name "flight"
+                        if ($null -ne $flightCfg) {
+                            $isDry = [bool](Get-FieldValue -Object $flightCfg -Name "dry_run")
+                            $cfgMode = [string](Get-FieldValue -Object $flightCfg -Name "mode")
+                            if ($isDry) { $script:BenchFlightMode = "dry_run" }
+                            elseif (-not [string]::IsNullOrWhiteSpace($cfgMode)) { $script:BenchFlightMode = $cfgMode }
+                        }
+                    }
+                }
+                catch { }
+            }
             $evidence.computer_session = [ordered]@{
                 state = $state
                 mode = [string]$session.mode
                 driver_available = [bool]$session.driver.available
                 driver_detail = $session.driver.detail
                 holder = $session.holder
+            }
+            if (-not [string]::IsNullOrWhiteSpace([string]$script:BenchFlightMode)) {
+                $evidence.computer_session["flight_mode"] = $script:BenchFlightMode
             }
             if (@("ready", "bot_driving").Contains($state) -eq $false) {
                 $preflightFailure = [ordered]@{
@@ -1885,6 +1982,7 @@ Write-Host "== runs ==" -ForegroundColor Cyan
 if ($runs.Count -gt 0) { Write-RunsTable -Runs $runs }
 else { Write-Host "   no runs (preflight aborted)" }
 
+$script:BenchRunsForSummary = $runs
 Write-SummaryTables -Summary $summary
 
 if ($null -ne $compareBlock) { Write-CompareTable -Block $compareBlock }

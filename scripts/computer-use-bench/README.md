@@ -76,7 +76,7 @@ Default output: `target/computer-bench/bench-<yyyyMMdd-HHmmss>.json`.
 1. `kumod` running on `http://127.0.0.1:8787` (loopback is enforced).
 2. A bot id (`-BotId` or `KUMO_BENCH_BOT`); the runner never creates or picks
    one silently.
-3. A computer session already started for that bot: `GET .../computer/start`
+3. A computer session already started for that bot: `POST .../computer/start`
    is an explicit user action (contract §1.6), so the runner refuses with a
    named reason instead of starting it.
 4. Optional bearer token (`-Token` / `KUMO_BENCH_TOKEN`) when kumod sits

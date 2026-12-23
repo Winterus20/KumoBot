@@ -34,6 +34,7 @@ use chrono::Utc;
 use kumo_computer::clocks::{DriverWiring, SixClocksEntry, SixClocksSink};
 use kumo_computer::engine::{ComputerEngineHandler, ComputerToolCall, ComputerToolResult};
 use kumo_computer::flight::{flight_denial, flight_label};
+use kumo_computer::normalize::{tokens_of, Key};
 use kumo_computer::semantic::ActStep;
 use kumo_computer::tree_signature;
 use kumo_mcp::computer_middleware::augment_tools_list_response;
@@ -46,10 +47,10 @@ use kumo_proto::{
     ComputerControlHolder, ComputerFlightConfig, ComputerMode, ComputerPermissionLevel,
     EventEnvelope, McpServerSummary, COMPUTER_TOOL_ALLOWLIST,
 };
-use kumo_security::{ApprovalGate, ComputerControl};
+use kumo_security::{ApprovalGate, Clearance, ComputerControl};
 use kumo_store::{ComputerAuditGateKind, Db, NewComputerActionAudit, NewReplayEntry};
 use serde_json::{json, Value};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
 use crate::computer::replay_wire::{self, ObservedTree, ReplayAttempt};
@@ -63,9 +64,6 @@ const COMPUTER_READING_SECTION_LEN: usize = 17;
 /// is `None` (no 180s HTTP timeout cap).
 const UNBOUNDED_APPROVAL_WAIT: Duration = Duration::from_secs(365 * 24 * 3600);
 
-/// Poll interval while parked on an active user takeover.
-const TAKEOVER_PARK_STEP: Duration = Duration::from_millis(50);
-
 /// Unified daemon-side `ComputerEngineHandler` served over the local Named Pipe
 /// (Windows) / Unix Domain Socket (Unix).
 #[derive(Clone)]
@@ -73,11 +71,13 @@ pub struct DaemonComputerEngineHandler {
     db: Db,
     mcp: McpManager,
     approval_gate: ApprovalGate,
+    #[allow(dead_code)]
     computer_sessions: ComputerSessionManager,
     computer_control: Option<Arc<ComputerControl>>,
     clocks: Arc<SixClocksSink>,
     #[allow(dead_code)]
     event_tx: broadcast::Sender<EventEnvelope>,
+    shutdown_rx: Option<watch::Receiver<bool>>,
 }
 
 impl DaemonComputerEngineHandler {
@@ -99,7 +99,15 @@ impl DaemonComputerEngineHandler {
             computer_control,
             clocks,
             event_tx,
+            shutdown_rx: None,
         }
+    }
+
+    /// Attach a shutdown watch receiver so parked takeover calls abort
+    /// immediately on daemon shutdown.
+    pub fn with_shutdown(mut self, shutdown_rx: watch::Receiver<bool>) -> Self {
+        self.shutdown_rx = Some(shutdown_rx);
+        self
     }
 
     /// Read-only observation of the bot's bound window, through the internal
@@ -348,8 +356,32 @@ fn denial_outcome(reason: &str) -> String {
     }
 }
 
+fn collect_json_tokens(value: &Value, out: &mut Vec<Key>) {
+    match value {
+        Value::String(text) => {
+            for token in tokens_of(text) {
+                out.push(Key::new(&token));
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_json_tokens(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for (key, val) in map {
+                for token in tokens_of(key) {
+                    out.push(Key::new(&token));
+                }
+                collect_json_tokens(val, out);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
 fn detect_hard_class(tool_name: &str, args: &Value) -> Option<&'static str> {
-    let lower_tool = tool_name.to_ascii_lowercase();
+    let lower_tool = Key::new(tool_name).ascii;
     if lower_tool.contains("shell") || lower_tool.contains("exec") || lower_tool.contains("script") {
         return Some("shell");
     }
@@ -357,7 +389,8 @@ fn detect_hard_class(tool_name: &str, args: &Value) -> Option<&'static str> {
         return Some("delete");
     }
 
-    let haystack = args.to_string().to_ascii_lowercase();
+    let mut arg_tokens = Vec::new();
+    collect_json_tokens(args, &mut arg_tokens);
     for (needle, class) in [
         ("password", "identity_change"),
         ("şifre", "identity_change"),
@@ -375,11 +408,20 @@ fn detect_hard_class(tool_name: &str, args: &Value) -> Option<&'static str> {
         ("delete", "delete"),
         ("sil", "delete"),
     ] {
-        if haystack.contains(needle) {
+        let needle_key = Key::new(needle);
+        if arg_tokens.iter().any(|token| token.same(&needle_key)) {
             return Some(class);
         }
     }
     None
+}
+
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            break;
+        }
+    }
 }
 
 fn permission_level_token(level: ComputerPermissionLevel) -> &'static str {
@@ -667,13 +709,53 @@ impl ComputerEngineHandler for DaemonComputerEngineHandler {
             )));
         }
 
-        // 7. Takeover holder park (no 180s HTTP limit).
-        let _ = &self.computer_sessions;
+        // 7. Takeover holder park (no 180s HTTP limit), cancellable on
+        //    shutdown or session stop.
         if let Some(ref cc) = self.computer_control {
             if cc.holder(&req.bot_id) != ComputerControlHolder::Bot {
-                let _parked = cc.note_parked(&req.bot_id);
-                while cc.holder(&req.bot_id) != ComputerControlHolder::Bot {
-                    tokio::time::sleep(TAKEOVER_PARK_STEP).await;
+                let admitted_epoch = cc.epoch(&req.bot_id);
+                let mut shutdown_rx = self.shutdown_rx.clone();
+                let clearance = match shutdown_rx.as_mut() {
+                    Some(rx) => {
+                        tokio::select! {
+                            biased;
+                            _ = wait_for_shutdown(rx) => None,
+                            clearance = cc.wait_until_free(&req.bot_id, admitted_epoch) => Some(clearance),
+                        }
+                    }
+                    None => Some(cc.wait_until_free(&req.bot_id, admitted_epoch).await),
+                };
+                match clearance {
+                    Some(Clearance::Granted { .. }) => {}
+                    Some(Clearance::Stopped { .. }) | None => {
+                        let outcome = if clearance.is_none() {
+                            "shutdown_cancelled"
+                        } else {
+                            "takeover_stopped"
+                        };
+                        self.clocks.record(&SixClocksEntry {
+                            timestamp: Utc::now().to_rfc3339(),
+                            bot_id: req.bot_id.clone(),
+                            turn_id: None,
+                            action_id,
+                            tool_name: req.tool_name.clone(),
+                            driver_wiring: DriverWiring::NamedPipeRpc,
+                            flight_mode: flight_mode.to_string(),
+                            outcome: outcome.to_string(),
+                            observe_ms: None,
+                            transport_ms: None,
+                            infer_ms: None,
+                            dispatch_ms: None,
+                            settle_ms: None,
+                            feedback_ms: None,
+                            approval_ms: Some(approval_ms),
+                            total_ms: Some(total_started.elapsed().as_millis() as u64),
+                        });
+                        return Ok(text_error(format!(
+                            "computer action '{}' cancelled while waiting for control ({outcome})",
+                            req.tool_name
+                        )));
+                    }
                 }
             }
         }

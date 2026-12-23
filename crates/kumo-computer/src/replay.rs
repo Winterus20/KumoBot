@@ -8,7 +8,7 @@
 //! 1. **Nothing sensitive is ever stored** — hard-class and password steps are
 //!    refused at write time ([`verify_before_store`]).
 //! 2. **The window signature must still match** ([`tree_signature`], FNV-1a over
-//!    `role|label|index`, no element tokens: tokens are snapshot-scoped).
+//!    `role|label|index|flags`, no element tokens: tokens are snapshot-scoped).
 //! 3. **Every step's role + label must still exist** — one mismatch and the
 //!    caller falls back to the planner instead of clicking blind.
 //!
@@ -36,9 +36,9 @@ pub fn intent_norm(text: &str) -> String {
     Key::new(text).tokens().join(" ")
 }
 
-/// Stable signature of one read: FNV-1a 64 over `role|label|index` in index
-/// order. Element tokens are deliberately excluded — they expire with the
-/// snapshot and would make every signature differ.
+/// Stable signature of one read: FNV-1a 64 over `role|label|index|flags` in
+/// index order. Element tokens are deliberately excluded — they expire with
+/// the snapshot and would make every signature differ.
 pub fn tree_signature(elements: &[ElementDescriptor]) -> String {
     let mut ordered: Vec<&ElementDescriptor> = elements.iter().collect();
     ordered.sort_by_key(|element| element.index);
@@ -51,11 +51,18 @@ pub fn tree_signature(elements: &[ElementDescriptor]) -> String {
             .as_deref()
             .map(|text| Key::new(text).words())
             .unwrap_or_default();
+        let flags: u8 = u8::from(element.password)
+            | (u8::from(element.hard_class) << 1)
+            | (u8::from(element.interactive) << 2)
+            | (u8::from(element.offscreen) << 3);
         fnv_mix(&mut hash, &role);
         fnv_mix(&mut hash, "|");
         fnv_mix(&mut hash, &label);
         fnv_mix(&mut hash, "|");
         fnv_mix(&mut hash, &element.index.to_string());
+        fnv_mix(&mut hash, "|");
+        hash ^= u64::from(flags);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
         fnv_mix(&mut hash, "\u{1e}");
     }
     format!("{hash:016x}")
@@ -240,6 +247,28 @@ mod tests {
             tree_signature(&[element("s1:1", "Button", Some("İPTAL"), 1)]),
             tree_signature(&[element("s1:1", "button", Some("iptal"), 1)])
         );
+    }
+
+    #[test]
+    fn signature_changes_when_element_flags_change() {
+        let base = element("s1:1", "Button", Some("Kaydet"), 1);
+        let base_sig = tree_signature(std::slice::from_ref(&base));
+
+        let mut password = base.clone();
+        password.password = true;
+        assert_ne!(tree_signature(&[password]), base_sig);
+
+        let mut hard_class = base.clone();
+        hard_class.hard_class = true;
+        assert_ne!(tree_signature(&[hard_class]), base_sig);
+
+        let mut non_interactive = base.clone();
+        non_interactive.interactive = false;
+        assert_ne!(tree_signature(&[non_interactive]), base_sig);
+
+        let mut offscreen = base;
+        offscreen.offscreen = true;
+        assert_ne!(tree_signature(&[offscreen]), base_sig);
     }
 
     #[test]

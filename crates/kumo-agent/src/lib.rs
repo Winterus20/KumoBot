@@ -277,6 +277,8 @@ pub(crate) struct AgentLoopInner {
     /// plans and never approves: it answers narrow closed-set questions, and
     /// any failure falls back to the main model.
     pub(crate) decider: RwLock<Option<Arc<dyn kumo_computer::decider::DeciderBackend>>>,
+    /// Per-bot decision backend overrides; takes precedence over [`Self::decider`].
+    pub(crate) deciders: RwLock<HashMap<String, Arc<dyn kumo_computer::decider::DeciderBackend>>>,
     pub(crate) on_instant_action: RwLock<Option<InstantActionHook>>,
     pub(crate) external_agents: RwLock<Option<ExternalAgentManager>>,
     pub(crate) custom_providers: RwLock<HashMap<String, Arc<dyn ModelProvider>>>,

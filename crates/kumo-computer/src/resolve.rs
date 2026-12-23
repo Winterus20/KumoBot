@@ -77,7 +77,7 @@ pub fn resolve(target: &str, elements: &[ElementDescriptor], max_candidates: usi
     let target_key = Key::new(target);
     let mut rejected_sensitive = 0usize;
     let mut rejected_noninteractive = 0usize;
-    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut scored: Vec<(u64, Candidate)> = Vec::new();
 
     for element in elements {
         if element.hard_class || element.password {
@@ -89,16 +89,25 @@ pub fn resolve(target: &str, elements: &[ElementDescriptor], max_candidates: usi
             continue;
         }
         let score = lexical_score_key(&target_key, element.label.as_deref(), &element.role);
-        candidates.push(Candidate {
-            element_token: element.element_token.clone(),
-            score,
-            is_margin: false,
-        });
+        scored.push((
+            element.index,
+            Candidate {
+                element_token: element.element_token.clone(),
+                score,
+                is_margin: false,
+            },
+        ));
     }
 
-    // Stable: equal scores keep the read's own index order, which is the only
-    // order tie-break the engine wants.
-    candidates.sort_by(|left, right| right.score.total_cmp(&left.score));
+    // Deterministic tie-break on ElementDescriptor::index ascending regardless
+    // of input slice order.
+    scored.sort_by(|(left_idx, left), (right_idx, right)| {
+        right
+            .score
+            .total_cmp(&left.score)
+            .then_with(|| left_idx.cmp(right_idx))
+    });
+    let mut candidates: Vec<Candidate> = scored.into_iter().map(|(_, c)| c).collect();
 
     let top = candidates.first().map(|candidate| candidate.score).unwrap_or(0.0);
     let second = candidates.get(1).map(|candidate| candidate.score);
@@ -295,6 +304,23 @@ mod tests {
             ambiguous.candidates[0].element_token, "s1:0",
             "read order breaks the tie"
         );
+
+        // Even when input elements arrive out of index order, ties break by index ascending.
+        let out_of_order = resolve(
+            "Kaydet",
+            &[
+                clickable("s1:5", "Kaydet", 5),
+                clickable("s1:2", "Kaydet", 2),
+                clickable("s1:9", "kaydet", 9),
+            ],
+            24,
+        );
+        let tokens: Vec<&str> = out_of_order
+            .candidates
+            .iter()
+            .map(|c| c.element_token.as_str())
+            .collect();
+        assert_eq!(tokens, vec!["s1:2", "s1:5", "s1:9"]);
     }
 
     #[test]

@@ -3,7 +3,8 @@ mod commands;
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use client::KumoHttpClient;
-use kumo_proto::{AcpPreset, BotRole, ProviderKind, WireProtocol};
+use kumo_client::KumoApiClient;
+use kumo_proto::{AcpPreset, BotRole, ComputerFlightMode, ProviderKind, WireProtocol};
 
 #[derive(Debug, Parser)]
 #[command(name = "kumo", version, about = "KumoBot CLI client for kumod")]
@@ -53,6 +54,11 @@ enum Commands {
     Providers {
         #[command(subcommand)]
         action: ProvidersCmd,
+    },
+    /// Manage computer-use sessions, flight mode, and audit trail.
+    Computer {
+        #[command(subcommand)]
+        action: ComputerCmd,
     },
     /// Show daemon health, telemetry, bots, plugins, and MCP servers.
     Status,
@@ -269,14 +275,85 @@ enum ProvidersCmd {
     },
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliComputerFlightMode {
+    #[value(name = "drive")]
+    Drive,
+    #[value(name = "background")]
+    Background,
+    #[value(name = "guide")]
+    Guide,
+    #[value(name = "dry_run")]
+    DryRun,
+}
+
+impl From<CliComputerFlightMode> for ComputerFlightMode {
+    fn from(value: CliComputerFlightMode) -> Self {
+        match value {
+            CliComputerFlightMode::Drive => ComputerFlightMode::Drive,
+            CliComputerFlightMode::Background => ComputerFlightMode::Background,
+            CliComputerFlightMode::Guide => ComputerFlightMode::Guide,
+            CliComputerFlightMode::DryRun => ComputerFlightMode::DryRun,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum ComputerCmd {
+    /// Show computer session status for a bot.
+    Status {
+        /// Bot ID or bot name (defaults to the Primary Bot, then the first bot).
+        #[arg(long, short)]
+        bot: Option<String>,
+    },
+    /// Start a bot's computer session (explicit user action).
+    Start {
+        /// Bot ID or bot name (defaults to the Primary Bot, then the first bot).
+        #[arg(long, short)]
+        bot: Option<String>,
+    },
+    /// Stop a bot's computer session (and cancel any running turn).
+    Stop {
+        /// Bot ID or bot name (defaults to the Primary Bot, then the first bot).
+        #[arg(long, short)]
+        bot: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Inspect or set a bot's computer flight mode.
+    Flight {
+        /// Bot ID or bot name (defaults to the Primary Bot, then the first bot).
+        #[arg(long, short)]
+        bot: Option<String>,
+        /// New flight mode (drive, background, guide, dry_run). Omit to inspect.
+        #[arg(value_enum)]
+        mode: Option<CliComputerFlightMode>,
+    },
+    /// Show durable computer-action audit entries.
+    Audit {
+        /// Optional bot ID or bot name filter (omit for all bots).
+        #[arg(long, short)]
+        bot: Option<String>,
+        /// Maximum number of entries to fetch (clamped to 1..=1000 by kumod).
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+    },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let client = KumoHttpClient::new(&cli.url)?;
-    run_command(&client, cli.json, cli.command).await
+    let api_client = KumoApiClient::new(&cli.url);
+    run_command(&client, &api_client, cli.json, cli.command).await
 }
 
-async fn run_command(client: &KumoHttpClient, as_json: bool, cmd: Commands) -> Result<()> {
+async fn run_command(
+    client: &KumoHttpClient,
+    api_client: &KumoApiClient,
+    as_json: bool,
+    cmd: Commands,
+) -> Result<()> {
     match cmd {
         Commands::Status => commands::handle_status(client, as_json).await,
         Commands::Chat(args) => commands::handle_chat(client, as_json, args).await,
@@ -285,6 +362,9 @@ async fn run_command(client: &KumoHttpClient, as_json: bool, cmd: Commands) -> R
         Commands::Bots { action } => commands::handle_bots(client, as_json, action).await,
         Commands::Vault { action } => commands::handle_vault(client, as_json, action).await,
         Commands::Providers { action } => commands::handle_providers(client, as_json, action).await,
+        Commands::Computer { action } => {
+            commands::handle_computer(api_client, as_json, action).await
+        }
     }
 }
 
@@ -358,5 +438,13 @@ mod tests {
             "OpenCode worker"
         ])
         .is_ok());
+        assert!(Cli::try_parse_from(["kumo", "computer", "status"]).is_ok());
+        assert!(Cli::try_parse_from(["kumo", "computer", "status", "--bot", "bot_1"]).is_ok());
+        assert!(Cli::try_parse_from(["kumo", "computer", "start", "-b", "bot_1"]).is_ok());
+        assert!(Cli::try_parse_from(["kumo", "computer", "stop", "--reason", "done"]).is_ok());
+        assert!(Cli::try_parse_from(["kumo", "computer", "flight"]).is_ok());
+        assert!(Cli::try_parse_from(["kumo", "computer", "flight", "background"]).is_ok());
+        assert!(Cli::try_parse_from(["kumo", "computer", "flight", "dry_run"]).is_ok());
+        assert!(Cli::try_parse_from(["kumo", "computer", "audit", "--limit", "10"]).is_ok());
     }
 }

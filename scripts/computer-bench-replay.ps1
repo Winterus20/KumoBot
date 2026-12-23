@@ -4,7 +4,7 @@ Replays Six Clocks JSONL logs into aligned tables or structured JSON, with optio
 .DESCRIPTION
 Reads SixClocksEntry JSONL records from a file or directory (clocks-*.jsonl, fallback *.jsonl),
 computes count, median, and p95 strictly over non-null values for each of the 8 clocks,
-groups counts by driver_wiring and outcome, and optionally compares against a baseline path.
+groups counts by driver_wiring, outcome, and flight_mode, and optionally compares against a baseline path.
 Null or missing timing fields are never coerced to 0.
 Requires Windows PowerShell 5.1+; this file is saved as UTF-8 with BOM.
 #>
@@ -121,6 +121,7 @@ function Measure-SixClocks {
 
     $wiringMap = @{}
     $outcomeMap = @{}
+    $flightModeMap = @{}
     foreach ($entry in $Entries) {
         $w = Get-OptionalProp -Obj $entry -Name 'driver_wiring'
         $wKey = if ([string]::IsNullOrWhiteSpace([string]$w)) { '(none)' } else { [string]$w }
@@ -131,6 +132,11 @@ function Measure-SixClocks {
         $oKey = if ([string]::IsNullOrWhiteSpace([string]$o)) { '(none)' } else { [string]$o }
         if (-not $outcomeMap.ContainsKey($oKey)) { $outcomeMap[$oKey] = 0 }
         $outcomeMap[$oKey]++
+
+        $f = Get-OptionalProp -Obj $entry -Name 'flight_mode'
+        $fKey = if ([string]::IsNullOrWhiteSpace([string]$f)) { '(none)' } else { [string]$f }
+        if (-not $flightModeMap.ContainsKey($fKey)) { $flightModeMap[$fKey] = 0 }
+        $flightModeMap[$fKey]++
     }
 
     $byWiring = [ordered]@{}
@@ -143,11 +149,17 @@ function Measure-SixClocks {
         $byOutcome[$k] = $outcomeMap[$k]
     }
 
+    $byFlightMode = [ordered]@{}
+    foreach ($k in ($flightModeMap.Keys | Sort-Object)) {
+        $byFlightMode[$k] = $flightModeMap[$k]
+    }
+
     return [ordered]@{
-        count      = $Entries.Count
-        clocks     = $clocks
-        by_wiring  = $byWiring
-        by_outcome = $byOutcome
+        count          = $Entries.Count
+        clocks         = $clocks
+        by_wiring      = $byWiring
+        by_outcome     = $byOutcome
+        by_flight_mode = $byFlightMode
     }
 }
 
@@ -203,12 +215,13 @@ if (-not [string]::IsNullOrWhiteSpace($Compare)) {
 }
 
 $outputObj = [ordered]@{
-    path       = $Path
-    count      = $summary.count
-    clocks     = $summary.clocks
-    by_wiring  = $summary.by_wiring
-    by_outcome = $summary.by_outcome
-    compare    = $compareResult
+    path           = $Path
+    count          = $summary.count
+    clocks         = $summary.clocks
+    by_wiring      = $summary.by_wiring
+    by_outcome     = $summary.by_outcome
+    by_flight_mode = $summary.by_flight_mode
+    compare        = $compareResult
 }
 
 if ($Json) {
@@ -265,6 +278,12 @@ Write-Output ""
 Write-Output "Counts by outcome:"
 foreach ($k in $summary.by_outcome.Keys) {
     Write-Output ("  {0,-20} {1}" -f $k, $summary.by_outcome[$k])
+}
+
+Write-Output ""
+Write-Output "Counts by flight_mode:"
+foreach ($k in $summary.by_flight_mode.Keys) {
+    Write-Output ("  {0,-20} {1}" -f $k, $summary.by_flight_mode[$k])
 }
 
 if ($null -ne $compareResult) {

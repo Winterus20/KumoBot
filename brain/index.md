@@ -71,7 +71,8 @@ Toplam 112 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En 
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 222 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 223 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-23** — [2026-12-23 — Computer Use Denetim ve Düzeltme Dalgası](log/2026-12-23-computer-use-audit-fixes.md)
 - **2026-12-16** — [2026-12-16 — Computer Engine v2 — Faz 1, 2, 3 (kilitli plan v2.1 uygulaması)](log/2026-12-16-computer-engine-v2-faz-1-3.md)
 - **2026-12-15** — [2026-12-15 — Computer Engine v2 — Faz 0 (Çekirdek, Temizlik ve Named-Pipe IPC)](log/2026-12-15-computer-engine-v2-faz-0.md)
 - **2026-12-15** — [2026-12-15 — Bilgisayar katmanı: `goal_step`, anlık komutlar, güvenilirlik, ölçüm](log/2026-12-15-bilgisayar-katmani-goal-step.md)
@@ -86,7 +87,6 @@ Toplam 222 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-14** — [2026-12-14 — KumoBot Uygulama İkonu (`E3 — Silk Hammock`) ve Native Rune Entegrasyonu](log/2026-12-14-uygulama-ikonu.md)
 - **2026-12-14** — [2026-12-14 — Computer Use: onay üçlüsü, araç sadeleştirme, hız ve etiket](log/2026-12-14-computer-use-onay-uclu-hiz-etiket.md)
 - **2026-12-13** — [Verifier tetiği kullanıcıya bağlandı + izinli durma noktaları netleşti](log/2026-12-13-verifier-tetigi-kullanici-onayi.md)
-- **2026-12-13** — [UI/UX ve Motion Overhaul (Dalga 1 + Dalga 2)](log/2026-12-13-ui-ux-motion-overhaul.md)
 <!-- END GENERATED:log -->
 
 ---

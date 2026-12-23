@@ -21,6 +21,7 @@ impl AgentLoop {
         &self,
         mut ctx: TurnContext,
         initial_user_text: &str,
+        already_bootstrapped: bool,
     ) -> AgentResult<String> {
         if ctx.cancel.is_cancelled() {
             return self.handle_cancellation(&ctx).await;
@@ -94,8 +95,10 @@ impl AgentLoop {
         // The computer block is refreshed from the turn-start profile snapshot
         // before draining, so it rides the same tail (ahead of the usage
         // meter); `Off` queues nothing and the prompt stays unchanged.
-        self.ensure_computer_bootstrapped(&ctx.bot_id, &mut ctx.bot)
-            .await;
+        if !already_bootstrapped {
+            self.ensure_computer_bootstrapped(&ctx.bot_id, &mut ctx.bot)
+                .await;
+        }
         self.push_computer_status_for(&ctx.bot_id, &ctx.bot);
         let queued_updates = self.drain_system_updates(&ctx.bot_id);
         let effective_prompt = if queued_updates.is_empty() {

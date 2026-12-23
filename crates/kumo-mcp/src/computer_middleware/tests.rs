@@ -1680,6 +1680,70 @@ fn win_focus_occlusion_skip_and_warning_formatting() {
     assert!(banner.contains("overlap=62%"), "{banner}");
 }
 
+#[test]
+fn win_focus_multi_window_cumulative_occlusion() {
+    use win_focus::{compute_occlusion, ScreenRect};
+
+    let target = ScreenRect {
+        left: 0,
+        top: 0,
+        right: 100,
+        bottom: 100,
+    };
+
+    // Two disjoint 15% corners (neither >= 25%, neither covers center 50,50)
+    // accumulate to 30% >= 25% -> occluded.
+    let w1 = ScreenRect {
+        left: 0,
+        top: 0,
+        right: 30,
+        bottom: 50,
+    };
+    let w2 = ScreenRect {
+        left: 70,
+        top: 50,
+        right: 100,
+        bottom: 100,
+    };
+    let (occ, pct) = compute_occlusion(target, &[("Win1".into(), w1), ("Win2".into(), w2)]);
+    assert_eq!(occ.as_deref(), Some("Win1"));
+    assert_eq!(pct, 30);
+
+    // Two overlapping 40% strips sharing 20% overlap -> union is 60%, not 80%.
+    let o1 = ScreenRect {
+        left: 0,
+        top: 0,
+        right: 40,
+        bottom: 100,
+    };
+    let o2 = ScreenRect {
+        left: 20,
+        top: 0,
+        right: 60,
+        bottom: 100,
+    };
+    let (occ, pct) = compute_occlusion(target, &[("Strip1".into(), o1), ("Strip2".into(), o2)]);
+    assert_eq!(occ.as_deref(), Some("Strip1"));
+    assert_eq!(pct, 60);
+
+    // Two small disjoint 10% windows -> 20% < 25%, misses center -> not occluded.
+    let s1 = ScreenRect {
+        left: 0,
+        top: 0,
+        right: 20,
+        bottom: 50,
+    };
+    let s2 = ScreenRect {
+        left: 80,
+        top: 50,
+        right: 100,
+        bottom: 100,
+    };
+    let (occ, pct) = compute_occlusion(target, &[("Small1".into(), s1), ("Small2".into(), s2)]);
+    assert_eq!(occ, None);
+    assert_eq!(pct, 20);
+}
+
 #[tokio::test]
 async fn collision_hint_uses_wb_y_plus_h_across_monitors() {
     let mut state = ComputerMiddlewareState::new_for_mock_tests();

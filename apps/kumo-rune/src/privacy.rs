@@ -38,15 +38,16 @@ fn decision_ready(s: &AppState) -> bool {
     decision.enabled && matches!(s.decision_key_state(), DecisionKeyState::Saved { .. })
 }
 
+/// Host of the Gemini Decisions API endpoint
+/// (`kumo_provider::decisions::DECISIONS_ENDPOINT`). The daemon wires
+/// `GeminiDecisions` against this endpoint regardless of the main bot's
+/// provider `base_url`.
+pub const GEMINI_DECISIONS_HOST: &str = "generativelanguage.googleapis.com";
+
 /// The one summary both surfaces read: rows from the stored computer
 /// config, the provider endpoint host from the bot profile (empty when
 /// the bot relies on a provider default this build cannot name), and the
-/// decision layer's destination when it can run.
-///
-/// Interpretation: `decision_host` is documented as "the host the decision
-/// layer talks to". The decision model rides the bot's provider endpoint
-/// (its key is stored in the Vault beside the provider key), so this build
-/// names that host; when the layer is off the slot stays empty (`yok`).
+/// decision layer's destination (`GEMINI_DECISIONS_HOST`) when it can run.
 pub fn egress_summary(s: &AppState) -> ComputerEgressSummary {
     let config = s.computer_config_draft();
     let ready = decision_ready(s);
@@ -58,7 +59,7 @@ pub fn egress_summary(s: &AppState) -> ComputerEgressSummary {
         .unwrap_or_default()
         .to_string();
     let decision_host = if ready {
-        provider_host.clone()
+        GEMINI_DECISIONS_HOST.to_string()
     } else {
         String::new()
     };
@@ -510,5 +511,37 @@ mod tests {
             key_text(&rt, "header-privacy-pill-text").as_deref(),
             Some("Ekran → 0 hedef")
         );
+    }
+
+    #[test]
+    fn decision_host_reports_gemini_decisions_endpoint_when_ready_not_main_base_url() {
+        let mut s = demo_state();
+        if let Some(bot) = s.bots.first_mut() {
+            bot.base_url = Some("https://api.openai-proxy.example/v1".to_string());
+        }
+        s.sync_bot_edit();
+
+        // Off/unready: decision_host stays empty even when bot has a base_url.
+        let unready = egress_summary(&s);
+        assert_eq!(unready.provider_host, "https://api.openai-proxy.example/v1");
+        assert_eq!(unready.decision_host, "");
+
+        // Ready (enabled + key in Vault): decision_host names Gemini Decisions,
+        // never copying the main bot's base_url.
+        s.set_decision_enabled(true);
+        s.apply_client_event(crate::state::ClientEvent::VaultKeysLoaded(Ok(vec![
+            kumo_proto::VaultKeyEntry {
+                key_name: kumo_proto::ComputerDecisionConfig::default().vault_key,
+                provider_hint: None,
+                masked_preview: "AIza••••7c1f".to_string(),
+                updated_at: "2026-12-23T18:00:00Z".to_string(),
+            },
+        ])));
+        let ready = egress_summary(&s);
+        assert_eq!(ready.provider_host, "https://api.openai-proxy.example/v1");
+        assert_eq!(ready.decision_host, GEMINI_DECISIONS_HOST);
+        assert!(ready
+            .summary_line()
+            .contains(&format!("karar → {GEMINI_DECISIONS_HOST}")));
     }
 }

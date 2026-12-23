@@ -18,10 +18,10 @@ pub enum RouteTarget {
     Desktop,
 }
 
-/// Window classes that host a Chromium/Firefox/Electron web view.
+/// Window classes that host a standalone Chromium/Firefox browser window.
 ///
-/// Chromium, Edge, Brave, Opera, Vivaldi and Electron applications all report
-/// `Chrome_WidgetWin_1`; Firefox reports `MozillaWindowClass`.
+/// Chromium, Edge, Brave, Opera and Vivaldi report `Chrome_WidgetWin_1` /
+/// `Chrome_WidgetWin_0`; Firefox reports `MozillaWindowClass`.
 const BROWSER_CLASSES: &[&str] = &[
     "chrome_widgetwin_1",
     "chrome_widgetwin_0",
@@ -29,8 +29,41 @@ const BROWSER_CLASSES: &[&str] = &[
     "mozillawindowclass",
     "mozillawindowclass0",
     "mozilla:windowclass",
-    "electron",
 ];
+
+/// Known Electron/CEF desktop app title hints that must stay on the desktop
+/// path even when they report `Chrome_WidgetWin_1`.
+const ELECTRON_MULTIWORD_HINTS: &[&str] = &["visual studio code", "microsoft teams"];
+
+const ELECTRON_APP_NAMES: &[&str] = &[
+    "discord",
+    "slack",
+    "spotify",
+    "obsidian",
+    "postman",
+    "cursor",
+];
+
+fn is_electron_app_title(folded_title: &str) -> bool {
+    if folded_title.is_empty() {
+        return false;
+    }
+    if ELECTRON_MULTIWORD_HINTS
+        .iter()
+        .any(|hint| folded_title.contains(hint))
+    {
+        return true;
+    }
+    ELECTRON_APP_NAMES.iter().any(|app| {
+        folded_title == *app
+            || folded_title.ends_with(&format!(" - {app}"))
+            || folded_title.ends_with(&format!(" | {app}"))
+            || folded_title.ends_with(&format!(" — {app}"))
+            || folded_title.starts_with(&format!("{app} - "))
+            || folded_title.starts_with(&format!("{app} | "))
+            || folded_title.starts_with(&format!("{app} — "))
+    })
+}
 
 /// Title fragments that only a browser window carries.
 const BROWSER_TITLE_HINTS: &[&str] = &[
@@ -50,24 +83,18 @@ const BROWSER_TITLE_HINTS: &[&str] = &[
 
 /// True when the window class or title identifies a browser window.
 pub fn is_browser_window(class_name: Option<&str>, title: Option<&str>) -> bool {
-    if let Some(class_name) = class_name {
-        let key = Key::new(class_name).ascii;
-        if BROWSER_CLASSES.iter().any(|known| known == &key) {
-            return true;
-        }
-        // Some shells suffix the class (`Chrome_WidgetWin_1_1`); match the
-        // known class as a prefix of the compacted name instead of guessing.
-        let compact = key.replace('_', "");
-        if BROWSER_CLASSES.iter().any(|known| {
-            let known_compact = known.replace('_', "");
-            compact.starts_with(&known_compact)
-        }) {
-            return true;
-        }
-    }
     if let Some(title) = title {
         let key = Key::new(title).ascii;
         if BROWSER_TITLE_HINTS.iter().any(|hint| key.contains(hint)) {
+            return true;
+        }
+        if is_electron_app_title(&key) {
+            return false;
+        }
+    }
+    if let Some(class_name) = class_name {
+        let key = Key::new(class_name).ascii;
+        if BROWSER_CLASSES.iter().any(|known| known == &key) {
             return true;
         }
     }
@@ -106,13 +133,50 @@ mod tests {
             "Chromium",
             "MozillaWindowClass",
             "CHROME_WidgetWin_1",
-            "Electron",
         ] {
             assert!(is_browser_window(Some(class), None), "{class} is a browser");
         }
-        for class in ["Notepad", "KumoComputerOverlay", "ApplicationFrameWindow"] {
+        for class in [
+            "Notepad",
+            "KumoComputerOverlay",
+            "ApplicationFrameWindow",
+            "Electron",
+            "Chrome_WidgetWin_1_1",
+            "Chrome_WidgetWin_1_Electron",
+        ] {
             assert!(!is_browser_window(Some(class), None), "{class} is not a browser");
         }
+    }
+
+    #[test]
+    fn electron_desktop_apps_stay_on_desktop_even_with_chromium_class() {
+        for title in [
+            "main.rs - KumoBot - Visual Studio Code",
+            "Discord",
+            "#general | Discord",
+            "Slack | Engineering",
+            "general - Workspace - Slack",
+            "Microsoft Teams",
+        ] {
+            assert!(
+                !is_browser_window(Some("Chrome_WidgetWin_1"), Some(title)),
+                "{title} must not match Playwright routing"
+            );
+            assert_eq!(
+                route_target(Some("Chrome_WidgetWin_1"), Some(title), Some("browser-7")),
+                RouteTarget::Desktop
+            );
+        }
+
+        // Web apps inside a real browser retain the browser hint in the title.
+        assert!(is_browser_window(
+            Some("Chrome_WidgetWin_1"),
+            Some("Discord - Google Chrome")
+        ));
+        assert!(is_browser_window(
+            Some("Chrome_WidgetWin_1"),
+            Some("Slack - Microsoft Edge")
+        ));
     }
 
     #[test]

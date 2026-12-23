@@ -88,29 +88,24 @@ fn audit_row(idx: usize, entry: &ComputerAuditEntry, theme: &UiTheme) -> El {
                 .child(audit_decision_badge(entry, theme)),
         )
         .child(
-            row()
+            col()
                 .key(format!("bot-computer-audit-body-{idx}"))
                 .w_full()
-                .gap(6.0)
-                .center_y()
+                .min_w(0.0)
+                .gap(2.0)
                 .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(
-                            text(text_parts.tool)
-                                .key(format!("bot-computer-audit-tool-{idx}"))
-                                .font(ts::MONO)
-                                .color(theme.text)
-                                .truncate(),
-                        ),
+                    text(text_parts.tool)
+                        .key(format!("bot-computer-audit-tool-{idx}"))
+                        .font(ts::MONO)
+                        .color(theme.text)
+                        .truncate(),
                 )
                 .child(
                     text(text_parts.why)
                         .key(format!("bot-computer-audit-why-{idx}"))
                         .font(ts::CAPTION)
                         .color(theme.text_secondary)
-                        .truncate(),
+                        .wrap(),
                 ),
         )
 }
@@ -233,6 +228,7 @@ mod tests {
             decision: decision.to_string(),
             reason: reason.to_string(),
             risk: "low".to_string(),
+            gate_kind: String::new(),
             hard_class: hard.map(str::to_string),
             profile_kind: "isolated".to_string(),
             created_at: "2026-12-13T14:05:09.123456+00:00".to_string(),
@@ -408,5 +404,35 @@ mod tests {
         });
         assert_eq!(s.computer_audit.len(), 1, "the old rows stay");
         assert_eq!(s.computer_audit_error.as_deref(), Some("liste alınamadı"));
+    }
+
+    #[test]
+    fn long_why_text_does_not_crush_the_tool_column_at_drawer_width() {
+        let mut s = panel_state();
+        let mut entry = audit_entry(
+            "aud_long",
+            "asked_approved",
+            "hard_class",
+            Some("identity_change"),
+        );
+        entry.tool_name = "long_computer_tool_identifier_v2".to_string();
+        s.computer_audit = vec![entry];
+        s.computer_audit_bot = Some("bot-1".to_string());
+        // Narrow drawer width (412pt): two-line body gives `tool` the full
+        // row width and places `why` below it without horizontal crowding.
+        let mut rt = Runtime::new(s, audit_view, (412.0, 800.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+
+        let tool = find(&rt, "bot-computer-audit-tool-0");
+        let why = find(&rt, "bot-computer-audit-why-0");
+        assert!(
+            tool.rect[2] > 180.0,
+            "tool keeps its width instead of being crushed ({})",
+            tool.rect[2]
+        );
+        assert!(
+            why.rect[1] > tool.rect[1],
+            "why sits cleanly on the line below tool"
+        );
     }
 }

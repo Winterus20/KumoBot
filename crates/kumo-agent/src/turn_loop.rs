@@ -507,7 +507,9 @@ impl AgentLoop {
         initial_user_text: &str,
     ) -> AgentResult<String> {
         if is_external_provider(ctx.bot.provider) {
-            return self.execute_external_turn(ctx, initial_user_text).await;
+            return self
+                .execute_external_turn(ctx, initial_user_text, false)
+                .await;
         }
 
         // Measurement only (P0-A): every provider round-trip and every tool
@@ -698,7 +700,9 @@ impl AgentLoop {
                 // ModelProvider path cannot run it, so finish the turn on the
                 // external runtime (which replays recent history into its
                 // prompt) instead of failing provider resolution next step.
-                return self.execute_external_turn(ctx, initial_user_text).await;
+                return self
+                    .execute_external_turn(ctx, initial_user_text, true)
+                    .await;
             }
 
             // Queue the computer-status block before the drain so the cold first
@@ -1378,9 +1382,7 @@ impl AgentLoop {
         goal: &str,
         turn_usage: &TurnUsage,
     ) -> AgentResult<Option<String>> {
-        let Some(decider) = self.decider() else {
-            return Ok(None);
-        };
+        let decider = self.decider_for_bot(&ctx.bot_id);
         let goal = goal.trim();
         if goal.is_empty() || ctx.cancel.is_cancelled() {
             return Ok(None);
@@ -2403,6 +2405,34 @@ pub(crate) mod tests {
             *calls.lock().unwrap(),
             2,
             "exactly one tool turn and one refused-retry attempt"
+        );
+    }
+
+    #[tokio::test]
+    async fn decider_for_bot_isolates_per_bot_overrides_and_falls_back() {
+        let env = LoopEnv::new("decider_per_bot", AgentConfig::default()).await;
+        assert_eq!(
+            env.agent.decider_for_bot(&env.bot_id).name(),
+            "local_heuristic"
+        );
+
+        env.agent.set_decider(Some(Arc::new(AlwaysDone)));
+        assert_eq!(env.agent.decider_for_bot(&env.bot_id).name(), "always_done");
+        assert_eq!(env.agent.decider_for_bot("other_bot").name(), "always_done");
+
+        env.agent.set_decider(None);
+        env.agent
+            .set_decider_for_bot(&env.bot_id, Some(Arc::new(AlwaysDone)));
+        assert_eq!(env.agent.decider_for_bot(&env.bot_id).name(), "always_done");
+        assert_eq!(
+            env.agent.decider_for_bot("other_bot").name(),
+            "local_heuristic"
+        );
+
+        env.agent.set_decider_for_bot(&env.bot_id, None);
+        assert_eq!(
+            env.agent.decider_for_bot(&env.bot_id).name(),
+            "local_heuristic"
         );
     }
 }

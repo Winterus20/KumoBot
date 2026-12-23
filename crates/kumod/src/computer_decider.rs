@@ -90,7 +90,7 @@ pub async fn install_for_bot(
     };
     let backend = backend_for(vault, bot.computer.decision.as_ref());
     let name = backend.name();
-    agent_loop.set_decider(Some(backend));
+    agent_loop.set_decider_for_bot(bot_id, Some(backend));
     tracing::debug!(bot_id = %bot_id, decider = %name, "decision backend wired");
     Some(name)
 }
@@ -221,6 +221,116 @@ mod tests {
             })
             .is_err());
         assert_eq!(backend_for(&vault, Some(&config)).name(), LOCAL_BACKEND);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn installing_decider_for_bot_b_does_not_overwrite_bot_a() {
+        let (vault, root) = temp_vault("two_bots");
+        let db = Db::open_in_memory().unwrap();
+        let (event_tx, _) = tokio::sync::broadcast::channel(16);
+        let approval_gate = kumo_security::ApprovalGate::with_broadcaster(db.clone(), event_tx.clone());
+        let plugins_dir = root.join("plugins");
+        let workspace_dir = root.join("workspace");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::create_dir_all(&workspace_dir).unwrap();
+        let plugin_manager = kumo_hooks::PluginManager::new(
+            &plugins_dir,
+            db.clone(),
+            vault.clone(),
+            approval_gate.clone(),
+            event_tx.clone(),
+        );
+        let memory = kumo_memory::MemoryEngine::new(
+            db.clone(),
+            plugin_manager.clone(),
+            event_tx.clone(),
+            kumo_memory::MemoryConfig::default(),
+        );
+        let bot_manager = kumo_bots::BotManager::new(db.clone(), event_tx.clone());
+        let agent_loop = AgentLoop::new(
+            db.clone(),
+            vault.clone(),
+            approval_gate,
+            plugin_manager,
+            memory,
+            bot_manager.clone(),
+            event_tx,
+            workspace_dir,
+            kumo_agent::AgentConfig::default(),
+        );
+
+        let bot_a_config = ComputerDecisionConfig {
+            enabled: true,
+            threshold_pct: 70,
+            model: "gemini-decision-1".to_string(),
+            vault_key: "bot_a_decision_key".to_string(),
+        };
+        vault
+            .set_secret(SetVaultKeyRequest {
+                key_name: bot_a_config.vault_key.clone(),
+                secret_value: "AIza-bot-a-key".to_string(),
+                provider_hint: Some("gemini".to_string()),
+            })
+            .unwrap();
+
+        let bot_a = bot_manager
+            .create_bot(kumo_proto::CreateBotRequest {
+                name: "Bot A".to_string(),
+                role: Some(kumo_proto::BotRole::Primary),
+                provider: kumo_proto::ProviderKind::OpenAiCompat,
+                model: "test-v1".to_string(),
+                base_url: None,
+                provider_config: None,
+                system_prompt: "Bot A".to_string(),
+                is_primary: Some(true),
+                enabled_plugins: Some(Vec::new()),
+                max_delegation_depth: Some(1),
+                appearance: None,
+                computer: Some(kumo_proto::ComputerConfig {
+                    decision: Some(bot_a_config),
+                    ..Default::default()
+                }),
+            })
+            .await
+            .unwrap();
+
+        let bot_b = bot_manager
+            .create_bot(kumo_proto::CreateBotRequest {
+                name: "Bot B".to_string(),
+                role: Some(kumo_proto::BotRole::Worker),
+                provider: kumo_proto::ProviderKind::OpenAiCompat,
+                model: "test-v1".to_string(),
+                base_url: None,
+                provider_config: None,
+                system_prompt: "Bot B".to_string(),
+                is_primary: Some(false),
+                enabled_plugins: Some(Vec::new()),
+                max_delegation_depth: Some(1),
+                appearance: None,
+                computer: Some(kumo_proto::ComputerConfig {
+                    decision: None,
+                    ..Default::default()
+                }),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            install_for_bot(&agent_loop, &db, &vault, &bot_a.id).await,
+            Some("gemini_decisions")
+        );
+        assert_eq!(
+            install_for_bot(&agent_loop, &db, &vault, &bot_b.id).await,
+            Some(LOCAL_BACKEND)
+        );
+
+        let decider_a = agent_loop.decider_for_bot(&bot_a.id);
+        let decider_b = agent_loop.decider_for_bot(&bot_b.id);
+        assert_eq!(decider_a.name(), "gemini_decisions");
+        assert!((decider_a.threshold() - 0.70).abs() < 1e-6);
+        assert_eq!(decider_b.name(), LOCAL_BACKEND);
+
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -2132,10 +2132,9 @@ mod win32 {
     /// reused for the process lifetime (recreated only if the
     /// required size ever changes). All painting happens into
     /// this DC; [`LayeredSurface::present`] pushes it to the
-    /// layered window with `UpdateLayeredWindow`. The surface is
-    /// *not* dropped at exit (the OS reclaims the handles with
-    /// the process), so there is deliberately no `Drop` impl —
-    /// `destroy` exists only for the size-change recreation path.
+    /// layered window with `UpdateLayeredWindow`. `destroy` releases
+    /// the GDI handles on size-change recreation and at `win32::run`
+    /// exit.
     struct LayeredSurface {
         dc: HDC,
         dib: HBITMAP,
@@ -2336,6 +2335,23 @@ mod win32 {
         light1: Option<LayeredSurface>,
         approval: Option<LayeredSurface>,
         bubble: Option<LayeredSurface>,
+    }
+
+    impl SurfaceSet {
+        fn destroy_all(&mut self) {
+            for slot in [
+                &mut self.pill,
+                &mut self.close,
+                &mut self.light0,
+                &mut self.light1,
+                &mut self.approval,
+                &mut self.bubble,
+            ] {
+                if let Some(mut surface) = slot.take() {
+                    surface.destroy();
+                }
+            }
+        }
     }
 
     static SURFACES: OnceLock<Mutex<SurfaceSet>> = OnceLock::new();
@@ -3691,15 +3707,20 @@ mod win32 {
                 0
             }
             WM_DESTROY => {
-                // Returning the desktop to the user comes first:
-                // drop the input-lock hooks on every destroy path
-                // (process death would do it too — fail-open).
-                super::lock::set_pill_hwnd(0);
-                super::lock::uninstall();
-                // SAFETY: plain timer/quit calls on our own windows.
-                KillTimer(hwnd, TIMER_ID);
-                KillTimer(hwnd, ORBIT_TIMER_ID);
-                PostQuitMessage(0);
+                let is_pill = shared().is_some_and(|s| {
+                    hwnd as usize == s.pill_hwnd.load(std::sync::atomic::Ordering::SeqCst)
+                });
+                if is_pill {
+                    // Returning the desktop to the user comes first:
+                    // drop the input-lock hooks on the pill destroy path
+                    // (process death would do it too — fail-open).
+                    super::lock::set_pill_hwnd(0);
+                    super::lock::uninstall();
+                    // SAFETY: plain timer/quit calls on our own pill window.
+                    KillTimer(hwnd, TIMER_ID);
+                    KillTimer(hwnd, ORBIT_TIMER_ID);
+                    PostQuitMessage(0);
+                }
                 0
             }
             _ => DefWindowProcW(hwnd, message, _w_param, l_param),
@@ -3745,7 +3766,7 @@ mod win32 {
         let pill = pill_rect(work, PILL_WIDTH, PILL_HEIGHT, EDGE_MARGIN);
         let close = close_rect(work, CLOSE_SIZE, EDGE_MARGIN);
         let ex_style = WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW;
-        let pill_title = wide("");
+        let pill_title = wide("KumoComputerOverlay");
         let pill_hwnd = {
             // SAFETY: window created hidden (no WS_VISIBLE); the
             // refresh path's present sequence (show_topmost plus a
@@ -4069,6 +4090,10 @@ mod win32 {
         // WM_DESTROY); this covers a message-loop error return.
         super::lock::set_pill_hwnd(0);
         super::lock::uninstall();
+        surfaces()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .destroy_all();
         result
     }
 }

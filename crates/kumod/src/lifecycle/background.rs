@@ -1,13 +1,131 @@
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use kumo_luau::LuauChannelMessage;
 use kumo_server::AppState;
-use kumo_store::QuotaObservation;
-use tokio::sync::mpsc;
+use kumo_store::{Db, QuotaObservation};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
-use tracing::warn;
+use tracing::{debug, warn};
+
+const RETENTION_SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
+const REPLAY_KEEP_PER_BOT: u32 = 200;
+const AUDIT_SWEEP_AGE_SECS: u64 = 24 * 3600;
+const AUDIT_PRUNE_AGE_SECS: u64 = 30 * 24 * 3600;
+
+/// Runs a startup + hourly retention sweep for the verified replay cache
+/// (`200` entries per bot) and computer-action audit trail (compacts repeated
+/// `read_exempt` rows older than 24 h; prunes rows older than 30 days).
+pub(super) fn spawn_retention_sweeper(
+    state: AppState,
+    mut shutdown: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(RETENTION_SWEEP_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {}
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            if *shutdown.borrow() {
+                break;
+            }
+            run_retention_sweep(&state.db).await;
+        }
+    })
+}
+
+pub(super) async fn run_retention_sweep(db: &Db) {
+    match db.list_bots().await {
+        Ok(bots) => {
+            let mut pruned_replay = 0u64;
+            for bot in bots {
+                match db.prune_replay_entries(&bot.id, REPLAY_KEEP_PER_BOT).await {
+                    Ok(n) => pruned_replay += u64::from(n),
+                    Err(err) => warn!(
+                        bot_id = %bot.id,
+                        error = %err,
+                        "retention sweeper: failed to prune replay entries"
+                    ),
+                }
+            }
+            if pruned_replay > 0 {
+                debug!(pruned_replay, "retention sweeper: pruned replay cache");
+            }
+        }
+        Err(err) => warn!(
+            error = %err,
+            "retention sweeper: failed to list bots for replay pruning"
+        ),
+    }
+
+    let sweep_cutoff = rfc3339_utc_before(Duration::from_secs(AUDIT_SWEEP_AGE_SECS));
+    match db.sweep_computer_action_audit(&sweep_cutoff).await {
+        Ok(0) => {}
+        Ok(folded) => debug!(
+            folded,
+            cutoff = %sweep_cutoff,
+            "retention sweeper: compacted repeated read_exempt audit rows"
+        ),
+        Err(err) => warn!(
+            error = %err,
+            "retention sweeper: failed to sweep computer action audit"
+        ),
+    }
+
+    let prune_cutoff = rfc3339_utc_before(Duration::from_secs(AUDIT_PRUNE_AGE_SECS));
+    match db.prune_computer_action_audit(&prune_cutoff).await {
+        Ok(0) => {}
+        Ok(pruned) => debug!(
+            pruned,
+            cutoff = %prune_cutoff,
+            "retention sweeper: pruned expired computer action audit rows"
+        ),
+        Err(err) => warn!(
+            error = %err,
+            "retention sweeper: failed to prune computer action audit"
+        ),
+    }
+}
+
+fn rfc3339_utc_before(age: Duration) -> String {
+    let secs = SystemTime::now()
+        .checked_sub(age)
+        .unwrap_or(UNIX_EPOCH)
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format_unix_secs_rfc3339(secs)
+}
+
+pub(super) fn format_unix_secs_rfc3339(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    // Howard Hinnant's `civil_from_days` algorithm (days since 1970-01-01).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}+00:00")
+}
 
 /// Periodically probes every rail quota and persists the windows, so the
 /// telemetry dashboard stays fresh between turns and refresh clicks.

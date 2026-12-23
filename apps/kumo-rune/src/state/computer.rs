@@ -50,6 +50,42 @@ const COMPUTER_AUDIT_POLL_SECS: f64 = 5.0;
 const DECISION_MODEL_FIELD: &str = "decision_model";
 const DECISION_VAULT_KEY_FIELD: &str = "decision_vault_key";
 
+/// Maximum number of bots whose decoded live frames and frame metadata
+/// stay resident in RAM at once (the selected bot plus at most one
+/// recently viewed bot).
+const COMPUTER_FRAME_CACHE_MAX: usize = 2;
+
+fn retain_capped_keys<V>(
+    map: &mut HashMap<String, V>,
+    priority: &[String],
+    limit: usize,
+) {
+    if map.len() <= limit {
+        return;
+    }
+    let mut keep: Vec<String> = Vec::with_capacity(limit);
+    for id in priority {
+        if map.contains_key(id) && !keep.iter().any(|k| k == id) && keep.len() < limit {
+            keep.push(id.clone());
+        }
+    }
+    if keep.len() < limit {
+        let mut extras: Vec<String> = map
+            .keys()
+            .filter(|k| !keep.iter().any(|kept| kept == *k))
+            .cloned()
+            .collect();
+        extras.sort();
+        for id in extras {
+            if keep.len() >= limit {
+                break;
+            }
+            keep.push(id);
+        }
+    }
+    map.retain(|k, _| keep.iter().any(|kept| kept == k));
+}
+
 fn frame_mime(bytes: &[u8]) -> &'static str {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         "image/png"
@@ -329,10 +365,51 @@ impl AppState {
                 self.note_computer_frame_success(&bot_id);
                 self.computer_frames.insert(bot_id.clone(), img);
                 self.computer_frame_meta
-                    .insert(bot_id, (seq, age_ms, width, height));
+                    .insert(bot_id.clone(), (seq, age_ms, width, height));
+                self.trim_computer_frame_cache(Some(&bot_id));
             }
             None => self.note_computer_frame_failed(&bot_id),
         }
+    }
+
+    /// Caps `computer_frames` and `computer_frame_meta` at
+    /// [`COMPUTER_FRAME_CACHE_MAX`], prioritizing `selected_bot` and
+    /// `keep_extra`.
+    pub(crate) fn trim_computer_frame_cache(&mut self, keep_extra: Option<&str>) {
+        let mut priority = Vec::with_capacity(COMPUTER_FRAME_CACHE_MAX);
+        if let Some(sel) = self.selected_bot.as_deref() {
+            priority.push(sel.to_string());
+        }
+        if let Some(extra) = keep_extra {
+            if !priority.iter().any(|k| k == extra) {
+                priority.push(extra.to_string());
+            }
+        }
+        retain_capped_keys(&mut self.computer_frames, &priority, COMPUTER_FRAME_CACHE_MAX);
+        retain_capped_keys(
+            &mut self.computer_frame_meta,
+            &priority,
+            COMPUTER_FRAME_CACHE_MAX,
+        );
+    }
+
+    /// Evicts cached frames/meta for bots other than `selected_bot` and
+    /// `prev_bot` when switching bots, keeping at most
+    /// [`COMPUTER_FRAME_CACHE_MAX`] entries in RAM.
+    pub(crate) fn evict_non_selected_computer_frames(&mut self, prev_bot: Option<&str>) {
+        let mut keep: Vec<String> = Vec::with_capacity(COMPUTER_FRAME_CACHE_MAX);
+        if let Some(sel) = self.selected_bot.as_deref() {
+            keep.push(sel.to_string());
+        }
+        if let Some(prev) = prev_bot {
+            if !keep.iter().any(|k| k == prev) && keep.len() < COMPUTER_FRAME_CACHE_MAX {
+                keep.push(prev.to_string());
+            }
+        }
+        self.computer_frames
+            .retain(|k, _| keep.iter().any(|kept| kept == k));
+        self.computer_frame_meta
+            .retain(|k, _| keep.iter().any(|kept| kept == k));
     }
 
     /// One failed frame poll: counts toward the three-strike stop;
@@ -1852,5 +1929,94 @@ mod tests {
             Some("model desteklenmiyor"),
             "the section's own error line carries the refusal"
         );
+    }
+
+    fn tiny_png_bytes() -> Vec<u8> {
+        let img = image::DynamicImage::ImageRgb8(image::ImageBuffer::from_pixel(
+            2,
+            2,
+            image::Rgb([200u8, 30, 30]),
+        ));
+        let mut png = Vec::new();
+        let encoder = image::codecs::png::PngEncoder::new(&mut png);
+        img.write_with_encoder(encoder).expect("png encodes");
+        png
+    }
+
+    fn bot_profile_with_id(id: &str) -> kumo_proto::BotProfile {
+        kumo_proto::BotProfile {
+            id: id.to_string(),
+            name: id.to_string(),
+            role: kumo_proto::BotRole::Worker,
+            provider: kumo_proto::ProviderKind::OpenAiCompat,
+            model: "demo".to_string(),
+            base_url: None,
+            provider_config: None,
+            system_prompt: String::new(),
+            is_primary: false,
+            enabled_plugins: Vec::new(),
+            max_delegation_depth: 1,
+            appearance: kumo_proto::BotAppearance::default(),
+            computer: kumo_proto::ComputerConfig::default(),
+            created_at: "2026-12-13T09:00:00Z".to_string(),
+            updated_at: "2026-12-13T09:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn computer_frame_cache_is_capped_at_two_and_evicts_on_bot_switch() {
+        let mut s = app_with(dto("bot-1", "bot_driving", "bot"));
+        s.bots.push(bot_profile_with_id("bot-2"));
+        s.bots.push(bot_profile_with_id("bot-3"));
+
+        let png = tiny_png_bytes();
+        for (i, id) in ["bot-1", "bot-2", "bot-3"].iter().enumerate() {
+            s.apply_computer_frame_loaded(
+                (*id).to_string(),
+                (i + 1) as u64,
+                100,
+                2,
+                2,
+                png.clone(),
+                None,
+            );
+        }
+        assert!(
+            s.computer_frames.len() <= COMPUTER_FRAME_CACHE_MAX,
+            "frames map stays capped at {} (got {})",
+            COMPUTER_FRAME_CACHE_MAX,
+            s.computer_frames.len()
+        );
+        assert!(
+            s.computer_frame_meta.len() <= COMPUTER_FRAME_CACHE_MAX,
+            "frame meta map stays capped at {} (got {})",
+            COMPUTER_FRAME_CACHE_MAX,
+            s.computer_frame_meta.len()
+        );
+        assert!(
+            s.computer_frames.contains_key("bot-1"),
+            "selected bot frame stays cached"
+        );
+        assert!(
+            s.computer_frames.contains_key("bot-3"),
+            "most recently loaded frame stays cached"
+        );
+        assert!(
+            !s.computer_frames.contains_key("bot-2"),
+            "older non-selected bot frame is evicted past the cap"
+        );
+
+        // Switching across bots evicts older non-selected bot frames immediately.
+        s.select_bot("bot-2");
+        assert!(
+            s.computer_frames.contains_key("bot-1"),
+            "previous bot remains warm for quick A<->B toggle"
+        );
+        s.select_bot("bot-3");
+        assert!(
+            !s.computer_frames.contains_key("bot-1"),
+            "switching to bot-3 evicts bot-1 immediately"
+        );
+        assert!(!s.computer_frame_meta.contains_key("bot-1"));
     }
 }

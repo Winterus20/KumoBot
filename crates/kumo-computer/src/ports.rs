@@ -62,10 +62,11 @@ impl<R: RawDriverRpc> DriverPort for CuaDriverPort<R> {
         // signal lives in the returned payload (`isError`) and is not invented
         // here.
         let content = self.rpc.call_tool_raw(tool_name, args).await?;
-        Ok(ComputerToolResult {
-            content,
-            is_error: false,
-        })
+        let is_error = content
+            .get("isError")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        Ok(ComputerToolResult { content, is_error })
     }
 }
 
@@ -102,12 +103,20 @@ mod tests {
     struct FakeRpc {
         calls: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
         fail: bool,
+        is_error_payload: bool,
     }
 
     impl FakeRpc {
         fn failing() -> Self {
             Self {
                 fail: true,
+                ..Self::default()
+            }
+        }
+
+        fn error_payload() -> Self {
+            Self {
+                is_error_payload: true,
                 ..Self::default()
             }
         }
@@ -134,6 +143,12 @@ mod tests {
                 .lock()
                 .expect("the fake call log is not poisoned")
                 .push((tool.to_string(), args));
+            if self.is_error_payload {
+                return Ok(json!({
+                    "isError": true,
+                    "content": [{ "type": "text", "text": "element not found" }]
+                }));
+            }
             Ok(json!({ "content": [{ "type": "text", "text": "ok" }] }))
         }
     }
@@ -166,6 +181,17 @@ mod tests {
         let port = CuaDriverPort::new(FakeRpc::failing());
         assert!(port.list_raw_tools().await.is_err());
         assert!(port.invoke_raw("click", json!({})).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn cua_port_propagates_driver_is_error_flag() {
+        let port = CuaDriverPort::new(FakeRpc::error_payload());
+        let result = port
+            .invoke_raw("click", json!({ "element_token": "s1:99" }))
+            .await
+            .expect("driver error payload still returns Ok");
+        assert!(result.is_error);
+        assert_eq!(result.content["isError"], json!(true));
     }
 
     #[tokio::test]
