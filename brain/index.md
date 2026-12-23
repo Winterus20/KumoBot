@@ -53,8 +53,7 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. **Oturum başında tam m
 
 <!-- BEGIN GENERATED:research -->
 - [research/README.md](research/README.md) — araştırma standardı ve kök docs/ köprüsü; tam harita ve docs listesi orada.
-Toplam 113 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
-- [Decision Model Yeniden Tasarım ve Uygulama Planı (v2 — Kilitli Mimari)](research/2026-12-23-decision-model-yeniden-tasarim-plani.md)
+Toplam 112 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
 - [Computer Engine v2 — Faz 1–3 Uygulama Planı (kod haritalı, kilitli plan v2.1'e …](research/2026-12-15-computer-engine-v2-faz1-3-uygulama-plani.md)
 - [Kumo Computer Engine v2 — Birleşik Mimari Planı (Kilitli SOTA Tasarım v2.1)](research/2026-12-15-computer-engine-v2-plan.md)
 - [TipTour (macOS) ↔ KumoBot bilgisayar katmanı karşılaştırması](research/2026-12-15-tiptour-karsilastirma.md)
@@ -64,6 +63,7 @@ Toplam 113 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En 
 - [Freefall (walidboulanouar/freefall) — mimari incelemesi](research/2026-12-15-freefall-mimarisi.md)
 - [Tur-tabanlı döngü vs sürekli video akışı — ölçülmüş gecikme muhasebesi (2026-12…](research/2026-12-14-turn-based-vs-streaming.md)
 - [Dexter-1 0.8B — System 1 yürütücü, ölçülmüş sonuç (2026-12-14 notu)](research/2026-12-14-dexter-1-08b.md)
+- [Karar katmanı örüntüleri — literatür/ürün taraması (2026-12-14)](research/2026-12-14-karar-katmani-oruntuleri.md)
 <!-- END GENERATED:research -->
 
 ---

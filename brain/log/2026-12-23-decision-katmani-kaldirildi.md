@@ -26,4 +26,4 @@
 
 ## Not
 
-- `brain/research/2026-12-23-decision-model-yeniden-tasarim-plani.md` çalışma ağacında untracked olarak bırakıldı; karar kullanıcıda.
+- `brain/research/2026-12-23-decision-model-yeniden-tasarim-plani.md` kullanıcı kararıyla silindi.
