@@ -31,7 +31,9 @@ pub use computer::{
 pub use error::ApiError;
 pub use health::{api_not_found, get_health, list_events};
 pub use mcp::{list_mcp_servers, upsert_mcp_server};
-pub use messages::{cleanup_unbound_uploads, list_messages, send_message, upload_attachment};
+pub use messages::{
+    cleanup_unbound_uploads, list_messages, search_messages, send_message, upload_attachment,
+};
 pub use plugins::{
     approve_plugin, dispatch_ui_action, list_plugin_logs, list_plugins, list_ui_panels,
     reload_plugin,

@@ -642,6 +642,15 @@ impl AppState {
             } => {
                 self.apply_rewind_finished(&bot_id, &message_id, mode, result);
             }
+            // In-chat search answer: lands only while the card still asks
+            // the same query for the same bot (state/search.rs).
+            ClientEvent::SearchDone {
+                bot_id,
+                query,
+                result,
+            } => {
+                self.apply_search_hits(&bot_id, &query, result);
+            }
             // Dry-run preview for the open rewind dialog: stored only when
             // the answer matches the dialog's bot + message; a stale answer
             // (dismissed or retargeted dialog) is dropped.

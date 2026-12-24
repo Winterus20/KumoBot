@@ -223,6 +223,7 @@ impl AppState {
             palette_edit: TextEdit::default(),
             palette_query: String::new(),
             palette_selected: 0,
+            chat_search: ChatSearch::default(),
             rewind_dialog: None,
             rewind_notice: None,
             copied_msg: None,
@@ -960,6 +961,12 @@ impl AppState {
             out.push(item);
         }
         self.timeline = out;
+        // A focused hit whose message left the transcript (rewind/clear
+        // while the focus view stood) would keep a search surface alive
+        // that no longer draws: drop it here, once, after the rebuild.
+        if self.chat_search.focus.is_some() && self.search_focus_target_index().is_none() {
+            self.chat_search.focus = None;
+        }
     }
 
     pub fn select_bot(&mut self, bot_id: &str) {
@@ -975,6 +982,13 @@ impl AppState {
             self.rewind_dialog = None;
         }
         self.rewind_notice = None;
+        // Search surfaces belong to the conversation on screen: leaving it
+        // drops the card, the rows and any narrowed focus view, so a hit of
+        // the outgoing bot's transcript can never be focused under the new
+        // bot's timeline.
+        if self.selected_bot.as_deref() != Some(bot_id) {
+            self.reset_chat_search();
+        }
         // Per-bot panel surfaces reset on a switch: the expanded
         // activity feed and the avatar appearance popover belong to the
         // outgoing bot's panel, never the incoming one's.

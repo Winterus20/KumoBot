@@ -17,6 +17,9 @@ mod bot_create;
 mod bot_list;
 mod bot_panel;
 mod chat;
+// Ctrl+F in-chat search card (chat_search.rs). Declared beside the command
+// palette: both are full-window overlays mounted from lib/root_view.rs.
+mod chat_search;
 // The Bilgisayar card sits beside the right panel that renders it; declared
 // here because the card is not private to the chat column (the session
 // surfaces will call it too).

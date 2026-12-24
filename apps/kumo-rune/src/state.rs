@@ -54,12 +54,16 @@ mod models_cache;
 mod palette;
 mod rewind;
 mod screens;
+// `pub(crate)` so the timeline's focus view tests can name the window
+// radius the production code uses (one constant, no drift by copy).
+pub(crate) mod search;
 #[cfg(test)]
 mod tests;
 mod tick;
 mod types;
 
 pub use header::{PickerRow, PickerStateKind};
+pub use search::SEARCH_LIMIT;
 #[cfg(test)]
 pub use computer::COMPUTER_AUDIT_LIMIT;
 pub use helpers::{
@@ -69,12 +73,12 @@ pub use helpers::{
     model_search_matches_folded, normalized_search_text, panel_form_key, pose_changed, time_label,
 };
 pub use types::{
-    BotContextMenu, BotCreateState, BotEditState, ChatMsg, ClientEvent, ComputerSessionOp,
+    BotContextMenu, BotCreateState, BotEditState, ChatMsg, ChatSearch, ClientEvent, ComputerSessionOp,
     ConnectionStatus, DraftAttachStatus, DraftAttachment, DraftSource, FailedSend, HeaderEffort,
     HeaderModelGroup, HeaderRailEntry, LastTurnUsage, MsgSegment, PaletteAction, PaletteItem,
     PluginLogLevelFilter, ProviderInstallJobView, ProviderViewFilter, ProvidersStatusFilter,
-    QueuedDraft, RailTab, RewindDialog, RewindPreviewState, ThemePref, TimelineItem, ToolLine,
-    UiCommand,
+    QueuedDraft, RailTab, RewindDialog, RewindPreviewState, SearchHit, SearchStatus, ThemePref,
+    TimelineItem, ToolLine, UiCommand,
 };
 // Private helpers shared by the impl submodules (via their `super::*` glob).
 use helpers::{
@@ -246,6 +250,10 @@ pub struct AppState {
     pub palette_edit: TextEdit,
     pub palette_query: String,
     pub palette_selected: usize,
+    /// In-chat search card + narrowed focus view (state/search.rs): the
+    /// query buffer, the result rows, the keyboard cursor and the focused
+    /// hit. Ctrl+F opens it; Enter on a row narrows the conversation.
+    pub chat_search: ChatSearch,
     /// Open "Buraya geri dön" confirmation dialog for one user message
     /// (state/rewind.rs); None when closed.
     pub rewind_dialog: Option<RewindDialog>,

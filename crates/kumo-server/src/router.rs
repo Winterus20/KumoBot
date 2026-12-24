@@ -66,6 +66,10 @@ pub(crate) fn build_router_with_static_dir(
             get(handlers::list_messages).post(handlers::send_message),
         )
         .route(
+            "/bots/{id}/messages/search",
+            get(handlers::search_messages),
+        )
+        .route(
             "/bots/{id}/messages/{message_id}/rewind",
             post(handlers::rewind_messages),
         )

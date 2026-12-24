@@ -390,6 +390,204 @@ async fn health_bots_and_api_routes_work() {
 }
 
 #[tokio::test]
+async fn message_search_returns_hits_for_query_and_clamps_limit() {
+    let h = setup_test_app().await;
+    let resp = get_with_router(&h.router, "/api/bots").await;
+    let bots: Vec<BotProfile> = read_json(resp).await;
+    let bot = bots[0].clone();
+
+    for text in ["deploy the alpha-7 build", "unrelated chatter"] {
+        h.state
+            .db
+            .append_message(kumo_store::NewMessage {
+                id: None,
+                bot_id: bot.id.clone(),
+                role: kumo_proto::MessageRole::User,
+                content_text: text.into(),
+                tool_calls: vec![],
+                tool_call_id: None,
+                token_count: 1,
+                raw_artifact_path: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let resp = get_with_router(
+        &h.router,
+        &format!("/api/bots/{}/messages/search?q=alpha-7", bot.id),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let hits: Vec<kumo_proto::MessageDto> = read_json(resp).await;
+    assert_eq!(hits.len(), 1, "only the matching message must come back");
+    assert!(hits[0].content_text.contains("alpha-7"));
+    assert_eq!(hits[0].bot_id, bot.id);
+
+    // limit=0 clamps up to 1 instead of returning nothing.
+    let resp = get_with_router(
+        &h.router,
+        &format!("/api/bots/{}/messages/search?q=chatter&limit=0", bot.id),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let hits: Vec<kumo_proto::MessageDto> = read_json(resp).await;
+    assert_eq!(hits.len(), 1, "limit=0 must clamp to one hit");
+
+    // A query with no matches is an empty list, not an error.
+    let resp = get_with_router(
+        &h.router,
+        &format!("/api/bots/{}/messages/search?q=zzzznope", bot.id),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let hits: Vec<kumo_proto::MessageDto> = read_json(resp).await;
+    assert!(hits.is_empty());
+}
+
+#[tokio::test]
+async fn message_search_rejects_blank_query_and_unknown_bot() {
+    let h = setup_test_app().await;
+    let resp = get_with_router(&h.router, "/api/bots").await;
+    let bots: Vec<BotProfile> = read_json(resp).await;
+    let primary = bots[0].clone();
+
+    // Whitespace-only terms are trimmed away -> 400.
+    let resp = get_with_router(
+        &h.router,
+        &format!("/api/bots/{}/messages/search?q=%20%20", primary.id),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let text = body_text(resp).await;
+    assert!(text.contains("search query cannot be empty"), "{text}");
+
+    // Missing q behaves the same: an empty string trims to nothing.
+    let resp = get_with_router(
+        &h.router,
+        &format!("/api/bots/{}/messages/search", primary.id),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // Unknown bot without any q: the bot check runs first, so this is a 404
+    // and not the blank-query 400 the caller would otherwise get.
+    let resp = get_with_router(&h.router, "/api/bots/nope/messages/search").await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let text = body_text(resp).await;
+    // Not just "not found": the fallback route answers that too, so the
+    // message must name the bot the handler looked up.
+    assert!(text.contains("bot 'nope' not found"), "{text}");
+
+    // An over-long query is refused instead of becoming unbounded FTS work.
+    let long = "x".repeat(257);
+    let resp = get_with_router(
+        &h.router,
+        &format!("/api/bots/{}/messages/search?q={long}", primary.id),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let text = body_text(resp).await;
+    assert!(text.contains("search query is too long"), "{text}");
+}
+
+/// A cleared conversation must not resurface in in-chat search: `clear`
+/// archives the messages (`archived_at`), the FTS row survives, and only the
+/// store query's archive filter keeps the hit out.
+#[tokio::test]
+async fn message_search_never_returns_archived_messages() {
+    let h = setup_test_app().await;
+    let resp = get_with_router(&h.router, "/api/bots").await;
+    let bots: Vec<BotProfile> = read_json(resp).await;
+    let bot = bots[0].clone();
+
+    h.state
+        .db
+        .append_message(kumo_store::NewMessage {
+            id: None,
+            bot_id: bot.id.clone(),
+            role: kumo_proto::MessageRole::User,
+            content_text: "archived_marker_77 lives here".into(),
+            tool_calls: vec![],
+            tool_call_id: None,
+            token_count: 1,
+            raw_artifact_path: None,
+        })
+        .await
+        .unwrap();
+    let resp = get_with_router(
+        &h.router,
+        &format!("/api/bots/{}/messages/search?q=archived_marker_77", bot.id),
+    )
+    .await;
+    let hits: Vec<kumo_proto::MessageDto> = read_json(resp).await;
+    assert_eq!(hits.len(), 1, "the live message is searchable");
+
+    h.state
+        .db
+        .archive_bot_messages(&bot.id)
+        .await
+        .expect("clear path archives every message");
+    let resp = get_with_router(
+        &h.router,
+        &format!("/api/bots/{}/messages/search?q=archived_marker_77", bot.id),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let hits: Vec<kumo_proto::MessageDto> = read_json(resp).await;
+    assert!(
+        hits.is_empty(),
+        "archived (cleared) messages must not come back: {hits:?}"
+    );
+}
+
+/// `limit` is clamped, not trusted: 55 matching messages with `limit=1000`
+/// must come back as at most the server's 50-row ceiling.
+#[tokio::test]
+async fn message_search_clamps_an_oversized_limit() {
+    let h = setup_test_app().await;
+    let resp = get_with_router(&h.router, "/api/bots").await;
+    let bots: Vec<BotProfile> = read_json(resp).await;
+    let bot = bots[0].clone();
+
+    for i in 0..55 {
+        h.state
+            .db
+            .append_message(kumo_store::NewMessage {
+                id: None,
+                bot_id: bot.id.clone(),
+                role: kumo_proto::MessageRole::User,
+                content_text: format!("clampmarker row {i}"),
+                tool_calls: vec![],
+                tool_call_id: None,
+                token_count: 1,
+                raw_artifact_path: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let resp = get_with_router(
+        &h.router,
+        &format!("/api/bots/{}/messages/search?q=clampmarker&limit=1000", bot.id),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let hits: Vec<kumo_proto::MessageDto> = read_json(resp).await;
+    assert_eq!(hits.len(), 50, "ceiling is 50 rows, not 1000");
+
+    // A negative limit clamps to one row instead of failing serde.
+    let resp = get_with_router(
+        &h.router,
+        &format!("/api/bots/{}/messages/search?q=clampmarker&limit=-3", bot.id),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let hits: Vec<kumo_proto::MessageDto> = read_json(resp).await;
+    assert_eq!(hits.len(), 1, "negative limit clamps up to one");
+}
+
+#[tokio::test]
 async fn bot_delete_archive_complete_and_primary_guard_routes_work() {
     let h = setup_test_app().await;
 

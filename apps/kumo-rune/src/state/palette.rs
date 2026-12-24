@@ -41,6 +41,11 @@ impl AppState {
                 action: PaletteAction::NewChat,
             },
             PaletteItem {
+                label: "Sohbette ara".to_string(),
+                hint: "Ctrl+F".to_string(),
+                action: PaletteAction::SearchChat,
+            },
+            PaletteItem {
                 label: if self.right_panel_open {
                     "Sağ paneli kapat".to_string()
                 } else {
@@ -61,7 +66,7 @@ impl AppState {
         // never dispatched.
         items.push(PaletteItem {
             label: SHORTCUTS_LABEL.to_string(),
-            hint: "Ctrl+K · Ctrl+1-9 · Alt+Yukarı/Aşağı · Ctrl+/".to_string(),
+            hint: "Ctrl+K · Ctrl+F · Ctrl+1-9 · Alt+Yukarı/Aşağı · Ctrl+/".to_string(),
             action: PaletteAction::SwitchBot(self.selected_bot.clone().unwrap_or_default()),
         });
         for (idx, b) in self.bots.iter().enumerate() {
@@ -252,7 +257,7 @@ impl AppState {
         }
     }
 
-    pub fn palette_run(&mut self, index: usize) {
+    pub fn palette_run(&mut self, index: usize, tx: &mut rune::Tx) {
         let items = self.palette_items();
         let Some(item) = items.get(index) else {
             return;
@@ -274,6 +279,13 @@ impl AppState {
             PaletteAction::SwitchBot(id) => self.select_bot(&id),
             PaletteAction::NewChat => {
                 self.tab = RailTab::Chat;
+            }
+            // Ctrl+F is the chord, but the row is the mouse path: hand the
+            // input focus the same way the shortcut does, or the arrows and
+            // Enter would never reach the card's field.
+            PaletteAction::SearchChat => {
+                self.open_chat_search();
+                tx.focus_when_shown("chat-search-input", false);
             }
             PaletteAction::ToggleRightPanel => self.right_panel_open = !self.right_panel_open,
             PaletteAction::OpenBotPanel => {
@@ -394,7 +406,8 @@ mod tests {
 
         // Enter on the informational row keeps the palette open on it.
         s.palette_open = false;
-        s.palette_run(idx);
+        let mut tx = rune::Tx::default();
+        s.palette_run(idx, &mut tx);
         assert!(s.palette_open);
         assert_eq!(s.palette_selected, idx);
         assert_eq!(s.selected_bot.as_deref(), Some("b2"));

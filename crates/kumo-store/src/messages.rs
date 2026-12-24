@@ -166,7 +166,10 @@ impl Db {
         .await
     }
 
-    /// FTS5 full-text search across messages within a bot's chat.
+    /// FTS5 full-text search across a bot's **active** chat: archived
+    /// messages (the vault, see [`Self::search_messages_for_bot`]) never
+    /// come back here, so a cleared conversation does not resurface in the
+    /// in-chat search card.
     pub async fn search_messages(
         &self,
         bot_id: &str,
@@ -699,7 +702,6 @@ fn list_messages_paged_sync(
 }
 
 /// Sanitizes arbitrary user search input into safe quoted FTS5 terms.
-/// Sanitizes arbitrary user search input into safe quoted FTS5 terms.
 ///
 /// `join_with` is `" "` for implicit AND (precise, but a natural-language query
 /// rarely matches every term) and `" OR "` for recall.
@@ -763,7 +765,7 @@ fn search_messages_sync(
                    m.tool_call_id, m.token_count, m.is_pruned, m.raw_artifact_path, m.created_at
             FROM messages_fts
             INNER JOIN messages m ON m.id = messages_fts.message_id
-            WHERE messages_fts MATCH ?1 AND m.bot_id = ?2
+            WHERE messages_fts MATCH ?1 AND m.bot_id = ?2 AND m.archived_at IS NULL
             ORDER BY bm25(messages_fts), m.rowid DESC
             LIMIT ?3
             "#,

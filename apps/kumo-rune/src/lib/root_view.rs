@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
-    bot_create, bot_list, chat, command_palette, icons, mot, plugins, privacy, rail, sdui, settings,
+    bot_create, bot_list, chat, chat_search, command_palette, icons, mot, plugins, privacy, rail,
+    sdui, settings,
 };
 use crate::state::{ChatMsg, RewindDialog, RewindPreviewState};
 use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH};
@@ -171,6 +172,22 @@ pub(super) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         // typing continues where the user was.
         root = root.child(
             command_palette::render(s, &kit, &theme, narrow, win_w)
+                .transition(
+                    Transition::scale(0.96)
+                        .combined(Transition::offset(0.0, -8.0))
+                        .combined(Transition::opacity())
+                        .springs(mot::pair(mot::popover())),
+                )
+                .focus_return("composer-input"),
+        );
+    }
+    // In-chat search (Ctrl+F): the same layer as the palette, mounted right
+    // beside it; the two never stand open together (open_chat_search closes
+    // the palette and Ctrl+K closes the card). Its focus view is drawn by
+    // the timeline itself, so no extra layer is needed for the target.
+    if s.chat_search.open {
+        root = root.child(
+            chat_search::render(s, &kit, &theme, narrow, win_w)
                 .transition(
                     Transition::scale(0.96)
                         .combined(Transition::offset(0.0, -8.0))
@@ -1069,9 +1086,19 @@ pub(super) fn palette_shortcut(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
         }
         return false;
     }
+    // Ctrl+F: in-chat search card. It and the command palette are two views
+    // of the same layer and never stand open together, so opening one
+    // closes the other. Works with a focus view on screen too: the card
+    // mounts over it and the next Enter retargets the focus.
+    if ev.is_command('f') {
+        s.open_chat_search();
+        tx.focus_when_shown("chat-search-input", false);
+        return true;
+    }
     if ev.is_command('k') {
         s.palette_open = !s.palette_open;
         if s.palette_open {
+            s.close_chat_search();
             s.close_header_model_menu();
             s.bot_context_menu = None;
             s.palette_selected = 0;
@@ -1087,6 +1114,7 @@ pub(super) fn palette_shortcut(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
     if ev.is_command('/') {
         // Shortcuts overview: open the palette on its shortcuts row (the
         // hint column then reads as the list). Same open path as Ctrl+K.
+        s.close_chat_search();
         s.close_header_model_menu();
         s.bot_context_menu = None;
         s.palette_query.clear();
@@ -1132,6 +1160,17 @@ pub(super) fn palette_shortcut(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
     }
     if matches!(ev.key, Key::Escape) && s.palette_open {
         s.palette_open = false;
+        return true;
+    }
+    // The search card sits above the palette; closing it is one Escape.
+    // With the card already gone, the next Escape leaves the narrowed
+    // focus view ("mesaja git") and returns to the full transcript.
+    if matches!(ev.key, Key::Escape) && s.chat_search.open {
+        s.close_chat_search();
+        return true;
+    }
+    if matches!(ev.key, Key::Escape) && s.chat_search.focus.is_some() {
+        s.close_search_focus(tx);
         return true;
     }
     if matches!(ev.key, Key::Escape) && s.bot_edit.gorunum_open {
@@ -1245,6 +1284,52 @@ mod tests {
             s.palette_open,
             "the palette underneath survives for the next Esc"
         );
+    }
+
+    #[test]
+    fn ctrl_f_opens_the_search_card_and_esc_steps_back_through_its_surfaces() {
+        // Ctrl+F opens the card and keeps it exclusive with the palette.
+        let mut s = live_session();
+        s.palette_open = true;
+        let mut tx = Tx::default();
+        assert!(
+            palette_shortcut(&mut s, &KeyEvent::from(Key::Command('f')), &mut tx),
+            "Ctrl+F is consumed"
+        );
+        assert!(s.chat_search.open);
+        assert!(!s.palette_open, "opening the card closes the palette");
+        assert!(s.chat_search.focus.is_none(), "no focus view yet");
+
+        // Ctrl+K from the card is the reverse: the palette opens alone.
+        assert!(palette_shortcut(&mut s, &KeyEvent::from(Key::Command('k')), &mut tx));
+        assert!(!s.chat_search.open);
+        assert!(s.palette_open);
+
+        // With the card closed and a focus view open, Ctrl+F reopens the
+        // card over it; the focus view stays behind the card.
+        let mut s = live_session();
+        s.chat_search.hits = vec![search_hit("m1")];
+        s.chat_search.focus = Some(0);
+        assert!(palette_shortcut(&mut s, &KeyEvent::from(Key::Command('f')), &mut tx));
+        assert!(s.chat_search.open);
+        assert_eq!(s.chat_search.focus, Some(0));
+
+        // Esc closes the card first, then leaves the focus view.
+        assert!(esc(&mut s));
+        assert!(!s.chat_search.open);
+        assert!(esc(&mut s));
+        assert_eq!(s.chat_search.focus, None, "the focus view took the second Esc");
+        assert!(!esc(&mut s), "nothing left to close");
+    }
+
+    fn search_hit(id: &str) -> crate::state::SearchHit {
+        crate::state::SearchHit {
+            id: id.to_string(),
+            role: MessageRole::User,
+            snippet: id.to_string(),
+            text: id.to_string(),
+            created_at: "2026-12-24T09:00:00".to_string(),
+        }
     }
 
     /// The window no longer owns a Durdur shortcut: stopping a computer

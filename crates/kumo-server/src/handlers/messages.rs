@@ -22,6 +22,19 @@ pub struct ListMessagesQuery {
     pub before: Option<String>,
 }
 
+/// In-chat full-text search: the FTS5 terms plus an optional result cap.
+/// `limit` defaults to 20 and is clamped to 1..=50; a blank query is a 400,
+/// because an empty search box is a UI state, not a search.
+#[derive(Debug, Default, Deserialize)]
+pub struct SearchMessagesQuery {
+    #[serde(default)]
+    pub q: String,
+    /// Signed so a client-sent negative value clamps instead of failing
+    /// serde with a plain-text 400.
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
 /// Decodes the percent-encoded `x-upload-filename` header value.
 fn decode_percent(input: &str) -> String {
     let bytes = input.as_bytes();
@@ -232,6 +245,33 @@ pub async fn list_messages(
         ));
     }
     Ok(Json(state.db.list_messages(&id).await?))
+}
+
+/// FTS5 search over the bot's active chat, newest-relevance first. The bot
+/// check keeps an unknown id a 404 instead of an empty result set; archived
+/// messages stay in the vault and never come back here (the row the user
+/// searched for must exist in the timeline the focus view opens).
+pub async fn search_messages(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<SearchMessagesQuery>,
+) -> Result<Json<Vec<MessageDto>>, ApiError> {
+    if state.bot_manager.get_bot(&id).await?.is_none() {
+        return Err(ApiError::not_found(format!("bot '{id}' not found")));
+    }
+    let terms = query.q.trim();
+    if terms.is_empty() {
+        return Err(ApiError::bad_request("search query cannot be empty"));
+    }
+    // Every term becomes a quoted FTS expression and the store tries the AND
+    // form before the OR fallback, so an unbounded query is unbounded work:
+    // 256 characters is far past any real search and still cheap.
+    if terms.chars().count() > 256 {
+        return Err(ApiError::bad_request("search query is too long"));
+    }
+    // The cap is a UI hit-list bound; the store clamps to 500 on its own.
+    let limit = query.limit.unwrap_or(20).clamp(1, 50) as usize;
+    Ok(Json(state.db.search_messages(&id, terms, limit).await?))
 }
 
 pub async fn send_message(

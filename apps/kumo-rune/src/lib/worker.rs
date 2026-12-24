@@ -43,6 +43,19 @@ fn rewind_error_text(err: &kumo_client::ClientError) -> String {
     }
 }
 
+/// Turkish line for a failed in-chat search: the daemon's own reason is
+/// kept verbatim (never swallowed); only an empty one falls back to the
+/// plain retry sentence.
+fn search_error_text(err: &kumo_client::ClientError) -> String {
+    let message = err.to_string();
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        "Arama başarısız; tekrar dene.".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub(crate) fn base_url() -> String {
     // The browser has no process environment: the empty value resolves to
     // the same-origin base URL, exactly like an unset KUMO_BASE_URL natively.
@@ -689,6 +702,24 @@ pub(crate) async fn client_worker_loop(
                                 let _ = ev_tx.send(ClientEvent::Failed(e.to_string()));
                             }
                         }
+                    }
+                    // In-chat search: the answer always travels back as
+                    // SearchDone, echoing the bot and the query it was asked
+                    // for, so the card can drop a late answer for an older
+                    // keystroke instead of landing it under a newer query.
+                    Some(UiCommand::SearchMessages { bot_id, query }) => {
+                        let result = match api
+                            .search_messages(&bot_id, &query, crate::state::SEARCH_LIMIT)
+                            .await
+                        {
+                            Ok(hits) => Ok(hits),
+                            Err(e) => Err(search_error_text(&e)),
+                        };
+                        let _ = ev_tx.send(ClientEvent::SearchDone {
+                            bot_id,
+                            query,
+                            result,
+                        });
                     }
                     Some(UiCommand::LoadBots) => {
                         match api.list_bots().await {
@@ -1490,6 +1521,18 @@ mod tests {
             source: decode_err,
         };
         assert_eq!(computer_error_status(&decode), Some(422));
+    }
+
+    #[test]
+    fn search_error_text_keeps_the_reason_and_falls_back_when_empty() {
+        let other = kumo_client::ClientError::Http(kumo_client::ApiError::new(
+            500,
+            "disk full",
+            "{}",
+        ));
+        assert_eq!(search_error_text(&other), "disk full");
+        let empty = kumo_client::ClientError::Http(kumo_client::ApiError::new(500, "  ", "{}"));
+        assert_eq!(search_error_text(&empty), "Arama başarısız; tekrar dene.");
     }
 
     #[test]

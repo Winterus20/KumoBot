@@ -553,14 +553,15 @@ fn daemon_section(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El 
 
 /// Read-only shortcut catalogue. There is no pure shortcut-list builder
 /// in state/palette.rs: the only palette-side source is the informational
-/// row's hint string ("Ctrl+K · Ctrl+1-9 · Alt+Yukarı/Aşağı · Ctrl+/"),
+/// row's hint string ("Ctrl+K · Ctrl+F · Ctrl+1-9 · Alt+Yukarı/Aşağı · Ctrl+/"),
 /// whose tokens `shortcut_rows` expands (the Alt compound becomes two
 /// rows). The static mirror below is the fallback for when a stale
 /// palette filter hides that row from `palette_items()`; the inline
 /// tests pin the mirror against the live palette hint so the two cannot
 /// drift silently. No rebinding exists or is promised — the card says so.
-const SHORTCUT_ROWS_FALLBACK: [(&str, &str); 5] = [
+const SHORTCUT_ROWS_FALLBACK: [(&str, &str); 6] = [
     ("Ctrl+K", "Komut paletini aç/kapat"),
+    ("Ctrl+F", "Sohbette ara"),
     ("Ctrl+/", "Kısayolları aç"),
     ("Ctrl+1-9", "İlk dokuz bottan birine git"),
     ("Alt+Yukarı", "Önceki bota git"),
@@ -578,6 +579,7 @@ fn shortcut_rows(s: &AppState) -> Vec<(&'static str, &'static str)> {
     for token in hint.split(" · ") {
         match token {
             "Ctrl+K" => rows.push(("Ctrl+K", "Komut paletini aç/kapat")),
+            "Ctrl+F" => rows.push(("Ctrl+F", "Sohbette ara")),
             "Ctrl+/" => rows.push(("Ctrl+/", "Kısayolları aç")),
             "Ctrl+1-9" => rows.push(("Ctrl+1-9", "İlk dokuz bottan birine git")),
             "Alt+Yukarı/Aşağı" => {

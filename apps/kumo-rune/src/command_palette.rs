@@ -2,7 +2,7 @@
 //! Enter runs, Escape closes. Rendered as a full-viewport scrim + centered
 //! Popover-material card over the shell; the chat flow underneath keeps streaming.
 
-use rune::{col, el, icon, row, text, El, Key, MotionIntent, SystemMaterial, Transition};
+use rune::{col, el, icon, row, text, El, Key, MotionIntent, SystemMaterial, Transition, Tx};
 use rune_kit::{Kit, TextInput};
 
 use crate::icons;
@@ -48,7 +48,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, win_w: f32
                 // token's ~1 % bounce on the pill's travel.
                 .motion_intent(MotionIntent::COMPOSITE | MotionIntent::OVERSHOOT)
                 .center_y()
-                .on_press(move |st: &mut AppState| st.palette_run(i));
+                .on_press(move |st: &mut AppState, tx: &mut Tx| st.palette_run(i, tx));
             if selected {
                 // ONE selection indicator for the whole list: the arrow keys
                 // change palette_selected, so the old pill leaves and the new
@@ -171,7 +171,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, win_w: f32
                         st.palette_selected = 0;
                     })
                     .on_key(
-                        |st: &mut AppState, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
+                        |st: &mut AppState, ev: &rune::KeyEvent, tx: &mut rune::Tx| -> bool {
                             match &ev.key {
                                 Key::Down => {
                                     st.palette_move(true);
@@ -183,7 +183,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, win_w: f32
                                 }
                                 Key::Enter => {
                                     let i = st.palette_selected;
-                                    st.palette_run(i);
+                                    st.palette_run(i, tx);
                                     true
                                 }
                                 Key::Escape => {
@@ -270,7 +270,10 @@ mod tests {
         assert!(has_key(&rt, "palette-list"));
         assert!(has_key(&rt, "palette-selection"));
         assert!(has_key(&rt, "palette-hint-0"));
-        assert!(!has_key(&rt, "palette-hint-1"), "empty hint omits badge");
+        // Row order: "Yeni sohbet" (Ctrl+K), "Sohbette ara" (Ctrl+F), then
+        // the panel toggle, which has no chord and therefore no badge.
+        assert!(has_key(&rt, "palette-hint-1"), "Ctrl+F row carries its chord");
+        assert!(!has_key(&rt, "palette-hint-2"), "empty hint omits badge");
 
         let card = find(&rt, "command-palette");
         assert_eq!(card.rect[0], 220.0, "centered horizontally at 1000pt");

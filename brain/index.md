@@ -53,7 +53,8 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. **Oturum başında tam m
 
 <!-- BEGIN GENERATED:research -->
 - [research/README.md](research/README.md) — araştırma standardı ve kök docs/ köprüsü; tam harita ve docs listesi orada.
-Toplam 112 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+Toplam 113 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+- [Sohbette Arama — Uygulama Planı (2026-12-24)](research/2026-12-24-sohbette-arama-plani.md)
 - [Computer Engine v2 — Faz 1–3 Uygulama Planı (kod haritalı, kilitli plan v2.1'e …](research/2026-12-15-computer-engine-v2-faz1-3-uygulama-plani.md)
 - [Kumo Computer Engine v2 — Birleşik Mimari Planı (Kilitli SOTA Tasarım v2.1)](research/2026-12-15-computer-engine-v2-plan.md)
 - [TipTour (macOS) ↔ KumoBot bilgisayar katmanı karşılaştırması](research/2026-12-15-tiptour-karsilastirma.md)
@@ -63,7 +64,6 @@ Toplam 112 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En 
 - [Freefall (walidboulanouar/freefall) — mimari incelemesi](research/2026-12-15-freefall-mimarisi.md)
 - [Tur-tabanlı döngü vs sürekli video akışı — ölçülmüş gecikme muhasebesi (2026-12…](research/2026-12-14-turn-based-vs-streaming.md)
 - [Dexter-1 0.8B — System 1 yürütücü, ölçülmüş sonuç (2026-12-14 notu)](research/2026-12-14-dexter-1-08b.md)
-- [Karar katmanı örüntüleri — literatür/ürün taraması (2026-12-14)](research/2026-12-14-karar-katmani-oruntuleri.md)
 <!-- END GENERATED:research -->
 
 ---
@@ -71,7 +71,8 @@ Toplam 112 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En 
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 228 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 229 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-24** — [2026-12-24 — Sohbette arama (Ctrl+F)](log/2026-12-24-sohbette-arama.md)
 - **2026-12-24** — [Arayüz metni sadeleştirmesi — "AI slop" temizliği (2026-12-24)](log/2026-12-24-arayuz-metin-sadelestirmesi.md)
 - **2026-12-24** — [2026-12-24 — Kopyalama, iki kapsamlı rewind (+ önizleme) ve sağ panel sadeleştirmesi](log/2026-12-24-copy-rewind-sag-panel.md)
 - **2026-12-24** — [2026-12-24 — Uygulama Kapanınca Backend de Kapansın (Kısayol Kapsamı)](log/2026-12-24-uygulama-kapaninca-kumod-dursun.md)
@@ -86,7 +87,6 @@ Toplam 228 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-14** — [2026-12-14 — Computer Use: decision model araştırması (kod değişikliği yok)](log/2026-12-14-computer-use-decision-model-arastirmasi.md)
 - **2026-12-14** — [Kilo CLI güncelleme düzeltmesi (2026-12-14)](log/2026-12-14-kilo-cli-guncelleme-duzeltme.md)
 - **2026-12-14** — [2026-12-14 — Konuşma temizleme: harici (ACP) oturumu da sıfırlanıyor](log/2026-12-14-konusma-silme-acp-oturum.md)
-- **2026-12-14** — [2026-12-14 — Ayarlar > Sağlayıcılar Gömme (sağ bölmede açılış)](log/2026-12-14-ayarlar-saglayici-gomme.md)
 <!-- END GENERATED:log -->
 
 ---

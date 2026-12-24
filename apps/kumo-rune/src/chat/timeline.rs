@@ -19,16 +19,23 @@ pub(super) fn timeline(
     main_width: f32,
     panel_w: f32,
 ) -> El {
+    // Inner width the rows lay out in (the column has px(20) each side):
+    // the user bubble cap and the approval-card stacking read this, so a
+    // 412 pt window (356 pt main, 316 pt content) bounds every row's content.
+    let content_w = ((reading_width(main_width - panel_w)) - 40.0).max(0.0);
+    // Search focus view ("mesaja git"): while an in-chat search result is
+    // focused, the pane shows only that message and its neighbours. It is
+    // drawn before the empty state and the virtualized transcript, and it
+    // returns early, so the full-timeline path below keeps its exact
+    // virtualization/stick-bottom behaviour.
+    if s.search_focus_window().is_some() {
+        return search_focus_view(s, kit, theme, content_w);
+    }
     if s.timeline.is_empty() {
         return empty_state(s, theme);
     }
     let kit2 = kit.clone();
     let theme2 = *theme;
-    let measure_w = reading_width(main_width - panel_w);
-    // Inner width the rows lay out in (the column has px(20) each side):
-    // the user bubble cap and the approval-card stacking read this, so a
-    // 412 pt window (356 pt main, 316 pt content) bounds every row's content.
-    let content_w = (measure_w - 40.0).max(0.0);
     // ONE continuous surface, no floating sheet and no gutters:
     //
     // The chat column is the most prominent surface in the window, so the pane
@@ -118,6 +125,218 @@ pub(super) fn timeline(
                 .child(orphan_send_errors(s, theme, content_w)),
         )
 }
+
+/// Label of the focus view's way back to the full transcript (one constant
+/// so the button's name and its visible text cannot drift apart).
+const SEARCH_FOCUS_BACK: &str = "‹ Sohbete dön";
+
+/// Inner width under which the focus strip turns compact: four text
+/// buttons need ~355 pt and the 412 pt window leaves a 316 pt well, so
+/// below this the copy button drops to its icon (name + tooltip stay).
+const STRIP_COMPACT_W: f32 = 420.0;
+
+/// Thin strip button of the focus view: the same quiet button the rewind
+/// notice uses (transparent fill, hover token, press feedback, focus ring,
+/// accessible name on a text button). The visible text is the name, so no
+/// tooltip is added (DESIGN.md icon-button standard); `compact` tightens
+/// the padding for the 316 pt narrow well.
+fn focus_strip_button(theme: &UiTheme, key: &str, label: &str, compact: bool) -> El {
+    el()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .h(hit::SM)
+        .px(if compact { 8.0 } else { 10.0 })
+        .gap(6.0)
+        .radius(radius::ROW)
+        .fill(with_alpha(theme.text, 0.0))
+        .hover(theme.hover_fill)
+        .token_hover_motion(mot::hover(), mot::hover())
+        .press_scale(0.97)
+        .token_press_motion(mot::press(), mot::press())
+        .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+        .center_y()
+}
+
+/// Header strip of the focus view: "‹ Sohbete dön", the previous/next
+/// result steps (only when they would move) and Copy of the focused
+/// message. One row, never a panel: the transcript below is the content.
+///
+/// Under `STRIP_COMPACT_W` (the narrow well: 412 pt window, rail 56,
+/// px(20) each side) four text buttons do not fit and the copy button
+/// would be clipped, so its words drop to the icon plus its accessible
+/// name and tooltip (COPY.md R6); the prev/next steps keep their words
+/// because no directional glyph exists in the icon set.
+fn search_focus_strip(s: &AppState, theme: &UiTheme, content_w: f32) -> El {
+    let hit = s.focused_search_hit().cloned();
+    let copied = hit
+        .as_ref()
+        .is_some_and(|h| s.copied_msg.as_deref() == Some(h.id.as_str()));
+    let compact = content_w < STRIP_COMPACT_W;
+    let mut out = row()
+        .key("search-focus-strip")
+        .role("toolbar")
+        .label("Arama sonucu")
+        .w_full()
+        .h(hit::SM)
+        .gap(4.0)
+        .center_y()
+        .child(
+            focus_strip_button(theme, "search-focus-back", SEARCH_FOCUS_BACK, compact)
+                .on_press(|st: &mut AppState, tx: &mut rune::Tx| st.close_search_focus(tx))
+                .child(
+                    text(SEARCH_FOCUS_BACK)
+                        .font(ts::LABEL)
+                        .color(theme.text),
+                ),
+        );
+    if s.search_focus_has_prev() {
+        out = out.child(
+            focus_strip_button(theme, "search-focus-prev", "Önceki sonuç", compact)
+                .on_press(|st: &mut AppState| st.step_search_focus(false))
+                .child(
+                    text("Önceki sonuç")
+                        .font(ts::LABEL)
+                        .color(theme.text_secondary),
+                ),
+        );
+    }
+    if s.search_focus_has_next() {
+        out = out.child(
+            focus_strip_button(theme, "search-focus-next", "Sonraki sonuç", compact)
+                .on_press(|st: &mut AppState| st.step_search_focus(true))
+                .child(
+                    text("Sonraki sonuç")
+                        .font(ts::LABEL)
+                        .color(theme.text_secondary),
+                ),
+        );
+    }
+    out = out.child(el().grow(1.0).min_w(0.0));
+    if let Some(h) = hit.filter(|h| !h.text.is_empty()) {
+        let copy_text = h.text.clone();
+        let copy_id = h.id.clone();
+        let copy_label = if copied { "Kopyalandı" } else { "Mesajı kopyala" };
+        // The visible word ("Kopyala") is shorter than the accessible name,
+        // so the tooltip/name pair is what tells a screen reader and a
+        // hovering pointer the same thing; compact mode drops the word and
+        // keeps both.
+        let mut copy = focus_strip_button(theme, "search-focus-copy", copy_label, compact)
+            .help(copy_label)
+            .on_press(move |st: &mut AppState, tx: &mut Tx| {
+                tx.copy(copy_text.clone());
+                st.note_copied_message(&copy_id);
+            })
+            .child(
+                icon(if copied { &icons::CHECK } else { &icons::COPY }, 14.0).color(
+                    if copied {
+                        theme.success
+                    } else {
+                        theme.text_secondary
+                    },
+                ),
+            );
+        if !compact {
+            copy = copy.child(
+                text(if copied { "Kopyalandı" } else { "Kopyala" })
+                    .font(ts::LABEL)
+                    .color(if copied {
+                        theme.success
+                    } else {
+                        theme.text_secondary
+                    }),
+            );
+        }
+        out = out.child(copy);
+    }
+    out
+}
+
+/// "Mesaja git" focus view: the target row plus its
+/// ±`state::search::SEARCH_FOCUS_RADIUS` timeline neighbours (day headers,
+/// worked rows and approval cards included), top-aligned in a scroll
+/// column that never sticks to the bottom — the pinned context must not
+/// follow a live turn's growth. The target carries a frame plus a light
+/// accent wash so the eye lands on it; this is a locator, not a control,
+/// and the strip's button names are what the user acts on.
+/// Nothing here is virtualized: the window is at most 13 items.
+fn search_focus_view(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme, content_w: f32) -> El {
+    let Some((start, end)) = s.search_focus_window() else {
+        return empty_state(s, theme);
+    };
+    let target = s.search_focus_target_index();
+    let accent = crate::bot_list::bot_accent_or(s, theme);
+    let kit2 = kit.clone();
+    let theme2 = *theme;
+    let mut rows = col()
+        .key("search-focus-list")
+        .w_full()
+        .px(20.0)
+        .py(12.0)
+        .gap(14.0)
+        .growth(GrowthSpec::default());
+    for i in start..=end {
+        let item = &s.timeline[i];
+        let body = render_item(s, &kit2, &theme2, item, content_w);
+        let cell = if target == Some(i) {
+            el().key("search-focus-target")
+                .w_full()
+                .radius(radius::SHEET)
+                .fill(with_alpha(accent, 0.10))
+                .border(1.0, with_alpha(accent, 0.55))
+                .padding(8.0)
+                .child(body)
+        } else {
+            el()
+                .key(format!("search-focus-row-{i}"))
+                .w_full()
+                .child(body)
+        };
+        rows = rows.child(
+            row()
+                .key(format!("search-focus-item-{i}"))
+                .w_full()
+                .center()
+                .child(el().w(content_w).hold_landing_width().child(cell)),
+        );
+    }
+    row()
+        .key("search-focus-wrap")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .py(14.0)
+        .fill(theme.surface)
+        .center()
+        .child(
+            col()
+                .key("search-focus-column")
+                .w_full()
+                .h_full()
+                .min_h(0.0)
+                .shrink()
+                .child(
+                    row()
+                        .w_full()
+                        .center()
+                        .child(el().w(content_w).child(search_focus_strip(s, theme, content_w))),
+                )
+                .child(
+                    col()
+                        .key("search-focus-scroll")
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .shrink()
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(rows),
+                ),
+        )
+}
+
 fn empty_state(s: &AppState, theme: &UiTheme) -> El {
     // The timeline's empty state is one sentence reporting what the client knows so far.
     // Its words and the box holding them swap when the first data lands, and that change
@@ -1801,6 +2020,15 @@ mod tests {
         rt.frame(1.0 / 60.0);
     }
 
+    /// Runs past the surface transitions so an element that left keeps no
+    /// listing of its own (`has_key` reads every listed element, exiting
+    /// ones included).
+    fn settle(rt: &mut Runtime<AppState>) {
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
     fn user_msg(id: &str, text: &str) -> ChatMsg {
         ChatMsg {
             id: id.to_string(),
@@ -2079,5 +2307,169 @@ mod tests {
             false,
         );
         assert_eq!(assistant_answer_text(&thinking_only), "");
+    }
+
+    /// Transcript of 21 rows long enough to need a window: three fired
+    /// search hits (m4, m10, m16), the focus on the middle one unless the
+    /// caller moves it.
+    fn focus_state(focus: usize) -> AppState {
+        use crate::state::{SearchHit, SearchStatus};
+        let mut s = AppState::new();
+        s.selected_bot = Some("bot-1".to_string());
+        for i in 0..21 {
+            let role = if i % 2 == 0 {
+                MessageRole::User
+            } else {
+                MessageRole::Assistant
+            };
+            s.messages.push(ChatMsg {
+                id: format!("m{i}"),
+                bot_id: "bot-1".to_string(),
+                role,
+                text: format!("metin {i}"),
+                streaming: false,
+                turn_id: None,
+                tools: Vec::new(),
+                worked_secs: None,
+                summary: None,
+                attachments: Vec::new(),
+                created_at: format!("2026-12-24T09:{:02}:00", i),
+                send_error: None,
+                segments: Vec::new(),
+            });
+        }
+        s.rebuild_timeline();
+        s.chat_search.hits = ["m4", "m10", "m16"]
+            .iter()
+            .map(|id| SearchHit {
+                id: (*id).to_string(),
+                role: MessageRole::User,
+                snippet: format!("metin {id}"),
+                text: format!("metin {id}"),
+                created_at: "2026-12-24T09:00:00".to_string(),
+            })
+            .collect();
+        s.chat_search.status = SearchStatus::Done(3);
+        s.chat_search.focus = Some(focus);
+        s
+    }
+
+    #[test]
+    fn focus_view_draws_the_target_inside_its_six_item_window() {
+        let s = focus_state(1);
+        let (start, end) = s.search_focus_window().expect("window");
+        let target = s.search_focus_target_index().expect("target");
+        // The window is exactly the target's ±6 items, so it holds the day
+        // header and the neighbours the full transcript shows.
+        assert_eq!(target - start, crate::state::search::SEARCH_FOCUS_RADIUS);
+        assert_eq!(end - target, crate::state::search::SEARCH_FOCUS_RADIUS);
+
+        let mut rt = Runtime::new(s, timeline_view, (900.0, 700.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+
+        assert!(has_key(&rt, "search-focus-wrap"));
+        assert!(has_key(&rt, "search-focus-list"));
+        assert!(has_key(&rt, "search-focus-strip"));
+        assert!(has_key(&rt, "search-focus-back"));
+        assert!(has_key(&rt, "search-focus-target"));
+        assert!(has_key(&rt, "search-focus-copy"));
+        // Both neighbours exist: the middle of three hits.
+        assert!(has_key(&rt, "search-focus-prev"));
+        assert!(has_key(&rt, "search-focus-next"));
+        for i in start..=end {
+            assert!(
+                has_key(&rt, &format!("search-focus-item-{i}")),
+                "item {i} of the window"
+            );
+        }
+        assert!(
+            !has_key(&rt, &format!("search-focus-item-{}", start.saturating_sub(1))),
+            "nothing above the window mounts"
+        );
+        assert!(
+            !has_key(&rt, &format!("search-focus-item-{}", end + 1)),
+            "nothing below the window mounts"
+        );
+        // The full virtualized transcript is not part of this view.
+        assert!(!has_key(&rt, "timeline-rows"));
+        assert!(!has_key(&rt, "timeline-wrap"));
+
+        // The row is drawn (the frame wraps the target message row).
+        let frame = find(&rt, "search-focus-target");
+        assert!(frame.rect[2] > 0.0 && frame.rect[3] > 0.0);
+
+        // "Önceki/Sonraki sonuç" retargets the view in place.
+        click(&mut rt, "search-focus-next");
+        settle(&mut rt);
+        assert_eq!(rt.state.chat_search.focus, Some(2));
+        assert!(rt.state.focused_search_hit().is_some_and(|h| h.id == "m16"));
+        assert!(!has_key(&rt, "search-focus-next"), "last hit has no next");
+        assert_eq!(rt.state.chat_search.hits.len(), 3);
+        assert!(has_key(&rt, "search-focus-target"));
+
+        click(&mut rt, "search-focus-prev");
+        settle(&mut rt);
+        assert_eq!(rt.state.chat_search.focus, Some(1));
+        assert!(rt.state.focused_search_hit().is_some_and(|h| h.id == "m10"));
+
+        // "‹ Sohbete dön" returns the whole transcript (still virtualized).
+        click(&mut rt, "search-focus-back");
+        settle(&mut rt);
+        assert!(rt.state.chat_search.focus.is_none());
+        assert!(!has_key(&rt, "search-focus-target"));
+        assert!(has_key(&rt, "timeline-rows"));
+        assert!(has_key(&rt, "timeline-wrap"));
+    }
+
+    #[test]
+    fn focus_on_the_first_and_last_hit_hides_the_edge_steps() {
+        let mut rt = Runtime::new(focus_state(0), timeline_view, (900.0, 700.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        assert!(!has_key(&rt, "search-focus-prev"), "first hit has no previous");
+        assert!(has_key(&rt, "search-focus-next"));
+
+        let mut rt = Runtime::new(focus_state(2), timeline_view, (900.0, 700.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        assert!(has_key(&rt, "search-focus-prev"));
+        assert!(!has_key(&rt, "search-focus-next"), "last hit has no next");
+    }
+
+    #[test]
+    fn focus_strip_fits_a_narrow_window() {
+        // 412 pt: rail 56 + px(20) each side leaves a 316 pt content well,
+        // the tightest case the strip must survive without clipping.
+        let mut rt = Runtime::new(focus_state(1), timeline_view, (412.0, 800.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        for key in [
+            "search-focus-back",
+            "search-focus-prev",
+            "search-focus-next",
+            "search-focus-copy",
+        ] {
+            let e = find(&rt, key);
+            assert!(
+                e.rect[0] + e.rect[2] <= 412.0,
+                "{key} stays inside the window: rect {:?}",
+                e.rect
+            );
+            assert!(e.rect[2] > 0.0, "{key} is drawn");
+        }
+    }
+
+    #[test]
+    fn focus_view_copy_notes_the_copied_message() {
+        let mut rt = Runtime::new(focus_state(1), timeline_view, (900.0, 700.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            find(&rt, "search-focus-copy").label.as_deref(),
+            Some("Mesajı kopyala")
+        );
+        click(&mut rt, "search-focus-copy");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.copied_msg.as_deref(), Some("m10"));
+        assert_eq!(
+            find(&rt, "search-focus-copy").label.as_deref(),
+            Some("Kopyalandı")
+        );
     }
 }

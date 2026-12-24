@@ -134,6 +134,11 @@ pub(super) fn poll_app(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let bots_before = s.bots.len();
     let selected_before = s.selected_bot.clone();
     let mut changed = s.poll_client();
+    // In-chat search: the armed keystroke query goes out once its typing
+    // pause passed, so a burst of typing is one worker round-trip.
+    if s.tick_chat_search() {
+        changed = true;
+    }
     if s.tick_header_effort_probe() {
         changed = true;
     }

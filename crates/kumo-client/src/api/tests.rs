@@ -283,6 +283,54 @@ async fn mock_server_rewind_preview_maps_not_found_to_api_error() {
 }
 
 #[tokio::test]
+async fn mock_server_search_messages_maps_a_400_to_api_error() {
+    let body = r#"{"error":"search query is too long"}"#;
+    let (base, _captured, handle) = serve_once("400 Bad Request", body).await;
+    let client = KumoApiClient::new(&base);
+    let err = client
+        .search_messages("b1", &"x".repeat(300), 20)
+        .await
+        .unwrap_err();
+    handle.await.unwrap();
+    match err {
+        ClientError::Http(api_err) => {
+            assert_eq!(api_err.status, 400);
+            assert_eq!(api_err.message, "search query is too long");
+        }
+        other => panic!("expected Http error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn mock_server_search_messages_encodes_query_and_limit() {
+    let body = r#"[{"id":"m1","bot_id":"bot 1/x","role":"user","content_text":"deploy the alpha-7 build","tool_calls":[],"tool_call_id":null,"token_count":1,"is_pruned":false,"raw_artifact_path":null,"attachments":[],"created_at":"2026-01-01T00:00:00Z"}]"#;
+    let (base, captured, handle) = serve_once("200 OK", body).await;
+    let client = KumoApiClient::new(&base);
+    let hits = client
+        .search_messages("bot 1/x", "alpha 7 & more", 50)
+        .await
+        .unwrap();
+    handle.await.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, "m1");
+    assert_eq!(hits[0].bot_id, "bot 1/x");
+    let line = request_line(&captured);
+    assert_eq!(
+        line,
+        "GET /api/bots/bot%201%2Fx/messages/search?q=alpha%207%20%26%20more&limit=50 HTTP/1.1"
+    );
+}
+
+#[tokio::test]
+async fn mock_server_search_messages_skips_blank_query() {
+    // A closed port proves the blank query never leaves the client: any
+    // request would surface a transport error instead of an empty list.
+    let client = KumoApiClient::new("http://127.0.0.1:1");
+    let hits = client.search_messages("b1", "   ", 20).await.unwrap();
+    assert!(hits.is_empty());
+}
+
+#[tokio::test]
 async fn mock_server_undecodable_success_body_is_decode_error() {
     let (base, _captured, handle) = serve_once("200 OK", "not-json").await;
     let client = KumoApiClient::new(&base);

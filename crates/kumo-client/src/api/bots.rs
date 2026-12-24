@@ -74,6 +74,34 @@ impl KumoApiClient {
             .await
     }
 
+    /// Full-text search over the bot's active chat. A blank query resolves to
+    /// an empty list locally: the daemon would answer 400, and the UI's empty
+    /// search box is not an error worth surfacing. The daemon caps `limit` at
+    /// 50 and rejects queries longer than 256 characters, so the value is
+    /// clamped here instead of promising a bound the server will not honour.
+    pub async fn search_messages(
+        &self,
+        bot_id: &str,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<MessageDto>, ClientError> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let params = [
+            ("q".to_string(), query.to_string()),
+            ("limit".to_string(), limit.clamp(1, 50).to_string()),
+        ];
+        let path = format!(
+            "{}{}",
+            Self::bot_path(bot_id, "/messages/search"),
+            build_query(&params)
+        );
+        self.request(Method::GET, &path, None, DEFAULT_TIMEOUT)
+            .await
+    }
+
     pub async fn send_message(
         &self,
         bot_id: &str,

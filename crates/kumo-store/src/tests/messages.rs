@@ -155,6 +155,45 @@ async fn messages_compaction_pruning_and_fts5_search() {
     assert_eq!(db.list_messages(&bot.id).await.unwrap().len(), 3);
 }
 
+/// `search_messages` is the *active chat* search; `search_messages_for_bot`
+/// is the vault. Clearing a conversation only sets `archived_at`, and the FTS
+/// row survives that update, so the archive filter is what keeps a cleared
+/// message out of the in-chat search while the vault still finds it.
+#[tokio::test]
+async fn active_chat_search_skips_archived_messages_but_the_vault_keeps_them() {
+    let db = Db::open_in_memory().unwrap();
+    let bot = setup_bot(&db).await;
+    let msg = db
+        .append_message(NewMessage {
+            id: None,
+            bot_id: bot.id.clone(),
+            role: MessageRole::User,
+            content_text: "archived_marker_42 stays".into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            token_count: 0,
+            raw_artifact_path: None,
+        })
+        .await
+        .unwrap();
+
+    let hits = db.search_messages(&bot.id, "archived_marker_42", 10).await.unwrap();
+    assert_eq!(hits.len(), 1, "live message is searchable");
+    assert_eq!(hits[0].id, msg.id);
+
+    db.archive_bot_messages(&bot.id).await.unwrap();
+
+    let hits = db.search_messages(&bot.id, "archived_marker_42", 10).await.unwrap();
+    assert!(hits.is_empty(), "archived message must leave the chat search");
+
+    let vault = db
+        .search_messages_for_bot(&bot.id, "archived_marker_42", 10)
+        .await
+        .unwrap();
+    assert_eq!(vault.len(), 1, "the vault still finds it");
+    assert_eq!(vault[0].id, msg.id);
+}
+
 /// A natural-language question rarely satisfies every FTS term at once. The AND pass
 /// finds nothing, so search must fall back to OR or recall degrades to "most recent".
 #[tokio::test]

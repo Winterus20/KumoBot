@@ -374,6 +374,9 @@ impl TimelineItem {
 pub enum PaletteAction {
     SwitchBot(String),
     NewChat,
+    /// Opens the in-chat search card (Ctrl+F); the palette row exists so a
+    /// mouse-only user reaches search without knowing the chord.
+    SearchChat,
     ToggleRightPanel,
     OpenBotPanel,
     Reconnect,
@@ -415,6 +418,75 @@ pub struct RewindDialog {
     pub in_flight: bool,
     pub error: Option<String>,
     pub preview: RewindPreviewState,
+}
+
+/// One in-chat search result row: the persisted message id, its role, the
+/// quoted fragment around the match, the full message text (the focus
+/// view's Copy reads it) and the daemon timestamp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchHit {
+    pub id: String,
+    pub role: MessageRole,
+    pub snippet: String,
+    pub text: String,
+    pub created_at: String,
+}
+
+/// Status line of the search card, one Turkish line each: nothing asked
+/// yet (empty query), a request in flight, the landed result count, a
+/// failure, and the stale-hit case where the picked message is no longer
+/// in the loaded transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchStatus {
+    Idle,
+    Searching,
+    Done(usize),
+    Failed(String),
+    Missing,
+}
+
+/// In-chat search card + the narrowed focus view it opens (behaviour in
+/// `state/search.rs`): the input buffer, the bot and query the last
+/// request was sent for (a late answer for another query is dropped by
+/// comparing these), the result rows, the keyboard cursor, the status
+/// line and the focused hit's index in `hits`.
+// TextEdit carries no Debug, so neither does this (same as BotEditState).
+#[derive(Clone)]
+pub struct ChatSearch {
+    pub open: bool,
+    pub edit: TextEdit,
+    pub bot_id: Option<String>,
+    pub query: String,
+    pub hits: Vec<SearchHit>,
+    pub selected: usize,
+    pub status: SearchStatus,
+    pub focus: Option<usize>,
+    /// Bumped whenever the rows or their text change, so the card's
+    /// virtualized list rebuilds instead of serving the previous query's
+    /// mounted rows.
+    pub revision: u32,
+    /// Query armed by the last keystroke, sent by `tick_chat_search` once
+    /// `pending_due` (poll clock) has passed.
+    pub pending_query: Option<String>,
+    pub pending_due: f64,
+}
+
+impl Default for ChatSearch {
+    fn default() -> Self {
+        Self {
+            open: false,
+            edit: TextEdit::default(),
+            bot_id: None,
+            query: String::new(),
+            hits: Vec::new(),
+            selected: 0,
+            status: SearchStatus::Idle,
+            focus: None,
+            revision: 0,
+            pending_query: None,
+            pending_due: 0.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -508,6 +580,14 @@ pub enum UiCommand {
     },
     LoadBotMessages {
         bot_id: String,
+    },
+    /// In-chat search over the selected bot's transcript (FTS on the
+    /// daemon): the worker calls `KumoApiClient::search_messages` and
+    /// answers with `ClientEvent::SearchDone`, echoing bot + query so a
+    /// stale answer for an older keystroke is dropped instead of landing.
+    SearchMessages {
+        bot_id: String,
+        query: String,
     },
     LoadBots,
     RefreshUsage,
@@ -695,6 +775,15 @@ pub enum ClientEvent {
         bot_id: String,
         message_id: String,
         result: Result<kumo_proto::RewindPreviewResponse, String>,
+    },
+    /// Result of a `UiCommand::SearchMessages`: Ok carries the daemon's
+    /// `MessageDto` rows in the store's ranking order, Err the Turkish
+    /// error line the card's status row shows. The handler drops an
+    /// answer whose bot/query no longer match the card's live query.
+    SearchDone {
+        bot_id: String,
+        query: String,
+        result: Result<Vec<MessageDto>, String>,
     },
     UploadFinished {
         local_id: String,
