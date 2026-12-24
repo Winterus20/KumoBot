@@ -1,11 +1,12 @@
-//! Bot tab (right panel, tab 0): the selected bot's autosave form --
-//! Profil (open), Sağlayıcı+Model (expander, closed by default),
-//! Gelişmiş (expander; provider-kind provider_config plus the
-//! Delegasyon derinliği stepper), Sistem promptu (open),
-//! Eklentiler (expander), Bilgisayar (expander; computer-use config
-//! incl. the MCP allowlist) and the compact danger row's delete flow.
-//! Görünüm is not part of this form: gorunum_editoru::render_section
-//! is the avatar popover body the right-panel chrome mounts instead.
+//! Bot tab (right panel, tab 0): the selected bot's slim autosave form --
+//! Profil (Ad, Rol, Birincil bot), Sistem promptu, Eklentiler (expander)
+//! and the compact danger row's delete flow. The per-bot Sağlayıcı,
+//! Gelişmiş and Bilgisayar sections moved to Settings (Ayarlar > Bot and
+//! Ayarlar > Bilgisayar); they stay defined here and are re-exported
+//! crate-wide so Settings mounts the exact same autosave sections instead
+//! of duplicating them. Görünüm is not part of this form:
+//! gorunum_editoru::render_section is the avatar popover body the
+//! right-panel chrome mounts instead.
 //! There is no Kaydet button anywhere: text fields debounce-commit
 //! (~700 ms, state.rs tick_bot_edit driven by poll_app) and commit on
 //! blur/Enter; selectors, toggles and the stepper commit immediately
@@ -36,8 +37,10 @@ mod computer;
 mod provider;
 mod sections;
 
-use computer::computer_section;
-use provider::{advanced_section, provider_section};
+// Mounted by Settings (Ayarlar > Bot / Ayarlar > Bilgisayar) on the same
+// draft and commit helpers the right panel used before the slim-down.
+pub(crate) use computer::computer_section;
+pub(crate) use provider::{advanced_section, provider_section};
 use sections::{danger_section, plugins_section, system_prompt_section};
 
 /// Text fields mirrored between BotEditState strings and form_edits.
@@ -454,7 +457,8 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     match s.selected_bot_profile().cloned() {
         None => {
             content = content.child(
-                text("Önce botlar listesinden bir bot seçin; bot ayarları seçili bot için düzenlenir.")
+                text("Önce bir bot seç.")
+                    .key("bot-panel-empty")
                     .font(ts::LABEL)
                     .color(theme.text_secondary)
                     .wrap(),
@@ -462,18 +466,15 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         }
         Some(profile) => {
             let bot_id = profile.id.clone();
+            // Only the everyday identity fields and plugin switches stay
+            // in the panel; provider, advanced and computer-use settings
+            // live in Settings so nothing became unreachable.
             content = content
                 .child(profile_section(s, kit, theme, &bot_id, &profile))
-                .child(section_divider(theme))
-                .child(provider_section(s, kit, theme, &bot_id))
-                .child(section_divider(theme))
-                .child(advanced_section(s, kit, theme, &bot_id))
                 .child(section_divider(theme))
                 .child(system_prompt_section(s, kit, theme, &bot_id))
                 .child(section_divider(theme))
                 .child(plugins_section(s, kit, theme))
-                .child(section_divider(theme))
-                .child(computer_section(s, kit, theme))
                 .child(section_divider(theme))
                 .child(danger_section(s, kit, theme, &profile));
         }

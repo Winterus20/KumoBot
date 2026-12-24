@@ -179,13 +179,11 @@ pub(super) fn permission_block(s: &AppState, theme: &UiTheme) -> Vec<El> {
     }
     out.push(timeout_seg);
     // One secondary hint line where the picks are made: the timeout
-    // consequence (indefinite waits; an expired window denies, in the
-    // Her şeyi sor / Otomatik levels) and the scope (the level gates
-    // every computer-surface MCP call, and each decision is stored in
-    // the audit list at the end of this section before the call runs).
+    // consequence (indefinite waits; an expired window denies) and the
+    // audit trail, in two short sentences instead of a paragraph.
     out.push(note_line(
         "bot-computer-permission-note",
-        "Süresizde onay sen karar verene kadar bekler; süreli seçimde süre dolarsa işlem reddedilir (Her şeyi sor ve Otomatik için geçerli). İzin bilgisayar MCP çağrılarına uygulanır, kararlar denetim kaydına yazılır.",
+        "Süresiz seçimde onay sen karar verene kadar bekler; süre dolunca işlem reddedilir. Her karar denetim kaydına yazılır.",
         theme,
     ));
     out

@@ -86,6 +86,10 @@ mod tests {
         VaultKeyEntry::export_all(&cfg).unwrap();
         SetVaultKeyRequest::export_all(&cfg).unwrap();
         MemoryItemDto::export_all(&cfg).unwrap();
+        RewindMode::export_all(&cfg).unwrap();
+        RewindRequest::export_all(&cfg).unwrap();
+        RewindResponse::export_all(&cfg).unwrap();
+        RewindPreviewResponse::export_all(&cfg).unwrap();
 
         ApprovalKind::export_all(&cfg).unwrap();
         ApprovalStatus::export_all(&cfg).unwrap();
@@ -297,5 +301,43 @@ mod tests {
         let bot_json = serde_json::to_string(&bot).unwrap();
         let decoded_bot: BotProfile = serde_json::from_str(&bot_json).unwrap();
         assert_eq!(bot, decoded_bot);
+    }
+
+    #[test]
+    fn round_trip_rewind_contract_uses_snake_case_modes() {
+        let request = RewindRequest {
+            mode: RewindMode::Everything,
+        };
+        let request_json = serde_json::to_string(&request).unwrap();
+        assert_eq!(request_json, r#"{"mode":"everything"}"#);
+        let decoded_request: RewindRequest = serde_json::from_str(&request_json).unwrap();
+        assert_eq!(request, decoded_request);
+
+        let conversation = RewindMode::Conversation;
+        let conversation_json = serde_json::to_string(&conversation).unwrap();
+        assert_eq!(conversation_json, r#""conversation""#);
+        let decoded_mode: RewindMode = serde_json::from_str(&conversation_json).unwrap();
+        assert_eq!(conversation, decoded_mode);
+
+        let response = RewindResponse {
+            bot_id: "bot_1".into(),
+            message_id: "msg_1".into(),
+            mode: RewindMode::Everything,
+            prompt: "redo this".into(),
+            removed_messages: 3,
+            restored_files: 2,
+            deleted_files: 1,
+            workspace_restored: true,
+            warning: None,
+        };
+        let response_json = serde_json::to_string(&response).unwrap();
+        let decoded_response: RewindResponse = serde_json::from_str(&response_json).unwrap();
+        assert_eq!(response, decoded_response);
+
+        // `warning` is optional on the wire thanks to `#[serde(default)]`.
+        let without_warning = r#"{"bot_id":"bot_1","message_id":"msg_1","mode":"conversation","prompt":"hi","removed_messages":1,"restored_files":0,"deleted_files":0,"workspace_restored":false}"#;
+        let decoded_without: RewindResponse = serde_json::from_str(without_warning).unwrap();
+        assert_eq!(decoded_without.warning, None);
+        assert_eq!(decoded_without.mode, RewindMode::Conversation);
     }
 }

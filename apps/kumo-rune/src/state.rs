@@ -52,6 +52,7 @@ mod header;
 mod helpers;
 mod models_cache;
 mod palette;
+mod rewind;
 mod screens;
 #[cfg(test)]
 mod tests;
@@ -71,7 +72,8 @@ pub use types::{
     ConnectionStatus, DraftAttachStatus, DraftAttachment, DraftSource, FailedSend, HeaderEffort,
     HeaderModelGroup, HeaderRailEntry, LastTurnUsage, MsgSegment, PaletteAction, PaletteItem,
     PluginLogLevelFilter, ProviderInstallJobView, ProviderViewFilter, ProvidersStatusFilter,
-    QueuedDraft, RailTab, ThemePref, TimelineItem, ToolLine, UiCommand,
+    QueuedDraft, RailTab, RewindDialog, RewindPreviewState, ThemePref, TimelineItem, ToolLine,
+    UiCommand,
 };
 // Private helpers shared by the impl submodules (via their `super::*` glob).
 use helpers::{
@@ -120,6 +122,8 @@ pub enum SettingsSection {
     Appearance,
     Shortcuts,
     Providers,
+    Bot,
+    Computer,
     Connection,
     Mcp,
     Vault,
@@ -128,10 +132,12 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 8] = [
+    pub const ALL: [SettingsSection; 10] = [
         SettingsSection::Appearance,
         SettingsSection::Shortcuts,
         SettingsSection::Providers,
+        SettingsSection::Bot,
+        SettingsSection::Computer,
         SettingsSection::Connection,
         SettingsSection::Mcp,
         SettingsSection::Vault,
@@ -144,6 +150,8 @@ impl SettingsSection {
             Self::Appearance => "Görünüm",
             Self::Shortcuts => "Kısayollar",
             Self::Providers => "Sağlayıcılar",
+            Self::Bot => "Bot",
+            Self::Computer => "Bilgisayar",
             Self::Connection => "Bağlantı",
             Self::Mcp => "MCP",
             Self::Vault => "Vault",
@@ -158,6 +166,8 @@ impl SettingsSection {
             Self::Appearance => "gorunum",
             Self::Shortcuts => "kisayollar",
             Self::Providers => "saglayicilar",
+            Self::Bot => "bot",
+            Self::Computer => "bilgisayar",
             Self::Connection => "baglanti",
             Self::Mcp => "mcp",
             Self::Vault => "vault",
@@ -235,6 +245,19 @@ pub struct AppState {
     pub palette_edit: TextEdit,
     pub palette_query: String,
     pub palette_selected: usize,
+    /// Open "Buraya geri dön" confirmation dialog for one user message
+    /// (state/rewind.rs); None when closed.
+    pub rewind_dialog: Option<RewindDialog>,
+    /// Outcome line of the last successful rewind ("Geri dönüldü: …"),
+    /// shown as a dismissible strip at the top of the chat column.
+    pub rewind_notice: Option<String>,
+    /// Id of the message whose copy button last ran: its action row swaps
+    /// to the check glyph + "Kopyalandı" note while it is the last copied.
+    pub copied_msg: Option<String>,
+    /// Set when a landed rewind put its prompt back into the composer;
+    /// poll/event handlers carry no Tx, so the root view mounts a one-shot
+    /// hand-off node whose on_mount asks the runtime to focus the composer.
+    pub focus_composer_pending: bool,
     /// Header model pill menu: provider-grouped live model picker for the
     /// selected bot (toggle_header_model_menu / select_header_model).
     /// Search mirrors palette_edit: on_change copies into the query.
@@ -313,9 +336,12 @@ pub struct AppState {
     /// Left rail width (pt) as left by the rail's right-edge grip
     /// (`rail::resize_handle`): 80 collapsed (avatar stack), at/above
     /// the 260pt threshold expanded at the exact dragged width
-    /// (selected-bot card + bot rows + search field), 80..480 while
-    /// dragging. Kept unclamped here; `rail::sidebar_width` clamps
-    /// and `rail::snap_sidebar_width` snaps on release. Persisted to
+    /// (selected-bot card + bot rows + search field). While a drag is in
+    /// flight the stored value passes through 80..480 raw; the drawn width
+    /// is always snapped (below 260 draws the 80pt collapsed rail), so the
+    /// in-between band never stretches on screen. Kept unclamped here;
+    /// `rail::sidebar_width` clamps and snaps every frame and
+    /// `rail::snap_sidebar_width` snaps on release. Persisted to
     /// rune-prefs.json when the drag ends (poll snapshot check),
     /// like the right panel width.
     pub sidebar_width: f32,

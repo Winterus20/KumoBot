@@ -280,6 +280,7 @@ async fn bootstrap_inner(
         &opts.workspace_dir,
         agent_config,
     );
+    agent_loop.set_checkpoint_root(opts.data_dir.join("checkpoints"));
     agent_loop.set_external_tools(Arc::new(mcp_manager.clone()));
     agent_loop.set_external_agents(external_agents.clone());
 

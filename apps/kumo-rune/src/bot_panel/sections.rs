@@ -16,7 +16,7 @@ pub(super) fn system_prompt_section(s: &AppState, kit: &Kit, theme: &UiTheme, bo
         .rows(4)
         .auto_grow(4, 10)
         .label("Sistem promptu")
-        .placeholder("Bu bot için sistem promptu…")
+        .placeholder("Sistem promptu…")
         .return_inserts_newline(true)
         .invalid(s.bot_edit.field_errors.contains_key(field))
         .on_change(move |st: &mut AppState, _tx: &mut rune::Tx| {
@@ -233,9 +233,9 @@ pub(super) fn danger_section(s: &AppState, kit: &Kit, theme: &UiTheme, profile: 
     // the old two-press Tamamen sil did.
     let complete_armed = s.bot_edit.delete_complete;
     let scope = if complete_armed {
-        "Bu bot; geçmişi, anıları ve ek dosyalarıyla birlikte kalıcı olarak silinir."
+        "Bu bot geçmişi, anıları ve ekleriyle kalıcı olarak silinir."
     } else {
-        "Bu bot arşivlenir; geçmişi silinmez, arşivlenmiş olarak saklanır."
+        "Bu bot arşivlenir; geçmişi korunur."
     };
     let mut buttons = row()
         .key("bot-delete-confirm")
@@ -358,40 +358,56 @@ mod tests {
         assert_eq!(plugins_summary(&s), "yok", "an empty list reads yok");
     }
 
+    fn provider_only_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+        let theme = UiTheme::new(s.theme_pref.is_dark(cx.system_dark()));
+        let kit = std::sync::Arc::new(theme.kit());
+        let bot_id = s.selected_bot.clone().unwrap_or_default();
+        col()
+            .w_full()
+            .child(crate::bot_panel::provider_section(s, &kit, &theme, &bot_id))
+    }
+
     #[test]
-    fn closed_form_hides_expander_bodies_and_gorunum_is_gone() {
-        let s = panel_state();
-        let cfg = s.computer_config_draft();
-        let expected_computer = format!(
-            "Mod: {} · İzin: {} · {}",
-            crate::computer_labels::mode_label(cfg.mode),
-            crate::computer_labels::permission_label(cfg.permission_level),
-            crate::computer_labels::flight_summary(cfg.flight.unwrap_or_default().effective_mode()),
-        );
-        let mut rt = Runtime::new(s, bot_panel_view, (1280.0, 800.0), Env::new(true, 1.0));
+    fn slim_bot_tab_keeps_profile_prompt_plugins_and_delete_only() {
+        // Stale open flags from a previous session do not resurrect the
+        // moved sections: the Bot tab renders only its own four blocks.
+        let mut s = panel_state();
+        s.bot_edit.provider_open = true;
+        s.bot_edit.advanced_open = true;
+        s.bot_edit.computer_open = true;
+        let mut rt = Runtime::new(s, bot_panel_view, (1280.0, 1600.0), Env::new(true, 1.0));
         rt.frame(1.0 / 60.0);
 
-        // Summaries stay visible while every expander is closed.
-        assert_eq!(
-            find(&rt, "bot-provider-toggle-summary").text.as_deref(),
-            Some("OpenAI · demo-model")
-        );
-        assert_eq!(
-            find(&rt, "bot-plugins-toggle-summary").text.as_deref(),
-            Some("0 aktif")
-        );
-        assert_eq!(
-            find(&rt, "bot-computer-toggle-summary").text.as_deref(),
-            Some(expected_computer.as_str())
-        );
-        // Bodies stay out of the tree until opened.
-        assert!(!has_key(&rt, "bot-provider-picker"), "provider body closed");
-        assert!(!has_key(&rt, "bot-computer-mode-field"), "computer body closed");
+        for key in [
+            "bot-profile",
+            "bot-input-name",
+            "bot-role-row",
+            "bot-primary",
+            "bot-system-prompt",
+            "bot-plugins",
+            "bot-danger-row",
+        ] {
+            assert!(has_key(&rt, key), "kept control {key} stays in the Bot tab");
+        }
+        // Moved to Settings: Sağlayıcı and Gelişmiş (Ayarlar > Bot),
+        // Bilgisayar (Ayarlar > Bilgisayar).
+        for key in [
+            "bot-provider",
+            "bot-provider-toggle",
+            "bot-provider-picker",
+            "bot-advanced",
+            "bot-advanced-toggle",
+            "bot-delegation",
+            "bot-computer",
+            "bot-computer-toggle",
+            "bot-computer-mode-field",
+        ] {
+            assert!(!has_key(&rt, key), "{key} belongs to Settings now");
+        }
         // Görünüm is no longer a bot-form section at all.
         assert!(!has_key(&rt, "bot-appearance"));
         assert!(!has_key(&rt, "appearance-section"));
         // The primary bot's danger row is passive with its reason inline.
-        assert!(has_key(&rt, "bot-danger-row"));
         assert_eq!(
             find(&rt, "bot-delete-primary-note").text.as_deref(),
             Some("Birincil bot silinemez.")
@@ -399,12 +415,45 @@ mod tests {
     }
 
     #[test]
-    fn opening_the_provider_expander_shows_the_picker() {
-        let mut s = panel_state();
-        s.bot_edit.provider_open = true;
-        let mut rt = Runtime::new(s, bot_panel_view, (1280.0, 800.0), Env::new(true, 1.0));
+    fn plugins_expander_keeps_its_summary_and_opens_on_press() {
+        let mut rt = Runtime::new(
+            panel_state(),
+            bot_panel_view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
         rt.frame(1.0 / 60.0);
-        assert!(has_key(&rt, "bot-provider-picker"));
+        // The summary stays glanceable while the body is closed.
+        assert_eq!(
+            find(&rt, "bot-plugins-toggle-summary").text.as_deref(),
+            Some("0 aktif")
+        );
+        let toggle = centre(&find(&rt, "bot-plugins-toggle"));
+        click(&mut rt, toggle);
+        assert!(rt.state.bot_edit.plugins_open, "the press opens Eklentiler");
+    }
+
+    #[test]
+    fn provider_section_mounts_on_its_own_for_the_settings_pane() {
+        // Ayarlar > Bot embeds this exact section: closed by default, the
+        // summary stays on the header and opening shows the picker.
+        let mut s = panel_state();
+        s.bot_edit.provider_open = false;
+        let mut rt = Runtime::new(s, provider_only_view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            find(&rt, "bot-provider-toggle-summary").text.as_deref(),
+            Some("OpenAI · demo-model")
+        );
+        assert!(!has_key(&rt, "bot-provider-picker"), "provider body closed");
+
+        rt.state.bot_edit.provider_open = true;
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(
+            has_key(&rt, "bot-provider-picker"),
+            "open expander shows the picker"
+        );
     }
 
     #[test]
@@ -422,7 +471,7 @@ mod tests {
         assert!(has_key(&rt, "bot-delete-confirm-card"));
         assert_eq!(
             find(&rt, "bot-delete-scope").text.as_deref(),
-            Some("Bu bot arşivlenir; geçmişi silinmez, arşivlenmiş olarak saklanır.")
+            Some("Bu bot arşivlenir; geçmişi korunur.")
         );
         let yes = centre(&find(&rt, "bot-delete-yes"));
         click(&mut rt, yes);
@@ -448,7 +497,7 @@ mod tests {
         assert_eq!(
             find(&rt, "bot-delete-scope").text.as_deref(),
             Some(
-                "Bu bot; geçmişi, anıları ve ek dosyalarıyla birlikte kalıcı olarak silinir."
+                "Bu bot geçmişi, anıları ve ekleriyle kalıcı olarak silinir."
             )
         );
         assert!(

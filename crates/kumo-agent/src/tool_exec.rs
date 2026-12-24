@@ -116,6 +116,12 @@ impl AgentLoop {
         // whether the result really is a surface result — general-purpose
         // MCP output passes through byte-identical.
         let mut surface_dispatch = false;
+        // Lazy checkpoint: capture the pre-turn workspace/memory state before the
+        // first tool that can mutate state. Read-only tools skip the snapshot and
+        // snapshot failures never block the tool itself.
+        if !super::checkpoint::is_checkpoint_read_only_tool(&tc.name) {
+            self.ensure_checkpoint_snapshot(ctx).await;
+        }
         let (mut output, mut is_error) = match tc.name.as_str() {
             "fs_grep" => {
                 let root = self.inner.workspace_root.clone();

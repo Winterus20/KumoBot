@@ -180,3 +180,51 @@ pub struct UiModelPrefs {
 pub struct DeleteArchivedResponse {
     pub deleted: u32,
 }
+
+/// Scope of a rewind to a user message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum RewindMode {
+    /// Truncate the conversation only; workspace files stay untouched.
+    Conversation,
+    /// Truncate the conversation and restore workspace files and long-term memories.
+    Everything,
+}
+
+/// Request payload to rewind a bot's chat to a user message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RewindRequest {
+    pub mode: RewindMode,
+}
+
+/// Outcome of rewinding a bot's chat to a user message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RewindResponse {
+    pub bot_id: String,
+    pub message_id: String,
+    pub mode: RewindMode,
+    pub prompt: String,
+    pub removed_messages: u32,
+    pub restored_files: u32,
+    pub deleted_files: u32,
+    pub workspace_restored: bool,
+    #[serde(default)]
+    pub warning: Option<String>,
+}
+
+/// Dry-run summary of what a rewind to a user message would remove or restore.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RewindPreviewResponse {
+    pub removed_messages: u32,
+    /// Workspace files that would be written back from the snapshot (modified or created since).
+    pub restored_files: Vec<String>,
+    /// Workspace files that would be deleted (created after the snapshot).
+    pub deleted_files: Vec<String>,
+    pub workspace_restored: bool,
+    #[serde(default)]
+    pub warning: Option<String>,
+}

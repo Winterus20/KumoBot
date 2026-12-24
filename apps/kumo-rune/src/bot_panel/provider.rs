@@ -19,7 +19,7 @@ fn provider_summary(s: &AppState) -> String {
     }
 }
 
-pub(super) fn provider_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id: &str) -> El {
+pub(crate) fn provider_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id: &str) -> El {
     let open = s.bot_edit.provider_open;
     let mut out = col()
         .key("bot-provider")
@@ -467,7 +467,7 @@ fn cli_profile_field(s: &AppState, theme: &UiTheme) -> El {
     out
 }
 
-pub(super) fn advanced_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id: &str) -> El {
+pub(crate) fn advanced_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id: &str) -> El {
     let open = s.bot_edit.advanced_open;
     let mut out = col().key("bot-advanced").w_full().gap(12.0).child(expander_header(
         "bot-advanced-toggle",

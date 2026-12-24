@@ -194,6 +194,95 @@ async fn mock_server_delete_vault_key_returns_deleted_flag() {
 }
 
 #[tokio::test]
+async fn mock_server_rewind_bot_encodes_paths_and_posts_mode() {
+    let body = r#"{"bot_id":"bot 1/x","message_id":"msg 2/y","mode":"everything","prompt":"redo","removed_messages":4,"restored_files":2,"deleted_files":1,"workspace_restored":true,"warning":null}"#;
+    let (base, captured, handle) = serve_once("200 OK", body).await;
+    let client = KumoApiClient::new(&base);
+    let resp = client
+        .rewind_bot("bot 1/x", "msg 2/y", kumo_proto::RewindMode::Everything)
+        .await
+        .unwrap();
+    handle.await.unwrap();
+    assert_eq!(
+        request_line(&captured),
+        "POST /api/bots/bot%201%2Fx/messages/msg%202%2Fy/rewind HTTP/1.1"
+    );
+    let raw = captured.lock().unwrap().clone();
+    assert!(raw.contains(r#""mode":"everything""#), "{raw}");
+    assert_eq!(resp.bot_id, "bot 1/x");
+    assert_eq!(resp.message_id, "msg 2/y");
+    assert_eq!(resp.mode, kumo_proto::RewindMode::Everything);
+    assert_eq!(resp.prompt, "redo");
+    assert_eq!(resp.removed_messages, 4);
+    assert_eq!(resp.restored_files, 2);
+    assert_eq!(resp.deleted_files, 1);
+    assert!(resp.workspace_restored);
+    assert_eq!(resp.warning, None);
+}
+
+#[tokio::test]
+async fn mock_server_rewind_bot_maps_conflict_to_api_error() {
+    let body = r#"{"error":"bot 'b1' has a running turn; stop it before rewinding"}"#;
+    let (base, _captured, handle) = serve_once("409 Conflict", body).await;
+    let client = KumoApiClient::new(&base);
+    let err = client
+        .rewind_bot("b1", "m1", kumo_proto::RewindMode::Conversation)
+        .await
+        .unwrap_err();
+    handle.await.unwrap();
+    match err {
+        ClientError::Http(api_err) => {
+            assert_eq!(api_err.status, 409);
+            assert_eq!(
+                api_err.message,
+                "bot 'b1' has a running turn; stop it before rewinding"
+            );
+        }
+        other => panic!("expected Http error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn mock_server_rewind_preview_encodes_paths_and_posts_empty_object() {
+    let body = r#"{"removed_messages":4,"restored_files":["src/a.rs","src/b.rs"],"deleted_files":["tmp/x.txt"],"workspace_restored":true,"warning":null}"#;
+    let (base, captured, handle) = serve_once("200 OK", body).await;
+    let client = KumoApiClient::new(&base);
+    let resp = client.rewind_preview("bot 1/x", "msg 2/y").await.unwrap();
+    handle.await.unwrap();
+    assert_eq!(
+        request_line(&captured),
+        "POST /api/bots/bot%201%2Fx/messages/msg%202%2Fy/rewind/preview HTTP/1.1"
+    );
+    let raw = captured.lock().unwrap().clone();
+    assert!(raw.contains("content-type: application/json"), "{raw}");
+    assert!(raw.ends_with("{}"), "{raw}");
+    assert_eq!(resp.removed_messages, 4);
+    assert_eq!(
+        resp.restored_files,
+        vec!["src/a.rs".to_string(), "src/b.rs".to_string()]
+    );
+    assert_eq!(resp.deleted_files, vec!["tmp/x.txt".to_string()]);
+    assert!(resp.workspace_restored);
+    assert_eq!(resp.warning, None);
+}
+
+#[tokio::test]
+async fn mock_server_rewind_preview_maps_not_found_to_api_error() {
+    let body = r#"{"error":"message 'm1' not found"}"#;
+    let (base, _captured, handle) = serve_once("404 Not Found", body).await;
+    let client = KumoApiClient::new(&base);
+    let err = client.rewind_preview("b1", "m1").await.unwrap_err();
+    handle.await.unwrap();
+    match err {
+        ClientError::Http(api_err) => {
+            assert_eq!(api_err.status, 404);
+            assert_eq!(api_err.message, "message 'm1' not found");
+        }
+        other => panic!("expected Http error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn mock_server_undecodable_success_body_is_decode_error() {
     let (base, _captured, handle) = serve_once("200 OK", "not-json").await;
     let client = KumoApiClient::new(&base);

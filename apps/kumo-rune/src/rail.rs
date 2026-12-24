@@ -35,13 +35,18 @@ pub const RAIL_W_NARROW: f32 = 56.0;
 pub const SIDEBAR_MIN_W: f32 = 80.0;
 /// Drag ceiling for the expanded layout (chat keeps >=360pt).
 pub const SIDEBAR_MAX_W: f32 = 480.0;
-/// The layout/snap threshold: releases below it collapse fully to
-/// SIDEBAR_MIN_W; at/above it the rail rests at the exact dragged width.
+/// The layout/snap threshold: below it the rail shows the collapsed avatar
+/// layout at SIDEBAR_MIN_W (live and on release, not only on release);
+/// at/above it the rail rests at the exact dragged width.
 pub const SIDEBAR_EXPAND_AT: f32 = 260.0;
 /// Backwards-compatible name for the collapsed width.
 pub const RAIL_W_WIDE: f32 = SIDEBAR_MIN_W;
 
+/// Resize target width (hit area). The visible drag indicator is the thin
+/// accent line below, not the whole target.
 const SIDEBAR_GRIP_W: f32 = 8.0;
+/// Drawn width of that indicator while the grip is held.
+const SIDEBAR_GRIP_LINE_W: f32 = 2.0;
 const SIDEBAR_STEP_W: f32 = 8.0;
 const BOT_BTN: f32 = 60.0;
 /// Selected-bot wash in every left-rail layout: a soft identity tint
@@ -55,8 +60,16 @@ const CARD_AVATAR: f32 = 88.0;
 /// Live sidebar width clamped to the drag limits and to the room the
 /// chat column keeps (360pt, the right-panel minimum): a 700pt window
 /// caps the rail at 340pt so the chat never starves.
+///
+/// The band between SIDEBAR_MIN_W and SIDEBAR_EXPAND_AT has no layout of
+/// its own (expanded needs 260pt, collapsed is the 80pt avatar rail), so
+/// the width is snapped on every frame, not only on release: a drag below
+/// the threshold keeps the rail collapsed at SIDEBAR_MIN_W instead of
+/// stretching the icon rail across an empty gutter. The stored width still
+/// tracks the pointer through the band, so dragging back past the
+/// threshold reopens at the exact pointer width.
 pub fn sidebar_width(s: &AppState, win_w: f32) -> f32 {
-    clamp_sidebar_width(s.sidebar_width, win_w)
+    snap_sidebar_width(s.sidebar_width, win_w)
 }
 
 pub fn clamp_sidebar_width(w: f32, win_w: f32) -> f32 {
@@ -65,9 +78,9 @@ pub fn clamp_sidebar_width(w: f32, win_w: f32) -> f32 {
     base.clamp(SIDEBAR_MIN_W, room)
 }
 
-/// Snap a released drag (or a keyboard step) into a resting width:
-/// below the threshold the rail collapses fully; at/above it the exact
-/// dragged width sticks — no minimum-width jump.
+/// Snap a requested width into a resting width (live frame, released drag
+/// or keyboard step): below the threshold the rail collapses fully;
+/// at/above it the exact dragged width sticks — no minimum-width jump.
 pub fn snap_sidebar_width(w: f32, win_w: f32) -> f32 {
     let w = clamp_sidebar_width(w, win_w);
     if w < SIDEBAR_EXPAND_AT {
@@ -436,11 +449,18 @@ fn resize_handle(s: &AppState, theme: &UiTheme, win_w: f32) -> El {
         .pin(None, Some(0.0), Some(0.0), Some(0.0))
         .w(SIDEBAR_GRIP_W)
         .cursor(Cursor::ResizeEw)
-        .fill(if s.sidebar_resizing {
-            with_alpha(theme.accent, 0.55)
-        } else {
-            with_alpha(theme.text, 0.0)
-        })
+        // The 8pt box is only the hit target. Held, the edge shows a thin
+        // accent line on the rail's seam — painting the whole target
+        // turned the splitter into a thick grey slab next to the chat.
+        .fill(with_alpha(theme.text, 0.0))
+        .border_sides(
+            [0.0, SIDEBAR_GRIP_LINE_W, 0.0, 0.0],
+            if s.sidebar_resizing {
+                with_alpha(theme.accent, 0.55)
+            } else {
+                with_alpha(theme.text, 0.0)
+            },
+        )
         .hover(theme.hover_fill)
         .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
         .transition(Transition::none())
@@ -1180,6 +1200,14 @@ mod tests {
         assert_eq!(snap_sidebar_width(280.0, 1280.0), 280.0);
         assert_eq!(snap_sidebar_width(400.0, 1280.0), 400.0);
         assert_eq!(clamp_sidebar_width(f32::NAN, 1280.0), SIDEBAR_MIN_W);
+        // The drawn width never sits in the 80..260 band, at rest or live.
+        let mut s = AppState::new();
+        s.sidebar_width = 200.0;
+        assert_eq!(sidebar_width(&s, 1280.0), SIDEBAR_MIN_W);
+        s.sidebar_width = SIDEBAR_EXPAND_AT;
+        assert_eq!(sidebar_width(&s, 1280.0), SIDEBAR_EXPAND_AT);
+        s.sidebar_width = 240.0;
+        assert_eq!(sidebar_width(&s, 1280.0), SIDEBAR_MIN_W);
     }
 
     #[test]
@@ -1316,6 +1344,63 @@ mod tests {
         assert!(
             key_present(&rt, "bot-search-input"),
             "expanded layout at 280"
+        );
+    }
+
+    #[test]
+    fn dragging_in_the_band_below_the_threshold_keeps_the_rail_collapsed_live() {
+        let mut rt = Runtime::new(two_bots(), rail_view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.state.sidebar_width = 340.0;
+        tick(&mut rt);
+        settle(&mut rt);
+        let grip = find(&rt, "rail-resize");
+        let (x, y) = centre(&grip);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        tick(&mut rt);
+        // 340 - 100 = 240: inside the 80..260 band the rail must draw collapsed
+        // at 80, not stretch the icon rail across the dead gutter.
+        rt.pointer_move(x - 100.0, y);
+        tick(&mut rt);
+        assert!(
+            (rt.state.sidebar_width - 240.0).abs() < 1.0,
+            "stored width still tracks the pointer: {}",
+            rt.state.sidebar_width
+        );
+        assert!(
+            key_present(&rt, "rail-search"),
+            "collapsed layout mounts during the drag"
+        );
+        assert!(
+            !key_present(&rt, "bot-search-input"),
+            "expanded layout unmounts during the drag"
+        );
+        let rail = find(&rt, "rail");
+        assert!(
+            (rail.rect[2] - SIDEBAR_MIN_W).abs() < 1.0,
+            "rail draws at the collapsed floor while held in the band: {:?}",
+            rail.rect
+        );
+        // 240 + 60 = 300: heading back past the threshold reopens live at the
+        // pointer width, without a release.
+        rt.pointer_move(x - 40.0, y);
+        tick(&mut rt);
+        assert!(
+            key_present(&rt, "bot-search-input"),
+            "expanded layout returns past the threshold"
+        );
+        let rail = find(&rt, "rail");
+        assert!(
+            (rail.rect[2] - 300.0).abs() < 1.0,
+            "expanded rail follows the pointer width: {:?}",
+            rail.rect
+        );
+        rt.pointer_up(x - 40.0, y);
+        tick(&mut rt);
+        assert!(
+            (rt.state.sidebar_width - 300.0).abs() < 1.0,
+            "released width sticks: {}",
+            rt.state.sidebar_width
         );
     }
 

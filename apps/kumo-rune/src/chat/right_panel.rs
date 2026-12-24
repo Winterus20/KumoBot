@@ -106,102 +106,58 @@ pub(super) fn right_panel(
     if s.right_panel_tab == 0 {
         bodywrap = bodywrap.child(bot_panel::render(s, kit, theme));
     } else {
-        // İş tab: the selected bot's tool activity feed (unchanged).
-        let mut body = col().key("panel-work-body").w_full().gap(14.0);
+        // İş tab: the live Bilgisayar card (only while computer use is on
+        // or a session exists) and the compact tool activity feed. The
+        // old Konuşma strip and Dene prompts are gone.
         let bot_id = s.selected_bot.clone().unwrap_or_default();
-        // Screenshot sections (MausBot/Grok activity tab), filled only with
-        // real data: conversation summary, daemon/computer status, and
-        // composer-prefill prompts. No routines or threads are faked — the
-        // model has neither (one conversation per bot).
-        let busy_now = s.is_bot_busy(&bot_id);
-        let preview_text = if busy_now {
-            "Çalışıyor…".to_string()
-        } else {
-            let p = s.cached_preview(&bot_id);
-            if p.is_empty() {
-                "Henüz mesaj yok".to_string()
-            } else {
-                p
-            }
-        };
-        let time_text = if busy_now {
-            String::new()
-        } else {
-            s.cached_time_label(&bot_id)
-        };
-        // Conversation summary as one flat strip (status dot + one-line
-        // preview + time at the right edge) — no card shell around it.
-        body = body.child(
-            col()
-                .w_full()
-                .gap(6.0)
-                .child(panel_section_header("Konuşma", theme))
-                .child(
-                    row()
-                        .key("panel-conversation")
-                        .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .child(el().size(6.0, 6.0).radius(radius::ROW).fill(if busy_now {
-                            theme.accent
-                        } else {
-                            with_alpha(theme.text, 0.0)
-                        }))
-                        .child(
-                            el().grow(1.0).min_w(0.0).child(
-                                text(preview_text)
-                                    .font(ts::LABEL)
-                                    .color(theme.text)
-                                    .truncate(),
-                            ),
-                        )
-                        .child(text(time_text).font(ts::CAPTION).color(theme.text_faint)),
-                ),
-        );
-        let daemon_value = if let Some(h) = &s.daemon_health {
-            format!("{} · uptime {} sn", h.status, h.uptime_secs)
-        } else if s.daemon_health_error.is_some() {
-            "ulaşılamadı".to_string()
-        } else {
-            "—".to_string()
-        };
-        // The section owns the connection block (Durum/Son senkron/Daemon)
-        // and, once a session snapshot has landed, its live rows (Faz C):
-        // the frame polls only while this panel is visible
-        // (state/computer.rs gates it). Stored settings are not echoed
-        // here — they stay editable in the Bot tab.
-        let last_sync = s
-            .last_sync_hhmm
-            .clone()
-            .unwrap_or_else(|| "henüz yok".to_string());
-        let facts = crate::computer_card::ConnectionFacts {
-            status: s.connection.label(),
-            last_sync: &last_sync,
-            daemon: &daemon_value,
-        };
         let session = s.computer_session(&bot_id);
-        let frame_state = s.computer_frame_state(&bot_id);
-        let frame_age_ms = s.computer_frame_age_ms(&bot_id);
-        let frame_image = s.computer_frames.get(&bot_id);
-        let (src_w, src_h) = s
-            .computer_frame_meta
-            .get(&bot_id)
-            .map(|m| (m.2, m.3))
-            .unwrap_or((960, 540));
-        let frame_height = crate::computer_card::frame_height_for_panel(width, src_w, src_h);
-        // No live-frame overlay: the Devral pill and the stop ✕ are the
-        // system-wide desktop overlay's controls, so the panel passes
-        // the card its status facts only. The panel still owns the
-        // frame width through `frame_height`.
-        let frame_stopped = s.computer_frame_poll_stopped.contains(&bot_id);
-        let pending_takeover = s.computer_pending_takeover.get(&bot_id).copied();
-        let action_error = s.computer_action_error.get(&bot_id).map(String::as_str);
-        let loading = s.computer_stopping.contains(&bot_id);
-        let driver_reason = s.computer_driver_reason(&bot_id);
-        body = body
-            .child(panel_separator(theme))
-            .child(
+        let computer_visible = session.is_some()
+            || s.selected_bot_profile()
+                .is_some_and(|b| b.computer.mode != kumo_proto::ComputerMode::Off);
+        let mut body = col().key("panel-work-body").w_full().gap(14.0);
+        if computer_visible {
+            let daemon_value = if let Some(h) = &s.daemon_health {
+                format!("{} · uptime {} sn", h.status, h.uptime_secs)
+            } else if s.daemon_health_error.is_some() {
+                "ulaşılamadı".to_string()
+            } else {
+                "—".to_string()
+            };
+            // The card owns the connection block (Durum/Son senkron/Daemon)
+            // and, once a session snapshot has landed, its live rows (Faz C):
+            // the frame polls only while this panel is visible
+            // (state/computer.rs gates it). Stored settings are not echoed
+            // here — they stay editable in Ayarlar > Bilgisayar.
+            let last_sync = s
+                .last_sync_hhmm
+                .clone()
+                .unwrap_or_else(|| "henüz yok".to_string());
+            let facts = crate::computer_card::ConnectionFacts {
+                status: s.connection.label(),
+                last_sync: &last_sync,
+                daemon: &daemon_value,
+            };
+            let frame_state = s.computer_frame_state(&bot_id);
+            let frame_age_ms = s.computer_frame_age_ms(&bot_id);
+            let frame_image = s.computer_frames.get(&bot_id);
+            let (src_w, src_h) = s
+                .computer_frame_meta
+                .get(&bot_id)
+                .map(|m| (m.2, m.3))
+                .unwrap_or((960, 540));
+            let frame_height = crate::computer_card::frame_height_for_panel(width, src_w, src_h);
+            // No live-frame overlay: the Devral pill and the stop ✕ are the
+            // system-wide desktop overlay's controls, so the panel passes
+            // the card its status facts only. The panel still owns the
+            // frame width through `frame_height`.
+            let frame_stopped = s.computer_frame_poll_stopped.contains(&bot_id);
+            let pending_takeover = s.computer_pending_takeover.get(&bot_id).copied();
+            let action_error = s.computer_action_error.get(&bot_id).map(String::as_str);
+            let loading = s.computer_stopping.contains(&bot_id);
+            let driver_reason = s.computer_driver_reason(&bot_id);
+            body = body.child(
                 col()
+                    .key("panel-computer-section")
                     .w_full()
                     .gap(6.0)
                     .child(panel_section_header("Bilgisayar", theme))
@@ -221,72 +177,11 @@ pub(super) fn right_panel(
                         driver_reason,
                     )),
             );
-        let prompts = [
-            "Son yaptığın işi özetle",
-            "Bu projede ilgili dosyaları bul ve açıkla",
-            "Şu hatayı araştır: ",
-        ];
-        // Dene prompts as plain rows under their header (no card shell);
-        // each row still prefills the composer exactly as before.
-        let mut dene_rows = col().w_full().gap(6.0);
-        for (i, prompt) in prompts.iter().enumerate() {
-            let prompt_text = prompt.to_string();
-            dene_rows = dene_rows.child(
-                row()
-                    .key(format!("right-panel-prompt-{i}"))
-                    .role("button")
-                    .label(prompt_text.clone())
-                    .focusable(true)
-                    .w_full()
-                    .h(44.0)
-                    .px(10.0)
-                    .gap(8.0)
-                    .radius(radius::ROW)
-                    .fill(with_alpha(theme.text, 0.0))
-                    .hover(theme.hover_fill)
-                    .hover_group()
-                    .press_scale(0.985)
-                    .token_hover_motion(mot::hover(), mot::hover())
-                    .token_press_motion(mot::press(), mot::press())
-                    .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
-                    .center_y()
-                    .on_press(move |st: &mut AppState, tx: &mut Tx| {
-                        st.draft.text = prompt_text.clone();
-                        let n = st.draft.text.chars().count();
-                        st.draft.anchor = n;
-                        st.draft.focus = n;
-                        tx.focus_when_shown("composer-input", false);
-                    })
-                    .child(
-                        el().grow(1.0).min_w(0.0).child(
-                            text(prompt.to_string())
-                                .font(ts::LABEL)
-                                .color(theme.text)
-                                .truncate(),
-                        ),
-                    )
-                    .child(
-                        icon(&icons::CHEVRON_DOWN, 14.0)
-                            .color(theme.text_faint)
-                            .icon_rotation(-std::f32::consts::FRAC_PI_2)
-                            .group_opacity(0.45, 1.0)
-                            .group_scale(1.15)
-                            .group_motion(mot::hover(), mot::hover()),
-                    ),
-            );
         }
-        body = body
-            .child(panel_separator(theme))
-            .child(
-                col()
-                    .w_full()
-                    .gap(6.0)
-                    .child(panel_section_header("Dene", theme))
-                    .child(dene_rows),
-            );
         // Aktivite: the last 6 tool lines by default (chronology kept),
-        // one toggle expands to the whole feed. The toggle only exists
-        // when the feed is longer than the preview.
+        // one toggle expands to the whole feed. A heading only exists
+        // when there is something to list; when neither section has
+        // anything to show the tab is one quiet line.
         let mut activity: Vec<_> = Vec::new();
         for m in s.messages.iter().filter(|m| m.bot_id == bot_id) {
             for t in &m.tools {
@@ -294,17 +189,15 @@ pub(super) fn right_panel(
             }
         }
         let total = activity.len();
-        let mut activity_section = col()
-            .w_full()
-            .gap(6.0)
-            .child(panel_section_header("Aktivite", theme));
-        if total == 0 {
-            activity_section = activity_section.child(
-                text("Henüz aktivite yok.")
-                    .font(ts::LABEL)
-                    .color(theme.text_faint),
-            );
-        } else {
+        if total > 0 {
+            if computer_visible {
+                body = body.child(panel_separator(theme));
+            }
+            let mut activity_section = col()
+                .key("panel-activity")
+                .w_full()
+                .gap(6.0)
+                .child(panel_section_header("Aktivite", theme));
             let visible = if s.panel_activity_expanded {
                 total
             } else {
@@ -325,6 +218,14 @@ pub(super) fn right_panel(
                 } else {
                     theme.accent
                 };
+                // Tool targets can carry newlines (shell commands): fold
+                // them to one compact line and let the row truncate.
+                let target = t.target.split_whitespace().collect::<Vec<_>>().join(" ");
+                let line = if target.is_empty() {
+                    t.name.clone()
+                } else {
+                    format!("{} {}", t.name, target)
+                };
                 activity_section = activity_section.child(
                     row()
                         .key(format!("panel-activity-row-{idx}"))
@@ -334,7 +235,7 @@ pub(super) fn right_panel(
                         .child(text(mark).font(ts::LABEL).color(mark_color))
                         .child(
                             el().grow(1.0).min_w(0.0).child(
-                                text(format!("{} {}", t.name, t.target))
+                                text(line)
                                     .font(ts::MONO)
                                     .color(theme.text_secondary)
                                     .truncate(),
@@ -373,8 +274,17 @@ pub(super) fn right_panel(
                         ),
                 );
             }
+            body = body.child(activity_section);
         }
-        body = body.child(panel_separator(theme)).child(activity_section);
+        if !computer_visible && total == 0 {
+            body = body.child(
+                text("Henüz işlem yok.")
+                    .key("panel-work-empty")
+                    .font(ts::LABEL)
+                    .color(theme.text_faint)
+                    .wrap(),
+            );
+        }
         bodywrap = bodywrap.child(
             col()
                 .key("panel-work-scroll")
@@ -682,14 +592,19 @@ fn panel_resize_handle(s: &AppState, theme: &UiTheme, main_width: f32) -> El {
         .pin(Some(0.0), Some(0.0), None, Some(0.0))
         .w(PANEL_GRIP_W)
         .cursor(Cursor::ResizeEw)
-        // Held, it shows the accent so the drag has a visible state; at rest it
+        // The 8pt box is only the hit target. Held, the panel's left seam
+        // shows a thin accent line so the drag has a visible state; at rest it
         // is invisible (the panel's own hairline marks the edge) and the hover
-        // layer below is the affordance.
-        .fill(if s.panel_resizing {
-            with_alpha(theme.accent, 0.55)
-        } else {
-            with_alpha(theme.text, 0.0)
-        })
+        // layer below is the affordance (rail grip uses the same line).
+        .fill(with_alpha(theme.text, 0.0))
+        .border_sides(
+            [0.0, 0.0, 0.0, PANEL_GRIP_LINE_W],
+            if s.panel_resizing {
+                with_alpha(theme.accent, 0.55)
+            } else {
+                with_alpha(theme.text, 0.0)
+            },
+        )
         .hover(theme.hover_fill)
         .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
         .transition(Transition::none())
@@ -762,4 +677,144 @@ pub fn right_panel_drawer(s: &AppState, kit: &Kit, theme: &UiTheme, win_w: f32, 
                 .on_press(|_st: &mut AppState| {})
                 .child(right_panel(s, kit, theme, drawer_w, true, win_w)),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Cx, ElementInfo, Env, Runtime};
+
+    fn panel_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+        let theme = UiTheme::new(s.theme_pref.is_dark(cx.system_dark()));
+        let kit = std::sync::Arc::new(theme.kit());
+        right_panel(s, &kit, &theme, 344.0, false, 1280.0)
+    }
+
+    fn demo_on_work_tab() -> AppState {
+        let mut s = AppState::new();
+        s.load_demo();
+        s.right_panel_open = true;
+        s.right_panel_tab = 1;
+        s
+    }
+
+    fn has_key(rt: &Runtime<AppState>, key: &str) -> bool {
+        rt.elements()
+            .into_iter()
+            .any(|e| e.key.as_deref() == Some(key))
+    }
+
+    fn find(rt: &Runtime<AppState>, key: &str) -> ElementInfo {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("no element with key {key}"))
+    }
+
+    fn texts(rt: &Runtime<AppState>) -> Vec<String> {
+        rt.elements()
+            .into_iter()
+            .filter_map(|e| e.text)
+            .collect()
+    }
+
+    #[test]
+    fn work_tab_drops_conversation_and_prompts_and_keeps_live_card_and_activity() {
+        let s = demo_on_work_tab();
+        let mut rt = Runtime::new(s, panel_view, (1280.0, 900.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        // Removed strips: the Konuşma preview and the Dene prompt list.
+        assert!(!has_key(&rt, "panel-conversation"), "Konuşma strip is gone");
+        for i in 0..3 {
+            assert!(
+                !has_key(&rt, &format!("right-panel-prompt-{i}")),
+                "Dene prompt row {i} is gone"
+            );
+        }
+        let all_text = texts(&rt);
+        assert!(
+            !all_text.iter().any(|t| t.as_str() == "Konuşma"),
+            "no Konuşma heading with an empty body"
+        );
+        assert!(
+            !all_text.iter().any(|t| t.as_str() == "Dene"),
+            "no Dene heading with an empty body"
+        );
+        // The demo bot has computer use on (Computer is the default mode):
+        // the live card stays and the compact activity list follows it.
+        assert!(has_key(&rt, "panel-computer-section"));
+        assert!(has_key(&rt, "panel-computer"));
+        assert!(has_key(&rt, "panel-activity"));
+        assert!(has_key(&rt, "panel-activity-row-0"));
+        assert!(!has_key(&rt, "panel-work-empty"));
+    }
+
+    #[test]
+    fn work_tab_hides_the_card_when_computer_use_is_off_and_says_quietly_when_empty() {
+        let mut s = demo_on_work_tab();
+        if let Some(b) = s.bots.iter_mut().find(|b| b.id == "bot-1") {
+            b.computer.mode = kumo_proto::ComputerMode::Off;
+        }
+        s.messages.clear();
+        let mut rt = Runtime::new(s, panel_view, (1280.0, 900.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        assert!(
+            !has_key(&rt, "panel-computer"),
+            "no empty Bilgisayar card when the mode is Off and no session exists"
+        );
+        assert!(!has_key(&rt, "panel-computer-section"));
+        assert!(
+            !has_key(&rt, "panel-activity"),
+            "no Aktivite heading with an empty feed"
+        );
+        assert!(has_key(&rt, "panel-work-empty"), "one quiet line instead");
+        let all_text = texts(&rt);
+        assert!(
+            all_text.iter().any(|t| t.as_str() == "Henüz işlem yok."),
+            "the quiet line names the empty state"
+        );
+        assert!(
+            !all_text.iter().any(|t| t.as_str() == "Henüz aktivite yok."),
+            "the old empty heading line is gone"
+        );
+    }
+
+    #[test]
+    fn work_tab_keeps_a_session_card_even_when_the_profile_mode_is_off() {
+        let mut s = demo_on_work_tab();
+        if let Some(b) = s.bots.iter_mut().find(|b| b.id == "bot-1") {
+            b.computer.mode = kumo_proto::ComputerMode::Off;
+        }
+        s.messages.clear();
+        let session: kumo_proto::ComputerSessionDto = serde_json::from_value(serde_json::json!({
+            "bot_id": "bot-1",
+            "server_id": "computer-aabbccdd",
+            "state": "ready",
+            "mode": "off",
+            "driver": { "available": true, "identity_verified": true },
+            "holder": "bot",
+            "frame": null,
+        }))
+        .expect("contract-shaped session DTO parses");
+        s.apply_computer_session(session);
+        let mut rt = Runtime::new(s, panel_view, (1280.0, 900.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        assert!(
+            has_key(&rt, "panel-computer"),
+            "an existing session keeps the live card"
+        );
+        assert!(
+            has_key(&rt, "panel-computer-session"),
+            "the live session row renders"
+        );
+        assert!(
+            !has_key(&rt, "panel-activity"),
+            "no Aktivite heading with an empty feed"
+        );
+        assert!(
+            !has_key(&rt, "panel-work-empty"),
+            "a visible card is not an empty tab"
+        );
+        find(&rt, "panel-computer-session");
+    }
 }

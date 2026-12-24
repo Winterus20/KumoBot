@@ -481,6 +481,7 @@ fn render_item(
                 .map(crate::bot_list::bot_identity_pair)
                 .unwrap_or((theme.accent, theme.accent_fg));
             user_row(
+                s,
                 theme,
                 &s.messages[*i],
                 &s.attachment_thumbs,
@@ -497,7 +498,110 @@ fn render_item(
     }
 }
 
+/// Compact icon button of a message action row: quiet secondary ink on a
+/// transparent fill, hover fill + hover motion, press feedback, focus ring
+/// and an accessible name (with the same words as its tooltip).
+fn msg_action_icon(
+    theme: &UiTheme,
+    key: String,
+    label: &str,
+    glyph: &'static rune::Icon,
+    ink: rune::Color,
+) -> El {
+    el()
+        .key(key)
+        .role("button")
+        .label(label)
+        .help(label)
+        .focusable(true)
+        .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+        .size(hit::SM, hit::SM)
+        .radius(radius::ROW)
+        .fill(with_alpha(theme.text, 0.0))
+        .hover(theme.hover_fill)
+        .hover_scale(1.05)
+        .press_scale(0.94)
+        .token_hover_motion(mot::hover(), mot::hover())
+        .token_press_motion(mot::press(), mot::press())
+        .center()
+        .child(icon(glyph, 16.0).color(ink))
+}
+
+/// Whether a user message row has a server id to rewind to. The optimistic
+/// client rows minted at send time (`local-N`) name nothing on the daemon
+/// until `TurnStarted` renames them to the persisted `user_message_id`;
+/// rows that stay `local-N` (still in flight, or a failed send the server
+/// never stored) hide the rewind button while Copy keeps working.
+fn rewindable_user_message(m: &ChatMsg) -> bool {
+    !m.id.is_empty() && !m.id.starts_with("local-")
+}
+
+/// Action controls of one user message, laid out right-aligned under the
+/// bubble: Copy ("Mesajı kopyala", only when there is text) and Rewind
+/// ("Buraya geri dön", only for rows the server persisted). While this is
+/// the last copied message the copy button swaps to the check glyph on
+/// success ink and a "Kopyalandı" note sits beside it (state, not colour
+/// alone).
+fn user_actions(s: &AppState, theme: &UiTheme, m: &ChatMsg) -> El {
+    let copied = s.copied_msg.as_deref() == Some(m.id.as_str());
+    let mut out = row()
+        .key(format!("msg-actions-inner-{}", m.id))
+        .gap(2.0)
+        .center_y();
+    if copied {
+        out = out.child(
+            text("Kopyalandı")
+                .key(format!("msg-copied-note-{}", m.id))
+                .font(ts::CAPTION)
+                .color(theme.text_secondary),
+        );
+    }
+    if !m.text.is_empty() {
+        let copy_text = m.text.clone();
+        let copy_id = m.id.clone();
+        out = out.child(
+            msg_action_icon(
+                theme,
+                format!("msg-copy-{}", m.id),
+                if copied { "Kopyalandı" } else { "Mesajı kopyala" },
+                if copied { &icons::CHECK } else { &icons::COPY },
+                if copied {
+                    theme.success
+                } else {
+                    theme.text_secondary
+                },
+            )
+            .on_press(move |st: &mut AppState, tx: &mut Tx| {
+                tx.copy(copy_text.clone());
+                st.note_copied_message(&copy_id);
+            }),
+        );
+    }
+    if rewindable_user_message(m) {
+        let rewind_bot = m.bot_id.clone();
+        let rewind_msg = m.id.clone();
+        out = out.child(
+            msg_action_icon(
+                theme,
+                format!("msg-rewind-{}", m.id),
+                "Buraya geri dön",
+                &icons::REWIND,
+                theme.text_secondary,
+            )
+            .on_press(move |st: &mut AppState, tx: &mut Tx| {
+                st.open_rewind_dialog(&rewind_bot, &rewind_msg);
+                // The confirmation opens with focus on its safe action, so
+                // Escape/Tab/Enter work at once and focus never stays
+                // stranded behind the dialog.
+                tx.focus_when_shown("rewind-cancel", false);
+            }),
+        );
+    }
+    out
+}
+
 fn user_row(
+    s: &AppState,
     theme: &UiTheme,
     m: &ChatMsg,
     thumbs: &std::collections::HashMap<String, rune::Image>,
@@ -517,7 +621,10 @@ fn user_row(
                 .font(ts::BODY)
                 .color(bubble_ink)
                 .min_w(0.0)
-                .wrap(),
+                .wrap()
+                // Message text is selectable like the assistant markdown:
+                // drag to select, Ctrl+C copies the selection.
+                .selectable(true),
         );
     }
     for att in &m.attachments {
@@ -587,11 +694,28 @@ fn user_row(
                 .combined(Transition::opacity())
                 .springs(mot::pair(mot::row())),
         );
+    // Bubble + its action row: both right-aligned to the same content edge
+    // (the action row keeps the bubble's own width untouched, one hairline
+    // gap under it).
+    let block = col()
+        .key(format!("user-msg-{}", m.id))
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(bubble_row)
+        .child(
+            row()
+                .key(format!("msg-actions-{}", m.id))
+                .w_full()
+                .min_w(0.0)
+                .child(el().grow(1.0).min_w(0.0))
+                .child(user_actions(s, theme, m)),
+        );
     // Failed send (spec §6: problem and fix on one line, never a
     // red-painted bubble): a danger-semantics line under the bubble
     // plus the retry chip from the composer attachment pattern.
     let Some(err) = &m.send_error else {
-        return bubble_row;
+        return block;
     };
     let err_text = if err.trim().is_empty() {
         "bağlantı kurulamadı".to_string()
@@ -605,7 +729,7 @@ fn user_row(
         .w_full()
         .min_w(0.0)
         .gap(6.0)
-        .child(bubble_row)
+        .child(block)
         .child(
             row()
                 .key(format!("send-error-{}", m.id))
@@ -711,6 +835,32 @@ fn assistant_text_bubble(
         .px(16.0)
         .py(12.0)
         .child(markdown_el(content, kit, theme, streaming))
+}
+
+/// Visible answer text of an assistant row: every `Text` segment joined in
+/// arrival order, plus the trailing compat suffix when `m.text` grew outside
+/// the segment helpers (the same pieces `assistant_row` renders as text
+/// bubbles, including the "(boş yanıt)" note). Thinking and tool segments
+/// are excluded: the copy button copies only the answer.
+pub(super) fn assistant_answer_text(m: &ChatMsg) -> String {
+    // Legacy rows (no segments stored) carry their answer in `m.text` alone.
+    if m.segments.is_empty() {
+        return m.text.clone();
+    }
+    let mut answer = String::new();
+    let mut seg_text_len = 0usize;
+    for seg in &m.segments {
+        if let MsgSegment::Text(t) = seg {
+            answer.push_str(t);
+            seg_text_len += t.len();
+        }
+    }
+    if m.text.len() > seg_text_len {
+        if let Some(suffix) = m.text.strip_prefix(&answer) {
+            answer.push_str(suffix);
+        }
+    }
+    answer
 }
 
 fn assistant_row(s: &AppState, kit: &Kit, theme: &UiTheme, m: &ChatMsg) -> El {
@@ -928,6 +1078,50 @@ fn assistant_row(s: &AppState, kit: &Kit, theme: &UiTheme, m: &ChatMsg) -> El {
                 .color(theme.danger)
                 .wrap(),
         );
+    }
+    // Copy action under a finished answer: copies ONLY the visible answer
+    // text (never thinking or tool details). Hidden while streaming and when
+    // the turn left no answer text at all.
+    if !m.streaming {
+        let answer = assistant_answer_text(m);
+        if !answer.trim().is_empty() {
+            let copied = s.copied_msg.as_deref() == Some(m.id.as_str());
+            let mut actions = row()
+                .key(format!("assistant-actions-{}", m.id))
+                .gap(2.0)
+                .center_y();
+            if copied {
+                actions = actions.child(
+                    text("Kopyalandı")
+                        .key(format!("assistant-copied-note-{}", m.id))
+                        .font(ts::CAPTION)
+                        .color(theme.text_secondary),
+                );
+            }
+            let copy_id = m.id.clone();
+            actions = actions.child(
+                msg_action_icon(
+                    theme,
+                    format!("assistant-copy-{}", m.id),
+                    if copied {
+                        "Yanıt kopyalandı"
+                    } else {
+                        "Yanıtı kopyala"
+                    },
+                    if copied { &icons::CHECK } else { &icons::COPY },
+                    if copied {
+                        theme.success
+                    } else {
+                        theme.text_secondary
+                    },
+                )
+                .on_press(move |st: &mut AppState, tx: &mut Tx| {
+                    tx.copy(answer.clone());
+                    st.note_copied_message(&copy_id);
+                }),
+            );
+            body = body.child(actions);
+        }
     }
     let mut r = row().key(format!("row-{}", m.id)).w_full().gap(10.0);
     if let Some(p) = s.selected_bot_profile() {
@@ -1560,4 +1754,330 @@ fn worked_row(s: &AppState, theme: &UiTheme, m: &ChatMsg) -> El {
             .font(ts::CAPTION)
             .color(theme.text_secondary),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{ChatMsg, TimelineItem};
+    use kumo_proto::MessageRole;
+    use rune::{Cx, ElementInfo, Env, Runtime};
+
+    /// The real timeline (rows + action rows) laid out in a fixed-size
+    /// column, the chat/tests.rs chat_view harness pattern.
+    fn timeline_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+        let theme = UiTheme::new(s.theme_pref.is_dark(cx.system_dark()));
+        let kit = std::sync::Arc::new(theme.kit());
+        let (win_w, win_h) = cx.window_size();
+        col()
+            .w(win_w)
+            .h(win_h)
+            .fill(theme.surface)
+            .child(timeline(s, &kit, &theme, win_w, 0.0))
+    }
+
+    fn find(rt: &Runtime<AppState>, key: &str) -> ElementInfo {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("no element with key {key}"))
+    }
+
+    fn has_key(rt: &Runtime<AppState>, key: &str) -> bool {
+        rt.elements()
+            .into_iter()
+            .any(|e| e.key.as_deref() == Some(key))
+    }
+
+    fn centre(e: &ElementInfo) -> (f32, f32) {
+        (e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0)
+    }
+
+    fn click(rt: &mut Runtime<AppState>, key: &str) {
+        let (x, y) = centre(&find(rt, key));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn user_msg(id: &str, text: &str) -> ChatMsg {
+        ChatMsg {
+            id: id.to_string(),
+            bot_id: "bot-1".to_string(),
+            role: MessageRole::User,
+            text: text.to_string(),
+            streaming: false,
+            turn_id: None,
+            tools: Vec::new(),
+            worked_secs: None,
+            summary: None,
+            attachments: Vec::new(),
+            created_at: "2026-12-24T09:00:00".to_string(),
+            send_error: None,
+            segments: Vec::new(),
+        }
+    }
+
+    fn assistant_msg(
+        id: &str,
+        text: &str,
+        segments: Vec<MsgSegment>,
+        streaming: bool,
+    ) -> ChatMsg {
+        ChatMsg {
+            id: id.to_string(),
+            bot_id: "bot-1".to_string(),
+            role: MessageRole::Assistant,
+            text: text.to_string(),
+            streaming,
+            turn_id: None,
+            tools: Vec::new(),
+            worked_secs: None,
+            summary: None,
+            attachments: Vec::new(),
+            created_at: "2026-12-24T09:00:01".to_string(),
+            send_error: None,
+            segments,
+        }
+    }
+
+    fn sample_state() -> AppState {
+        let mut s = AppState::new();
+        s.selected_bot = Some("bot-1".to_string());
+        s.messages.push(user_msg("u1", "Merhaba bot"));
+        s.messages.push(assistant_msg(
+            "a1",
+            "görünen cevap",
+            vec![
+                MsgSegment::Thinking("gizli düşünce".to_string()),
+                MsgSegment::Text("görünen cevap".to_string()),
+            ],
+            false,
+        ));
+        s.timeline = vec![TimelineItem::User(0), TimelineItem::Assistant(1)];
+        s
+    }
+
+    #[test]
+    fn finished_rows_expose_copy_and_rewind_actions() {
+        let mut rt = Runtime::new(
+            sample_state(),
+            timeline_view,
+            (900.0, 700.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(1.0 / 60.0);
+
+        let copy = find(&rt, "msg-copy-u1");
+        assert_eq!(copy.role, "button");
+        assert_eq!(copy.label.as_deref(), Some("Mesajı kopyala"));
+        let rewind = find(&rt, "msg-rewind-u1");
+        assert_eq!(rewind.role, "button");
+        assert_eq!(rewind.label.as_deref(), Some("Buraya geri dön"));
+        // The actions sit under the user bubble, aligned with its right edge.
+        let bubble = find(&rt, "bubble-u1");
+        assert!(
+            rewind.rect[1] >= bubble.rect[1] + bubble.rect[3] - 0.5,
+            "action row renders under the bubble"
+        );
+        assert!(
+            rewind.rect[0] + rewind.rect[2] <= bubble.rect[0] + bubble.rect[2] + 1.0,
+            "action row stays inside the bubble's right edge"
+        );
+        let assistant_copy = find(&rt, "assistant-copy-a1");
+        assert_eq!(assistant_copy.role, "button");
+        assert_eq!(assistant_copy.label.as_deref(), Some("Yanıtı kopyala"));
+    }
+
+    #[test]
+    fn streaming_and_answerless_rows_hide_the_copy_button() {
+        let mut s = sample_state();
+        s.messages.push(assistant_msg(
+            "a2",
+            "yazıyor",
+            vec![MsgSegment::Text("yazıyor".to_string())],
+            true,
+        ));
+        s.messages.push(assistant_msg(
+            "a3",
+            "",
+            vec![MsgSegment::Thinking("sadece düşünce".to_string())],
+            false,
+        ));
+        s.messages.push(user_msg("u2", ""));
+        s.timeline = vec![
+            TimelineItem::User(0),
+            TimelineItem::Assistant(1),
+            TimelineItem::Assistant(2),
+            TimelineItem::Assistant(3),
+            TimelineItem::User(4),
+        ];
+        let mut rt = Runtime::new(s, timeline_view, (900.0, 900.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+
+        assert!(
+            !has_key(&rt, "assistant-copy-a2"),
+            "hidden while the answer is still streaming"
+        );
+        assert!(
+            !has_key(&rt, "assistant-copy-a3"),
+            "hidden when the turn left no answer text"
+        );
+        assert!(
+            !has_key(&rt, "msg-copy-u2"),
+            "no copy button on an empty user message"
+        );
+        // Rewind stays available, and earlier finished rows keep their copy.
+        find(&rt, "msg-rewind-u2");
+        find(&rt, "assistant-copy-a1");
+    }
+
+    #[test]
+    fn local_and_failed_rows_hide_rewind_but_keep_copy() {
+        let mut s = AppState::new();
+        s.selected_bot = Some("bot-1".to_string());
+        // An optimistic row still in flight and a failed send the server
+        // never persisted both keep their client-side `local-N` id.
+        s.messages.push(user_msg("local-1", "az önce gönderildi"));
+        let mut failed = user_msg("local-2", "gönderilemedi");
+        failed.send_error = Some("bağlantı kurulamadı".to_string());
+        s.messages.push(failed);
+        s.timeline = vec![TimelineItem::User(0), TimelineItem::User(1)];
+        let mut rt = Runtime::new(s, timeline_view, (900.0, 700.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+
+        assert!(
+            has_key(&rt, "msg-copy-local-1"),
+            "copy works for an optimistic row"
+        );
+        assert!(
+            !has_key(&rt, "msg-rewind-local-1"),
+            "an unpersisted row has nothing to rewind to yet"
+        );
+        assert!(
+            has_key(&rt, "msg-copy-local-2"),
+            "copy works for a failed send"
+        );
+        assert!(
+            !has_key(&rt, "msg-rewind-local-2"),
+            "a failed send is not on the server"
+        );
+        find(&rt, "send-retry-local-2");
+
+        // Copy still copies the optimistic row's text.
+        click(&mut rt, "msg-copy-local-1");
+        assert_eq!(
+            rt.take_copy_request().as_deref(),
+            Some("az önce gönderildi")
+        );
+
+        // Once TurnStarted renames the row to the server id, rewind appears
+        // against that id; the failed row stays local without rewind.
+        rt.update(|st: &mut AppState, _tx: &mut Tx| {
+            st.apply_client_event(crate::state::ClientEvent::TurnStarted {
+                bot_id: "bot-1".to_string(),
+                turn_id: "turn-1".to_string(),
+                user_message_id: "msg-real".to_string(),
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!has_key(&rt, "msg-rewind-local-1"));
+        find(&rt, "msg-copy-msg-real");
+        let rewind = find(&rt, "msg-rewind-msg-real");
+        assert_eq!(rewind.label.as_deref(), Some("Buraya geri dön"));
+        assert!(!has_key(&rt, "msg-rewind-local-2"));
+    }
+
+    #[test]
+    fn assistant_copy_copies_only_the_visible_answer_and_shows_the_check_state() {
+        let mut rt = Runtime::new(
+            sample_state(),
+            timeline_view,
+            (900.0, 700.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "assistant-copy-a1");
+
+        assert_eq!(
+            rt.take_copy_request().as_deref(),
+            Some("görünen cevap"),
+            "thinking text never rides along"
+        );
+        assert_eq!(rt.state.copied_msg.as_deref(), Some("a1"));
+        find(&rt, "assistant-copied-note-a1");
+        assert_eq!(
+            find(&rt, "assistant-copy-a1").label.as_deref(),
+            Some("Yanıt kopyalandı")
+        );
+        // The user message's own copy button stays in its idle state.
+        assert_eq!(
+            find(&rt, "msg-copy-u1").label.as_deref(),
+            Some("Mesajı kopyala")
+        );
+    }
+
+    #[test]
+    fn user_copy_feedback_and_rewind_press_opens_the_dialog() {
+        let mut rt = Runtime::new(
+            sample_state(),
+            timeline_view,
+            (900.0, 700.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "msg-copy-u1");
+        assert_eq!(rt.take_copy_request().as_deref(), Some("Merhaba bot"));
+        assert_eq!(rt.state.copied_msg.as_deref(), Some("u1"));
+        find(&rt, "msg-copied-note-u1");
+        assert_eq!(
+            find(&rt, "msg-copy-u1").label.as_deref(),
+            Some("Kopyalandı")
+        );
+
+        click(&mut rt, "msg-rewind-u1");
+        let dialog = rt
+            .state
+            .rewind_dialog
+            .as_ref()
+            .expect("rewind press opens the dialog");
+        assert_eq!(dialog.bot_id, "bot-1");
+        assert_eq!(dialog.message_id, "u1");
+        assert!(!dialog.in_flight);
+        assert!(dialog.error.is_none());
+    }
+
+    #[test]
+    fn assistant_answer_text_joins_text_segments_and_the_compat_suffix() {
+        let multi = assistant_msg(
+            "m1",
+            "parça 1parça 2 ARTIK",
+            vec![
+                MsgSegment::Thinking("düşünce".to_string()),
+                MsgSegment::Text("parça 1".to_string()),
+                MsgSegment::Tool(ToolLine {
+                    name: "shell_exec".to_string(),
+                    target: "ls".to_string(),
+                    output: "ok".to_string(),
+                    is_error: false,
+                    done: true,
+                }),
+                MsgSegment::Text("parça 2".to_string()),
+            ],
+            false,
+        );
+        assert_eq!(assistant_answer_text(&multi), "parça 1parça 2 ARTIK");
+
+        let legacy = assistant_msg("m2", "eski biçim cevabı", Vec::new(), false);
+        assert_eq!(assistant_answer_text(&legacy), "eski biçim cevabı");
+
+        let thinking_only = assistant_msg(
+            "m3",
+            "",
+            vec![MsgSegment::Thinking("yalnız düşünce".to_string())],
+            false,
+        );
+        assert_eq!(assistant_answer_text(&thinking_only), "");
+    }
 }

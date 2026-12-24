@@ -65,6 +65,14 @@ pub(crate) fn build_router_with_static_dir(
             "/bots/{id}/messages",
             get(handlers::list_messages).post(handlers::send_message),
         )
+        .route(
+            "/bots/{id}/messages/{message_id}/rewind",
+            post(handlers::rewind_messages),
+        )
+        .route(
+            "/bots/{id}/messages/{message_id}/rewind/preview",
+            post(handlers::rewind_preview),
+        )
         .route("/uploads", post(handlers::upload_attachment))
         .route("/bots/{id}/cancel", post(handlers::cancel_bot))
         .route("/bots/{id}/clear", post(handlers::clear_bot))

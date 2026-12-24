@@ -654,6 +654,32 @@ CREATE INDEX IF NOT EXISTS idx_computer_action_replay_bot
 "#,
         add_columns: &[],
     },
+    Migration {
+        version: 24,
+        name: "turn_checkpoints",
+        // Rewind checkpoints: one row per turn, created right after the user
+        // message is persisted. `status` starts at 'none' and moves to
+        // 'ready' | 'skipped' | 'failed' once the lazy workspace snapshot is
+        // attempted. `snapshot_dir` is the turn id (relative subdir under the
+        // checkpoint root) and is NULL until a snapshot is ready. The bot FK
+        // cascades on permanent bot deletion; the explicit per-bot purge path
+        // removes rows (and snapshot dirs) on clear.
+        sql: r#"
+CREATE TABLE IF NOT EXISTS turn_checkpoints (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+    user_message_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'none',
+    snapshot_dir TEXT,
+    note TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_turn_checkpoints_bot_user ON turn_checkpoints(bot_id, user_message_id);
+CREATE INDEX IF NOT EXISTS idx_turn_checkpoints_created ON turn_checkpoints(created_at, status);
+"#,
+        add_columns: &[],
+    },
 ];
 
 #[cfg(test)]
@@ -680,7 +706,7 @@ mod tests {
             migration.add_columns,
             &[("bots", "computer_json", "TEXT NOT NULL DEFAULT '{}'")]
         );
-        assert_eq!(MIGRATIONS.last().unwrap().version, 23);
+        assert_eq!(MIGRATIONS.last().unwrap().version, 24);
         let mut versions: Vec<i64> = MIGRATIONS.iter().map(|m| m.version).collect();
         versions.sort_unstable();
         versions.dedup();
@@ -702,7 +728,7 @@ mod tests {
                 ("approvals", "always", "INTEGER NOT NULL DEFAULT 0"),
             ]
         );
-        assert_eq!(MIGRATIONS.last().unwrap().version, 23);
+        assert_eq!(MIGRATIONS.last().unwrap().version, 24);
     }
 
     #[test]
@@ -752,7 +778,7 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(latest, 23);
+        assert_eq!(latest, 24);
     }
 
     #[test]
@@ -797,7 +823,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(name, "approval_policy_identity");
-        assert_eq!(latest, 23);
+        assert_eq!(latest, 24);
         // The pre-v19 row keeps NULL policy columns; migration v20 expires it
         // and the removed kind-native fallback never reads it again.
         let (policy_tool, policy_candidate, always): (Option<String>, Option<String>, i64) = conn

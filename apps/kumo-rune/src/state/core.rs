@@ -223,6 +223,10 @@ impl AppState {
             palette_edit: TextEdit::default(),
             palette_query: String::new(),
             palette_selected: 0,
+            rewind_dialog: None,
+            rewind_notice: None,
+            copied_msg: None,
+            focus_composer_pending: false,
             header_model_menu_open: false,
             header_model_selected: 0,
             header_rail_focus: None,
@@ -960,6 +964,17 @@ impl AppState {
 
     pub fn select_bot(&mut self, bot_id: &str) {
         self.close_header_model_menu();
+        // Rewind surfaces belong to the conversation on screen: switching
+        // bots drops an idle confirmation dialog (an in-flight rewind keeps
+        // it so its answer still lands) and the transient outcome strip.
+        if self
+            .rewind_dialog
+            .as_ref()
+            .is_some_and(|d| !d.in_flight)
+        {
+            self.rewind_dialog = None;
+        }
+        self.rewind_notice = None;
         // Per-bot panel surfaces reset on a switch: the expanded
         // activity feed and the avatar appearance popover belong to the
         // outgoing bot's panel, never the incoming one's.

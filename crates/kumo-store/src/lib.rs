@@ -2,6 +2,7 @@
 
 mod approvals;
 mod bots;
+mod checkpoints;
 mod computer_audit;
 mod events;
 mod external_sessions;
@@ -21,6 +22,7 @@ mod tests;
 
 pub use approvals::{ApprovalPolicyRow, ApprovalTransition};
 pub use bots::BotCompactionState;
+pub use checkpoints::{CheckpointRecord, NewCheckpoint, RewindMessagesResult};
 pub use computer_audit::{ComputerActionAudit, ComputerAuditGateKind, NewComputerActionAudit};
 pub use external_sessions::ExternalSessionRecord;
 pub use journal::JournalEntry;

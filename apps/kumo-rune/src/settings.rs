@@ -1,9 +1,12 @@
 //! Settings screen (Phase 3 slice, plan 11 D16; web parity:
 //! SettingsView + botsSettings sections, rune-docs/08 lines 108-113):
-//! a left-nav split (Görünüm / Kısayollar / Sağlayıcılar / Bağlantı /
-//! MCP / Vault / İzinler / Arşiv); each section shows in the right
-//! pane — Sağlayıcılar embeds the providers body (providers::content)
-//! instead of jumping to a full screen, so `settings_content` stays
+//! a left-nav split (Görünüm / Kısayollar / Sağlayıcılar / Bot /
+//! Bilgisayar / Bağlantı / MCP / Vault / İzinler / Arşiv); each section
+//! shows in the right pane — Bot and Bilgisayar embed the per-bot
+//! sections the right panel's Bot tab used to carry (bot_panel's
+//! provider / advanced / computer sections), Sağlayıcılar embeds the
+//! providers body (providers::content) instead of jumping to a full
+//! screen, so `settings_content` stays
 //! the one scroll owner and no card wraps the providers body. Plus a
 //! search box that filters section/row labels and jumps to the hit's
 //! section. Each pane section stays its own card fn (providers
@@ -28,11 +31,13 @@ use crate::state::{fold_tr, AppState, SettingsSection, ThemePref, UiCommand};
 use crate::theme::{hit, radius, ts, with_alpha, UiTheme, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH};
 
 mod archive;
+mod bot;
 mod mcp;
 mod tool_policies;
 mod vault;
 
 use archive::archive_section;
+use bot::{bot_pane, computer_pane};
 use mcp::mcp_section;
 use tool_policies::tool_policies_section;
 use vault::vault_section;
@@ -693,6 +698,8 @@ fn settings_section_icon(section: SettingsSection) -> &'static rune::Icon {
         SettingsSection::Appearance => &icons::APPEARANCE,
         SettingsSection::Shortcuts => &icons::BULLET_LIST,
         SettingsSection::Providers => &icons::PROVIDERS,
+        SettingsSection::Bot => &icons::CUBE,
+        SettingsSection::Computer => &icons::MONITOR,
         SettingsSection::Connection => &icons::SERVER,
         SettingsSection::Mcp => &icons::PLUGINS,
         SettingsSection::Vault => &icons::APPROVALS,
@@ -804,6 +811,17 @@ fn settings_search_catalog() -> Vec<(SettingsSection, &'static str)> {
         (Providers, "CLI güncelle"),
         (Providers, "Giriş yap"),
         (Providers, "Sağlayıcıyı kaldır"),
+        (Bot, "Bot"),
+        (Bot, "Sağlayıcı"),
+        (Bot, "Model"),
+        (Bot, "Gelişmiş"),
+        (Bot, "Base URL"),
+        (Bot, "Delegasyon derinliği"),
+        (Computer, "Bilgisayar"),
+        (Computer, "Bilgisayar kullanımı"),
+        (Computer, "Uçuş"),
+        (Computer, "İzin"),
+        (Computer, "Denetim kaydı"),
         (Connection, "Bağlantı"),
         (Connection, "Daemon bağlantısı"),
         (Connection, "Base URL"),
@@ -929,6 +947,8 @@ fn settings_pane(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El {
         SettingsSection::Appearance => appearance_section(s, kit, theme),
         SettingsSection::Shortcuts => shortcuts_section(s, theme),
         SettingsSection::Providers => providers_section(s, kit, theme, narrow),
+        SettingsSection::Bot => bot_pane(s, kit, theme),
+        SettingsSection::Computer => computer_pane(s, kit, theme),
         SettingsSection::Connection => daemon_section(s, kit, theme, narrow),
         SettingsSection::Mcp => mcp_section(s, kit, theme),
         SettingsSection::Vault => vault_section(s, kit, theme),
@@ -979,7 +999,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El {
                 .gap(2.0)
                 .child(text("Ayarlar").font(ts::DOC).color(theme.text))
                 .child(
-                    text("Görünüm, kısayollar, sağlayıcılar, daemon bağlantısı, MCP sunucuları, vault anahtarları, izinler ve arşiv.")
+                    text("Görünüm, kısayollar, sağlayıcılar, bot, bilgisayar, bağlantı, MCP, vault, izinler ve arşiv.")
                         .font(ts::LABEL)
                         .color(theme.text_secondary)
                         .wrap(),
@@ -1267,6 +1287,28 @@ mod tests {
             "empty query hides results"
         );
         assert!(settings_search_hits("zzz").is_empty(), "no label matches");
+        // The two panes that took over the right panel's moved sections
+        // are searchable under their own words.
+        let hits = settings_search_hits("bilgisayar");
+        assert!(
+            hits.iter().any(|(sec, _)| *sec == SettingsSection::Computer),
+            "bilgisayar -> Bilgisayar"
+        );
+        let hits = settings_search_hits("uçuş");
+        assert!(
+            hits.iter().any(|(sec, _)| *sec == SettingsSection::Computer),
+            "uçuş -> Bilgisayar"
+        );
+        let hits = settings_search_hits("gelişmiş");
+        assert!(
+            hits.iter().any(|(sec, _)| *sec == SettingsSection::Bot),
+            "gelişmiş -> Bot"
+        );
+        let hits = settings_search_hits("model");
+        assert!(
+            hits.iter().any(|(sec, _)| *sec == SettingsSection::Bot),
+            "model -> Bot"
+        );
     }
 
     #[test]
@@ -1470,5 +1512,245 @@ mod tests {
             "detail keeps a usable width at 412pt (rail stacked above): {:?}",
             detail.rect
         );
+    }
+
+    fn has_text_containing(rt: &Runtime<AppState>, needle: &str) -> bool {
+        rt.elements()
+            .into_iter()
+            .any(|e| e.text.as_deref().is_some_and(|t| t.contains(needle)))
+    }
+
+    /// Nav row for a section label, whatever ASCII key the section uses.
+    fn nav_item_for(rt: &Runtime<AppState>, label: &str) -> ElementInfo {
+        rt.elements()
+            .into_iter()
+            .find(|e| {
+                e.role == "button"
+                    && e.label.as_deref() == Some(label)
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("settings-nav-"))
+            })
+            .unwrap_or_else(|| panic!("no nav item for {label}"))
+    }
+
+    #[test]
+    fn nav_bot_and_bilgisayar_open_their_panes() {
+        let mut s = AppState::new();
+        s.load_demo();
+        s.tab = RailTab::Settings;
+        let mut rt = Runtime::new(s, settings_view, (1280.0, 1600.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        let bot_nav = centre(&nav_item_for(&rt, "Bot"));
+        click(&mut rt, bot_nav);
+        assert_eq!(rt.state.settings_section, SettingsSection::Bot);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            has_key(&rt, "settings-bot-pane"),
+            "Bot pane renders after nav press"
+        );
+        assert!(
+            has_key(&rt, "bot-provider"),
+            "Bot pane mounts the provider section"
+        );
+        assert!(
+            !has_key(&rt, "settings-bot-empty"),
+            "a selected bot hides the empty note"
+        );
+
+        let computer_nav = centre(&nav_item_for(&rt, "Bilgisayar"));
+        click(&mut rt, computer_nav);
+        assert_eq!(rt.state.settings_section, SettingsSection::Computer);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            has_key(&rt, "settings-computer-pane"),
+            "Bilgisayar pane renders after nav press"
+        );
+        assert!(
+            has_key(&rt, "bot-computer"),
+            "Bilgisayar pane mounts the computer section"
+        );
+        assert!(!has_key(&rt, "settings-bot-pane"), "previous pane leaves");
+    }
+
+    #[test]
+    fn bot_pane_mounts_provider_and_advanced_for_the_selected_bot() {
+        let mut s = AppState::new();
+        s.load_demo();
+        s.tab = RailTab::Settings;
+        s.settings_section = SettingsSection::Bot;
+        s.bot_edit.provider_open = true;
+        s.bot_edit.advanced_open = true;
+        let mut rt = Runtime::new(s, settings_view, (1280.0, 1600.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        assert!(has_key(&rt, "settings-bot-pane"), "Bot pane card renders");
+        assert!(
+            has_key(&rt, "settings-bot-body"),
+            "pane body stacks the embedded sections"
+        );
+        assert!(
+            has_key(&rt, "bot-provider"),
+            "Sağlayıcı section mounts in Ayarlar > Bot"
+        );
+        assert!(
+            has_key(&rt, "bot-provider-picker"),
+            "an open provider expander shows the picker"
+        );
+        assert!(
+            has_key(&rt, "bot-advanced"),
+            "Gelişmiş section mounts in Ayarlar > Bot"
+        );
+        assert!(
+            has_key(&rt, "bot-delegation"),
+            "Gelişmiş body keeps the delegation stepper"
+        );
+        assert!(
+            !has_key(&rt, "bot-computer"),
+            "Bilgisayar settings stay in their own pane"
+        );
+        assert!(
+            has_text_containing(&rt, "Araştırmacı"),
+            "the pane header names the selected bot"
+        );
+    }
+
+    #[test]
+    fn bot_and_bilgisayar_panes_without_a_selected_bot_show_one_quiet_line() {
+        let mut s = AppState::new();
+        s.tab = RailTab::Settings;
+        s.settings_section = SettingsSection::Bot;
+        let mut rt = Runtime::new(s, settings_view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        assert!(has_key(&rt, "settings-bot-pane"), "Bot pane card renders");
+        assert!(
+            has_key(&rt, "settings-bot-empty"),
+            "no selected bot shows the quiet note"
+        );
+        assert!(
+            has_text_containing(&rt, "Önce bir bot seç."),
+            "the quiet line says what to do"
+        );
+        assert!(!has_key(&rt, "bot-provider"), "no sections without a bot");
+        assert!(!has_key(&rt, "bot-advanced"), "no sections without a bot");
+
+        rt.update(|s: &mut AppState, _tx| {
+            s.settings_section = SettingsSection::Computer;
+        });
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(
+            has_key(&rt, "settings-computer-pane"),
+            "Bilgisayar pane card renders"
+        );
+        assert!(
+            has_key(&rt, "settings-computer-empty"),
+            "no selected bot shows the quiet note"
+        );
+        assert!(
+            !has_key(&rt, "bot-computer"),
+            "no computer section without a bot"
+        );
+    }
+
+    #[test]
+    fn computer_pane_mounts_computer_section_and_first_expand_opens_privacy_sheet() {
+        let mut s = AppState::new();
+        s.load_demo();
+        s.tab = RailTab::Settings;
+        s.settings_section = SettingsSection::Computer;
+        s.bot_edit.computer_open = false;
+        let mut rt = Runtime::new(s, settings_view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        assert!(
+            has_key(&rt, "settings-computer-pane"),
+            "Bilgisayar pane card renders"
+        );
+        assert!(
+            has_key(&rt, "bot-computer-toggle"),
+            "the computer section mounts inside the pane"
+        );
+        assert!(
+            !has_key(&rt, "bot-provider"),
+            "Bot sections stay out of the Bilgisayar pane"
+        );
+        assert!(
+            !rt.state.privacy_sheet_open,
+            "the privacy sheet waits for the first expand"
+        );
+        assert!(rt.state.privacy_ack_pending());
+        assert!(
+            has_text_containing(&rt, "Araştırmacı"),
+            "the pane header names the selected bot"
+        );
+
+        let toggle = centre(&find(&rt, "bot-computer-toggle"));
+        click(&mut rt, toggle);
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.bot_edit.computer_open, "the press opens the section");
+        assert!(
+            rt.state.privacy_sheet_open,
+            "first expand still shows the privacy sheet inside Settings"
+        );
+        assert!(
+            !rt.state.privacy_ack_pending(),
+            "opening the sheet records the shown-once ack"
+        );
+        assert!(
+            has_key(&rt, "bot-computer-mode-field"),
+            "the mode picker mounts once the section is open"
+        );
+        assert!(
+            has_key(&rt, "settings-scroll"),
+            "the Settings scroll stays the one scroll owner"
+        );
+    }
+
+    #[test]
+    fn open_bot_section_kicks_catalog_load() {
+        let mut s = AppState::new();
+        // A stale error from a previous failed load: entering the pane
+        // must clear it (ensure_providers_loaded, state/catalog.rs).
+        s.providers_error = Some("x".to_string());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiCommand>();
+        s.cmd_tx = Some(tx);
+        s.open_settings_section(SettingsSection::Bot);
+        assert_eq!(s.settings_section, SettingsSection::Bot);
+        assert!(
+            s.providers_loading,
+            "opening Bot starts the catalog load for the provider picker"
+        );
+        assert!(s.providers_error.is_none(), "kick clears the old error");
+        match rx.try_recv().expect("entering Bot queues the load") {
+            UiCommand::LoadProviders => {}
+            _ => panic!("expected LoadProviders"),
+        }
+        s.open_settings_section(SettingsSection::Bot);
+        assert!(
+            rx.try_recv().is_err(),
+            "an in-flight load is not queued twice"
+        );
+    }
+
+    #[test]
+    fn open_computer_section_requests_audit_load() {
+        let mut s = AppState::new();
+        s.load_demo();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UiCommand>();
+        s.cmd_tx = Some(tx);
+        s.open_settings_section(SettingsSection::Computer);
+        assert_eq!(s.settings_section, SettingsSection::Computer);
+        assert!(
+            s.computer_audit_loading,
+            "opening Bilgisayar requests the selected bot's audit list"
+        );
+        match rx.try_recv().expect("entering Bilgisayar queues the audit load") {
+            UiCommand::LoadComputerAudit { bot_id, .. } => assert_eq!(bot_id, "bot-1"),
+            _ => panic!("expected LoadComputerAudit"),
+        }
     }
 }

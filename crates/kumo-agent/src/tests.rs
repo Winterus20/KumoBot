@@ -10,22 +10,22 @@ use kumo_provider::{MockProvider, MockTurn, NormalizedUsage};
 use kumo_store::QuotaObservation;
 use serde_json::json;
 
-struct AgentTestEnv {
-    dir: PathBuf,
-    db: Db,
-    gate: ApprovalGate,
-    plugins: PluginManager,
-    bots: BotManager,
-    agent: AgentLoop,
-    event_tx: broadcast::Sender<EventEnvelope>,
-    primary_bot: BotProfile,
-    bot_id: String,
-    vault: Vault,
-    workspace: PathBuf,
+pub(crate) struct AgentTestEnv {
+    pub(crate) dir: PathBuf,
+    pub(crate) db: Db,
+    pub(crate) gate: ApprovalGate,
+    pub(crate) plugins: PluginManager,
+    pub(crate) bots: BotManager,
+    pub(crate) agent: AgentLoop,
+    pub(crate) event_tx: broadcast::Sender<EventEnvelope>,
+    pub(crate) primary_bot: BotProfile,
+    pub(crate) bot_id: String,
+    pub(crate) vault: Vault,
+    pub(crate) workspace: PathBuf,
 }
 
 impl AgentTestEnv {
-    async fn new(label: &str, config: AgentConfig) -> Self {
+    pub(crate) async fn new(label: &str, config: AgentConfig) -> Self {
         let dir =
             std::env::temp_dir().join(format!("kumo_agent_{label}_{}", Uuid::new_v4().simple()));
         let workspace = dir.join("workspace");

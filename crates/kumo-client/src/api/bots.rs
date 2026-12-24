@@ -145,4 +145,35 @@ impl KumoApiClient {
         self.request(Method::DELETE, &path, None, DEFAULT_TIMEOUT)
             .await
     }
+
+    /// Rewinds a bot's chat to `message_id` in the given scope.
+    pub async fn rewind_bot(
+        &self,
+        bot_id: &str,
+        message_id: &str,
+        mode: kumo_proto::RewindMode,
+    ) -> Result<kumo_proto::RewindResponse, ClientError> {
+        let body = json_body(&kumo_proto::RewindRequest { mode })?;
+        let path = Self::bot_path(
+            bot_id,
+            &format!("/messages/{}/rewind", encode_path_segment(message_id)),
+        );
+        self.request(Method::POST, &path, Some(&body), DEFAULT_TIMEOUT)
+            .await
+    }
+
+    /// Previews what a rewind to `message_id` would remove or restore without applying it.
+    pub async fn rewind_preview(
+        &self,
+        bot_id: &str,
+        message_id: &str,
+    ) -> Result<kumo_proto::RewindPreviewResponse, ClientError> {
+        let path = Self::bot_path(
+            bot_id,
+            &format!("/messages/{}/rewind/preview", encode_path_segment(message_id)),
+        );
+        let empty = empty_object();
+        self.request(Method::POST, &path, Some(&empty), DEFAULT_TIMEOUT)
+            .await
+    }
 }

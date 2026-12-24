@@ -325,14 +325,13 @@ fn activity_defaults_to_the_last_six_rows_and_the_toggle_expands() {
 }
 
 #[test]
-fn try_asking_prompt_fills_the_composer() {
+fn work_tab_keeps_only_live_work_and_drops_the_old_chatter() {
     let mut rt = runtime();
     // The selected bot runs in Browser mode with a real profile: the
-    // İş computer section must NOT echo those settings back as rows —
-    // Mod / İzin seviyesi / Profil stay editable in the Bot tab (their
-    // summary rides on that expander's header). Only live nodes count:
-    // the Bot tab is unmounting on the way to İş, and its picker labels
-    // linger as exiting nodes until their exit spring lands.
+    // İş computer section must NOT echo those settings back as rows.
+    // Only live nodes count: the Bot tab is unmounting on the way to İş,
+    // and its picker labels linger as exiting nodes until their exit
+    // spring lands.
     rt.update(|s: &mut AppState, _tx| {
         s.load_demo();
         if let Some(b) = s.bots.iter_mut().find(|b| b.id == "bot-1") {
@@ -348,9 +347,17 @@ fn try_asking_prompt_fills_the_composer() {
     for _ in 0..40 {
         tick(&mut rt);
     }
-    // Real sections mount above the activity feed.
-    find(&rt, "panel-conversation");
+    // Live work mounts; the removed conversation strip and prompt filler
+    // stay gone.
     find(&rt, "panel-computer");
+    assert!(
+        !live(&rt, "panel-conversation"),
+        "the İş tab no longer repeats the conversation preview"
+    );
+    assert!(
+        !live(&rt, "right-panel-prompt-0"),
+        "the İş tab no longer draws the Dene prompt list"
+    );
     // No settings echo on the İş section: neither the labels nor their
     // dictionary values draw there any more.
     let echoed = [
@@ -367,12 +374,6 @@ fn try_asking_prompt_fills_the_composer() {
             "settings echo must not draw on İş: {echoed}"
         );
     }
-    let prompt = centre(&find(&rt, "right-panel-prompt-0"));
-    click(&mut rt, prompt);
-    assert_eq!(
-        rt.state.draft.text, "Son yaptığın işi özetle",
-        "prompt prefills the composer draft"
-    );
 }
 
 /// The card on its own, with a contract-shaped session snapshot fed
@@ -911,20 +912,21 @@ fn a_stale_decoded_picture_is_not_drawn_on_the_card() {
 }
 
 #[test]
-fn computer_card_draws_no_session_area_without_a_session() {
+fn work_tab_hides_the_computer_card_and_shows_one_quiet_line_when_idle() {
     let mut rt = runtime();
+    // Fresh AppState: no bot, no session, no messages — the quiet idle case.
     open_panel(&mut rt);
     let work_tab = centre(&find(&rt, "rptab-1"));
     click(&mut rt, work_tab);
-    for _ in 0..5 {
+    for _ in 0..10 {
         tick(&mut rt);
     }
-    find(&rt, "panel-computer");
-    // The session slice passes None: the card stays at the connection and
-    // settings rows -- no session row, no frame line, no live claim.
+    // Nothing is live: the card leaves the tab and a single quiet line
+    // replaces the old wall of text.
+    assert!(!live(&rt, "panel-computer"));
+    assert!(live(&rt, "panel-work-empty"));
     assert!(!live(&rt, "panel-computer-session"));
     assert!(!live(&rt, "panel-computer-frame"));
-    assert!(!live_text(&rt, "canlı"));
     assert!(!live_text(&rt, "İlk kare bekleniyor…"));
     for action in button::ALL {
         assert!(
@@ -2072,6 +2074,7 @@ fn busy_stamp_sets_on_send_and_feeds_worked_secs_on_completion() {
     s.apply_client_event(crate::state::ClientEvent::TurnStarted {
         bot_id: "bot-1".to_string(),
         turn_id: "turn-9".to_string(),
+        user_message_id: String::new(),
     });
     assert_eq!(
         s.busy_since,
@@ -2116,6 +2119,7 @@ fn busy_stamp_sets_on_send_and_feeds_worked_secs_on_completion() {
     s.apply_client_event(crate::state::ClientEvent::TurnStarted {
         bot_id: "bot-1".to_string(),
         turn_id: "turn-10".to_string(),
+        user_message_id: String::new(),
     });
     assert_eq!(
         s.busy_since,
@@ -2865,6 +2869,7 @@ fn cross_bot_stamp_restamps_and_never_feeds_other_bot() {
     s.apply_client_event(crate::state::ClientEvent::TurnStarted {
         bot_id: "bot-1".to_string(),
         turn_id: "turn-a".to_string(),
+        user_message_id: String::new(),
     });
     s.apply_text_delta("bot-1", "turn-a", "a");
     assert_eq!(
@@ -2878,6 +2883,7 @@ fn cross_bot_stamp_restamps_and_never_feeds_other_bot() {
     s.apply_client_event(crate::state::ClientEvent::TurnStarted {
         bot_id: "bot-2".to_string(),
         turn_id: "turn-b".to_string(),
+        user_message_id: String::new(),
     });
     assert_eq!(
         s.busy_since,
@@ -2935,6 +2941,7 @@ fn queue_drain_restamps_for_the_next_turn() {
     s.apply_client_event(crate::state::ClientEvent::TurnStarted {
         bot_id: "bot-1".to_string(),
         turn_id: "turn-1".to_string(),
+        user_message_id: String::new(),
     });
     s.apply_text_delta("bot-1", "turn-1", "x");
 
@@ -3025,6 +3032,7 @@ fn messages_loaded_during_live_turn_preserves_busy_and_prunes_worked_keys() {
     s.apply_client_event(crate::state::ClientEvent::TurnStarted {
         bot_id: "bot-1".to_string(),
         turn_id: "turn-9".to_string(),
+        user_message_id: String::new(),
     });
     s.apply_text_delta("bot-1", "turn-9", "parça");
     let local_id = s
@@ -3170,6 +3178,7 @@ fn turn_error_clears_busy_and_drains_queue() {
     s.apply_client_event(crate::state::ClientEvent::TurnStarted {
         bot_id: "bot-1".to_string(),
         turn_id: "turn-1".to_string(),
+        user_message_id: String::new(),
     });
     s.apply_text_delta("bot-1", "turn-1", "x");
 
@@ -3418,6 +3427,7 @@ fn second_turn_started_same_bot_restamps() {
     s.apply_client_event(crate::state::ClientEvent::TurnStarted {
         bot_id: "bot-1".to_string(),
         turn_id: "turn-1".to_string(),
+        user_message_id: String::new(),
     });
     s.apply_text_delta("bot-1", "turn-1", "x");
 
@@ -3425,6 +3435,7 @@ fn second_turn_started_same_bot_restamps() {
     s.apply_client_event(crate::state::ClientEvent::TurnStarted {
         bot_id: "bot-1".to_string(),
         turn_id: "turn-2".to_string(),
+        user_message_id: String::new(),
     });
     assert_eq!(
         s.busy_since,
@@ -3461,6 +3472,7 @@ fn stale_delta_never_overwrites_live_stamp() {
     s.apply_client_event(crate::state::ClientEvent::TurnStarted {
         bot_id: "bot-1".to_string(),
         turn_id: "turn-a".to_string(),
+        user_message_id: String::new(),
     });
     s.apply_text_delta("bot-1", "turn-a", "a");
 
@@ -3468,6 +3480,7 @@ fn stale_delta_never_overwrites_live_stamp() {
     s.apply_client_event(crate::state::ClientEvent::TurnStarted {
         bot_id: "bot-1".to_string(),
         turn_id: "turn-b".to_string(),
+        user_message_id: String::new(),
     });
 
     s.last_poll_secs = 130.0;
@@ -3506,6 +3519,7 @@ fn stale_completion_preserves_live_turn_and_queue() {
     s.apply_client_event(crate::state::ClientEvent::TurnStarted {
         bot_id: "bot-1".to_string(),
         turn_id: "turn-1".to_string(),
+        user_message_id: String::new(),
     });
     s.apply_text_delta("bot-1", "turn-1", "x");
     s.last_poll_secs = 130.0;
@@ -3523,6 +3537,7 @@ fn stale_completion_preserves_live_turn_and_queue() {
     s.apply_client_event(crate::state::ClientEvent::TurnStarted {
         bot_id: "bot-1".to_string(),
         turn_id: "turn-2".to_string(),
+        user_message_id: String::new(),
     });
     s.last_poll_secs = 140.0;
     s.apply_text_delta("bot-1", "turn-2", "y");

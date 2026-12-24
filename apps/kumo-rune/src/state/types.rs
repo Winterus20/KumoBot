@@ -392,6 +392,31 @@ pub struct BotContextMenu {
     pub y: f32,
 }
 
+/// Load state of the rewind dialog's "what will be removed" preview
+/// (`UiCommand::PreviewRewind` → `ClientEvent::RewindPreviewReady`):
+/// Loading while the request is in flight, Ready with the daemon's file
+/// diff, Failed with the Turkish error line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RewindPreviewState {
+    Loading,
+    Ready(kumo_proto::RewindPreviewResponse),
+    Failed(String),
+}
+
+/// Open "Buraya geri dön" confirmation dialog: the clicked user message
+/// it targets, whether the rewind request is in flight, the last error
+/// (the dialog stays open on failure so the user can retry or cancel),
+/// and the preview of what the rewind would remove/restore. Behaviour
+/// lives in `state/rewind.rs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewindDialog {
+    pub bot_id: String,
+    pub message_id: String,
+    pub in_flight: bool,
+    pub error: Option<String>,
+    pub preview: RewindPreviewState,
+}
+
 #[derive(Debug, Clone)]
 pub struct PaletteItem {
     pub label: String,
@@ -464,6 +489,22 @@ pub enum UiCommand {
     },
     ClearChat {
         bot_id: String,
+    },
+    /// Rewind `bot_id` to the user message `message_id` in `mode`: the
+    /// worker calls `KumoApiClient::rewind_bot` and answers with
+    /// `ClientEvent::RewindFinished`.
+    RewindMessage {
+        bot_id: String,
+        message_id: String,
+        mode: kumo_proto::RewindMode,
+    },
+    /// Dry-run preview for the rewind dialog ("what will be removed"):
+    /// the worker calls `KumoApiClient::rewind_preview` and answers with
+    /// `ClientEvent::RewindPreviewReady`. Read-only; sent once when the
+    /// dialog opens.
+    PreviewRewind {
+        bot_id: String,
+        message_id: String,
     },
     LoadBotMessages {
         bot_id: String,
@@ -638,6 +679,23 @@ pub enum ClientEvent {
         bot_id: String,
         messages: Vec<MessageDto>,
     },
+    /// Result of a `UiCommand::RewindMessage`: Ok carries the daemon's
+    /// `RewindResponse`, Err the Turkish error line shown in the dialog.
+    RewindFinished {
+        bot_id: String,
+        message_id: String,
+        mode: kumo_proto::RewindMode,
+        result: Result<kumo_proto::RewindResponse, String>,
+    },
+    /// Result of a `UiCommand::PreviewRewind`: Ok carries the daemon's
+    /// dry-run `RewindPreviewResponse`, Err the Turkish error line shown
+    /// in the dialog's preview box. Stale answers (dialog closed or
+    /// retargeted) are ignored by the state handler.
+    RewindPreviewReady {
+        bot_id: String,
+        message_id: String,
+        result: Result<kumo_proto::RewindPreviewResponse, String>,
+    },
     UploadFinished {
         local_id: String,
         result: Result<AttachmentDto, String>,
@@ -645,6 +703,11 @@ pub enum ClientEvent {
     TurnStarted {
         bot_id: String,
         turn_id: String,
+        /// Server id of the user message that opened this turn
+        /// (`SendMessageResponse::user_message_id`): the optimistic
+        /// `local-N` user row is renamed to it on arrival, so rewind and
+        /// history reloads name the persisted message. Empty when unknown.
+        user_message_id: String,
     },
     SendFailed {
         bot_id: String,

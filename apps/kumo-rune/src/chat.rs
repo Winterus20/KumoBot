@@ -69,6 +69,8 @@ const CHAT_MIN_W: f32 = 360.0;
 /// (`El::on_step`; Page Up/Down is ten of them). The grip rides over the
 /// panel's left padding, so it costs the content no width.
 const PANEL_GRIP_W: f32 = 8.0;
+/// Drawn width of the held-drag indicator inside that 8pt target.
+const PANEL_GRIP_LINE_W: f32 = 2.0;
 const PANEL_STEP_W: f32 = 8.0;
 
 fn reading_width(available: f32) -> f32 {
@@ -123,6 +125,12 @@ pub fn column(
         .child(header(s, theme, narrow, safe_top));
     if s.connection != ConnectionStatus::Live {
         main = main.child(status_strip(s, kit, theme));
+    }
+    // Rewind outcome strip (informational, dismissible): sits at the top of
+    // the chat column where the connection strip lives, so it never covers
+    // the transcript or the composer and leaves the timeline scroll alone.
+    if let Some(notice) = s.rewind_notice.clone() {
+        main = main.child(rewind_notice_strip(&notice, theme));
     }
     main = main
         .child(timeline(
@@ -1729,6 +1737,67 @@ fn list_state(
                 .variant(ButtonVariant::Outline)
                 .on_press(move |st: &mut AppState| on_press(st))
                 .build(kit),
+        )
+}
+
+/// Rewind outcome strip: one line saying what the last rewind removed or
+/// restored, with a Kapat action. The outcome is informational, so the
+/// success hue rides only in the dot; the words carry the meaning in
+/// primary ink (DESIGN §3/§10: colour never carries meaning alone). It
+/// clears on Kapat or when the conversation changes (select_bot).
+fn rewind_notice_strip(notice: &str, theme: &UiTheme) -> El {
+    row()
+        .key("rewind-notice")
+        .role("status")
+        .label(notice.to_string())
+        .w_full()
+        .min_h(30.0)
+        .px(16.0)
+        .py(4.0)
+        .gap(8.0)
+        .fill(with_alpha(theme.success, 0.08))
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.separator)
+        .center_y()
+        .transition(
+            Transition::reveal(Edge::Top)
+                .combined(Transition::opacity())
+                .springs(mot::pair(mot::settle())),
+        )
+        .child(
+            el().size(8.0, 8.0)
+                .radius(radius::ROW)
+                .fill(theme.success)
+                .shrink_by(0.0),
+        )
+        .child(
+            col().grow(1.0).min_w(0.0).child(
+                text(notice.to_string())
+                    .key("rewind-notice-text")
+                    .font(ts::LABEL)
+                    .color(theme.text)
+                    .min_w(0.0)
+                    .wrap(),
+            ),
+        )
+        .child(
+            el()
+                .key("rewind-notice-dismiss")
+                .role("button")
+                .label("Bildirimi kapat")
+                .help("Bildirimi kapat")
+                .focusable(true)
+                .h(hit::SM)
+                .px(10.0)
+                .radius(radius::ROW)
+                .fill(with_alpha(theme.text, 0.0))
+                .hover(theme.hover_fill)
+                .token_hover_motion(mot::hover(), mot::hover())
+                .press_scale(0.97)
+                .token_press_motion(mot::press(), mot::press())
+                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                .center()
+                .on_press(|st: &mut AppState| st.dismiss_rewind_notice())
+                .child(text("Kapat").font(ts::LABEL).color(theme.text_secondary)),
         )
 }
 

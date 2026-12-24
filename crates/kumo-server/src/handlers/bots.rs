@@ -856,6 +856,11 @@ pub async fn delete_bot(
     } else {
         Vec::new()
     };
+    // Permanent deletes drop the bot row (cascading checkpoint rows), so the
+    // turn snapshot directories must be purged first while their rows exist.
+    if req.mode == BotDeleteMode::Complete {
+        let _ = state.agent_loop.purge_checkpoints_for_bot(&id).await?;
+    }
     let resp = state.bot_manager.delete_bot(&id, req.mode).await?;
     remove_attachment_files(&state, &paths).await;
     // Archive stops the clone process but keeps `computer/<bot_id>` on disk;
@@ -886,6 +891,9 @@ pub async fn delete_archived_bot(
         .iter()
         .map(|a| a.rel_path.clone())
         .collect::<Vec<_>>();
+    // Permanent delete: remove checkpoint rows and snapshot dirs before the
+    // bot row cascades away.
+    let _ = state.agent_loop.purge_checkpoints_for_bot(&id).await?;
     let resp = state.bot_manager.delete_archived_bot(&id).await?;
     remove_attachment_files(&state, &paths).await;
     // A permanent delete from the archive must also remove the profile the
@@ -1011,6 +1019,7 @@ pub async fn clear_bot(
     let archived_messages = state.db.archive_bot_messages(&id).await?;
     state.db.update_bot_compaction(&id, None, None).await?;
     state.agent_loop.invalidate_external_session(&id).await?;
+    let _ = state.agent_loop.purge_checkpoints_for_bot(&id).await?;
     Ok(Json(ClearChatResponse {
         bot_id: id,
         archived_messages,

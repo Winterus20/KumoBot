@@ -2,6 +2,7 @@
 
 mod background;
 mod browser_elements;
+mod checkpoint;
 pub mod computer_gate;
 mod computer_status;
 mod control;
@@ -24,6 +25,7 @@ mod untrusted;
 pub mod usage_meter;
 mod verify;
 
+pub use checkpoint::{RewindOutcome, RewindPreview};
 pub use computer_gate::{ComputerControlPort, ComputerSessionLifecycle};
 pub use tools::{
     builtin_tool_defs, resolve_workspace_path, validate_tool_args, validate_tool_args_for,
@@ -178,6 +180,8 @@ pub enum AgentError {
     LoopBroken(String),
     #[error("bot '{bot_id}' stayed locked for {waited:?}; another turn is still running")]
     BotBusy { bot_id: String, waited: Duration },
+    #[error("bot '{0}' has a running turn; stop it before rewinding")]
+    TurnActive(String),
     #[error("bot_delegate cannot target the calling bot '{0}'")]
     DelegationToSelf(String),
     #[error("response truncated by the provider (stop_reason={stop_reason})")]
@@ -266,6 +270,12 @@ pub(crate) struct AgentLoopInner {
     pub(crate) event_tx: broadcast::Sender<EventEnvelope>,
     pub(crate) workspace_root: PathBuf,
     pub(crate) config: AgentConfig,
+    /// Root directory for per-turn checkpoint snapshots. `None` until the host
+    /// wires one (unit tests), in which case snapshots are recorded as skipped.
+    pub(crate) checkpoint_root: RwLock<Option<PathBuf>>,
+    /// Serializes lazy snapshot capture so two mutating tool calls of one turn
+    /// never race on the same snapshot directory.
+    pub(crate) checkpoint_snapshot_lock: tokio::sync::Mutex<()>,
     pub(crate) external_tools: RwLock<Option<Arc<dyn ExternalToolProvider>>>,
     /// Shared computer-control lock (§4.2): `None` in builds that never
     /// wired one — computer-surface calls then fail closed (§7) while

@@ -10,8 +10,8 @@ use axum::response::{IntoResponse, Json};
 use kumo_proto::{
     ApprovalStatus, ComputerConfig, ComputerMode, ComputerTakeoverAction, ComputerTakeoverRequest,
     CreateBotRequest, DecideApprovalRequest, EventEnvelope, McpServerConfig, ProviderKind,
-    ProviderTestRequest, SendMessageRequest, SetVaultKeyRequest, UpdateBotRequest,
-    UpdateMemoryPinRequest,
+    ProviderTestRequest, RewindMode, RewindRequest, SendMessageRequest, SetVaultKeyRequest,
+    UpdateBotRequest, UpdateMemoryPinRequest,
 };
 use serde_json::json;
 
@@ -1281,4 +1281,189 @@ async fn gate_observation_binds_target_in_session_snapshot() {
     let target = dto.target.expect("snapshot target bound from observation");
     assert_eq!((target.pid, target.window_id), (42, 7));
     assert_eq!(target.app_kind, kumo_proto::ComputerAppKind::Desktop);
+}
+
+#[tokio::test]
+async fn rewind_messages_unknown_bot_is_404_and_conversation_truncates() {
+    let h = setup_state().await;
+
+    let err = match rewind_messages(
+        State(h.state.clone()),
+        Path(("missing-bot".to_string(), "missing-message".to_string())),
+        Json(RewindRequest {
+            mode: RewindMode::Conversation,
+        }),
+    )
+    .await
+    {
+        Ok(_) => panic!("rewinding a missing bot must fail"),
+        Err(err) => err,
+    };
+    assert_eq!(err.status, StatusCode::NOT_FOUND);
+    assert!(err.message.contains("missing-bot"), "{}", err.message);
+
+    let Json(bots) = list_bots(State(h.state.clone())).await.unwrap();
+    let bot_id = bots
+        .iter()
+        .find(|bot| bot.is_primary)
+        .expect("default primary bot")
+        .id
+        .clone();
+
+    let mut message_ids = Vec::new();
+    for (role, text) in [
+        (MessageRole::User, "first prompt"),
+        (MessageRole::Assistant, "first reply"),
+        (MessageRole::User, "second prompt"),
+        (MessageRole::Assistant, "second reply"),
+    ] {
+        let msg = h
+            .state
+            .db
+            .append_message(NewMessage {
+                id: None,
+                bot_id: bot_id.clone(),
+                role,
+                content_text: text.into(),
+                tool_calls: vec![],
+                tool_call_id: None,
+                token_count: 5,
+                raw_artifact_path: None,
+            })
+            .await
+            .unwrap();
+        message_ids.push(msg.id);
+    }
+    let target_id = message_ids[2].clone();
+
+    let Json(resp) = rewind_messages(
+        State(h.state.clone()),
+        Path((bot_id.clone(), target_id.clone())),
+        Json(RewindRequest {
+            mode: RewindMode::Conversation,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.bot_id, bot_id);
+    assert_eq!(resp.message_id, target_id);
+    assert_eq!(resp.mode, RewindMode::Conversation);
+    assert_eq!(resp.prompt, "second prompt");
+    assert_eq!(resp.removed_messages, 2);
+    assert_eq!(resp.restored_files, 0);
+    assert_eq!(resp.deleted_files, 0);
+    assert!(!resp.workspace_restored);
+    assert!(resp.warning.is_none());
+
+    let Json(remaining) = list_messages(
+        State(h.state.clone()),
+        Path(bot_id.clone()),
+        Query(ListMessagesQuery::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(remaining.len(), 2);
+    assert!(remaining.iter().all(|m| m.content_text != "second prompt"));
+
+    // A non-user message is a validation error, not a server failure.
+    let err = match rewind_messages(
+        State(h.state.clone()),
+        Path((bot_id, message_ids[1].clone())),
+        Json(RewindRequest {
+            mode: RewindMode::Conversation,
+        }),
+    )
+    .await
+    {
+        Ok(_) => panic!("rewinding to an assistant message must fail"),
+        Err(err) => err,
+    };
+    assert_eq!(err.status, StatusCode::BAD_REQUEST, "{}", err.message);
+}
+
+#[tokio::test]
+async fn rewind_preview_reports_removed_messages_without_truncating() {
+    let h = setup_state().await;
+
+    let err = match rewind_preview(
+        State(h.state.clone()),
+        Path(("missing-bot".to_string(), "missing-message".to_string())),
+    )
+    .await
+    {
+        Ok(_) => panic!("previewing a missing bot must fail"),
+        Err(err) => err,
+    };
+    assert_eq!(err.status, StatusCode::NOT_FOUND);
+    assert!(err.message.contains("missing-bot"), "{}", err.message);
+
+    let Json(bots) = list_bots(State(h.state.clone())).await.unwrap();
+    let bot_id = bots
+        .iter()
+        .find(|bot| bot.is_primary)
+        .expect("default primary bot")
+        .id
+        .clone();
+
+    let mut message_ids = Vec::new();
+    for (role, text) in [
+        (MessageRole::User, "first prompt"),
+        (MessageRole::Assistant, "first reply"),
+        (MessageRole::User, "second prompt"),
+        (MessageRole::Assistant, "second reply"),
+    ] {
+        let msg = h
+            .state
+            .db
+            .append_message(NewMessage {
+                id: None,
+                bot_id: bot_id.clone(),
+                role,
+                content_text: text.into(),
+                tool_calls: vec![],
+                tool_call_id: None,
+                token_count: 5,
+                raw_artifact_path: None,
+            })
+            .await
+            .unwrap();
+        message_ids.push(msg.id);
+    }
+    let target_id = message_ids[2].clone();
+
+    let Json(preview) = rewind_preview(
+        State(h.state.clone()),
+        Path((bot_id.clone(), target_id.clone())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(preview.removed_messages, 2);
+    assert!(preview.restored_files.is_empty(), "{preview:?}");
+    assert!(preview.deleted_files.is_empty(), "{preview:?}");
+    assert!(!preview.workspace_restored);
+    assert_eq!(
+        preview.warning.as_deref(),
+        Some("Çalışma alanı anlık görüntüsü bulunamadı; yalnızca konuşma geri alındı.")
+    );
+
+    // Preview is read-only: every message must still be present.
+    let Json(remaining) = list_messages(
+        State(h.state.clone()),
+        Path(bot_id.clone()),
+        Query(ListMessagesQuery::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(remaining.len(), 4);
+
+    let err = match rewind_preview(
+        State(h.state.clone()),
+        Path((bot_id, message_ids[1].clone())),
+    )
+    .await
+    {
+        Ok(_) => panic!("previewing an assistant message must fail"),
+        Err(err) => err,
+    };
+    assert_eq!(err.status, StatusCode::BAD_REQUEST, "{}", err.message);
 }

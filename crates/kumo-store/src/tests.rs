@@ -8,6 +8,7 @@ use rusqlite::params;
 use uuid::Uuid;
 
 mod bots;
+mod checkpoints;
 mod events;
 mod journal;
 mod memories;

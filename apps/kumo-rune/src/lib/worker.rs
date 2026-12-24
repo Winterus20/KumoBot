@@ -14,6 +14,35 @@ fn computer_error_status(err: &kumo_client::ClientError) -> Option<u16> {
     }
 }
 
+/// Error line for a failed `rewind_bot` call, shown in the rewind dialog.
+/// The two expected refusals speak the dialog's language: 409 / a message
+/// naming a running turn (the daemon's "cannot rewind while a turn is
+/// running", or an agent's TurnActive text) reads as "the bot is working",
+/// and a missing message reads as "not found, reload". Anything else keeps
+/// the daemon's own message so the real reason is visible instead of a
+/// generic apology; an empty message falls back to a plain retry line.
+fn rewind_error_text(err: &kumo_client::ClientError) -> String {
+    let message = err.to_string();
+    let lower = message.to_ascii_lowercase();
+    let status = computer_error_status(err);
+    if status == Some(409)
+        || lower.contains("running turn")
+        || lower.contains("turn is running")
+        || lower.contains("turn is active")
+    {
+        return "Bot şu anda çalışıyor; geri almak için önce yanıtı durdurun.".to_string();
+    }
+    if status == Some(404) || lower.contains("not found") {
+        return "Mesaj bulunamadı; sohbeti yenileyip tekrar deneyin.".to_string();
+    }
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        "Geri alınamadı — tekrar deneyin.".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub(crate) fn base_url() -> String {
     // The browser has no process environment: the empty value resolves to
     // the same-origin base URL, exactly like an unset KUMO_BASE_URL natively.
@@ -529,9 +558,14 @@ pub(crate) async fn client_worker_loop(
                         };
                         match api.send_message(&bot_id, &payload).await {
                             Ok(resp) => {
+                                // resp.user_message_id is the persisted id of
+                                // the message the optimistic `local-N` row
+                                // stands for: the state handler renames the row
+                                // to it on TurnStarted so rewind can target it.
                                 let _ = ev_tx.send(ClientEvent::TurnStarted {
                                     bot_id: resp.bot_id,
                                     turn_id: resp.turn_id,
+                                    user_message_id: resp.user_message_id,
                                 });
                             }
                             Err(e) => {
@@ -607,6 +641,38 @@ pub(crate) async fn client_worker_loop(
                         if let Err(e) = api.clear_bot_chat(&bot_id).await {
                             let _ = ev_tx.send(ClientEvent::Failed(e.to_string()));
                         }
+                    }
+                    // Rewind ("Buraya geri dön"): the answer always travels
+                    // back as RewindFinished, keyed by bot + message so the
+                    // dialog can tell its own answer from a stale one. A
+                    // refused call (409 while a turn runs, 404 unknown
+                    // message) lands as a Turkish line for the dialog.
+                    Some(UiCommand::RewindMessage { bot_id, message_id, mode }) => {
+                        let result = match api.rewind_bot(&bot_id, &message_id, mode).await {
+                            Ok(response) => Ok(response),
+                            Err(e) => Err(rewind_error_text(&e)),
+                        };
+                        let _ = ev_tx.send(ClientEvent::RewindFinished {
+                            bot_id,
+                            message_id,
+                            mode,
+                            result,
+                        });
+                    }
+                    // Rewind preview (read-only dry run for the open dialog):
+                    // same error mapping as the real call (409 while a turn
+                    // runs, 404 unknown message) so the preview box and the
+                    // dialog error line speak one language.
+                    Some(UiCommand::PreviewRewind { bot_id, message_id }) => {
+                        let result = match api.rewind_preview(&bot_id, &message_id).await {
+                            Ok(preview) => Ok(preview),
+                            Err(e) => Err(rewind_error_text(&e)),
+                        };
+                        let _ = ev_tx.send(ClientEvent::RewindPreviewReady {
+                            bot_id,
+                            message_id,
+                            result,
+                        });
                     }
                     Some(UiCommand::LoadBotMessages { bot_id }) => {
                         match api
@@ -1426,6 +1492,48 @@ mod tests {
             source: decode_err,
         };
         assert_eq!(computer_error_status(&decode), Some(422));
+    }
+
+    #[test]
+    fn rewind_error_text_speaks_turkish_for_refusals_and_keeps_other_reasons() {
+        let busy = kumo_client::ClientError::Http(kumo_client::ApiError::new(
+            409,
+            "cannot rewind while a turn is running",
+            "{}",
+        ));
+        assert_eq!(
+            rewind_error_text(&busy),
+            "Bot şu anda çalışıyor; geri almak için önce yanıtı durdurun."
+        );
+        // TurnActive wording without a status still maps to the same line.
+        let turn_active = kumo_client::ClientError::Http(kumo_client::ApiError::new(
+            400,
+            "bot 'b1' has a running turn; stop it before rewinding",
+            "{}",
+        ));
+        assert_eq!(
+            rewind_error_text(&turn_active),
+            "Bot şu anda çalışıyor; geri almak için önce yanıtı durdurun."
+        );
+        let missing = kumo_client::ClientError::Http(kumo_client::ApiError::new(
+            404,
+            "message 'm1' not found",
+            "{}",
+        ));
+        assert_eq!(
+            rewind_error_text(&missing),
+            "Mesaj bulunamadı; sohbeti yenileyip tekrar deneyin."
+        );
+        // Any other daemon message stays verbatim (never swallowed).
+        let other = kumo_client::ClientError::Http(kumo_client::ApiError::new(
+            500,
+            "disk full",
+            "{}",
+        ));
+        assert_eq!(rewind_error_text(&other), "disk full");
+        // An empty message falls back to the plain retry line.
+        let empty = kumo_client::ClientError::Http(kumo_client::ApiError::new(500, "  ", "{}"));
+        assert_eq!(rewind_error_text(&empty), "Geri alınamadı — tekrar deneyin.");
     }
 
     #[test]

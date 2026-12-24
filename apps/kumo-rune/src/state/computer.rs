@@ -38,9 +38,9 @@ const COMPUTER_FRAME_MAX_ERRORS: u32 = 3;
 /// glance.
 pub const COMPUTER_AUDIT_LIMIT: u32 = 20;
 
-/// Audit refresh cadence while the Bot tab is open: a decision a turn just
-/// made appears without the user pressing anything, at a pace that cannot
-/// be mistaken for live streaming.
+/// Audit refresh cadence while Settings > Bilgisayar is open: a decision a
+/// turn just made appears without the user pressing anything, at a pace
+/// that cannot be mistaken for live streaming.
 const COMPUTER_AUDIT_POLL_SECS: f64 = 5.0;
 
 /// Maximum number of bots whose decoded live frames and frame metadata
@@ -505,15 +505,18 @@ impl AppState {
         });
     }
 
-    /// Audit refresh while the Bot tab is open (the panel is the only
-    /// surface that lists the decisions). A closed panel or the İş tab asks
-    /// the server for nothing; a bot switch in the open panel loads its own
-    /// list on the first due tick.
+    /// Audit refresh while Settings > Bilgisayar is open (the only surface
+    /// that lists the decisions since the right panel's Bot tab was
+    /// slimmed). Any other screen or pane asks the server for nothing; a
+    /// bot switch in the open pane loads its own list on the first due
+    /// tick.
     pub fn tick_computer_audit(&mut self, now_secs: f64) {
         if self.connection != ConnectionStatus::Live {
             return;
         }
-        if !self.right_panel_open || self.right_panel_tab != 0 {
+        let computer_pane_visible = self.tab == RailTab::Settings
+            && self.settings_section == SettingsSection::Computer;
+        if !computer_pane_visible {
             return;
         }
         if self.selected_bot.is_none() || self.computer_audit_loading {
@@ -1132,27 +1135,37 @@ mod tests {
     }
 
     #[test]
-    fn the_audit_poll_runs_only_with_the_bot_tab_open_single_flight() {
+    fn the_audit_poll_runs_only_with_the_settings_computer_pane_open_single_flight() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut s = app_with(dto("bot-1", "ready", "bot"));
         s.cmd_tx = Some(tx);
         s.last_poll_secs = 100.0;
 
-        // Panel closed: the audit list asks the server for nothing.
+        // Settings closed: the audit list asks the server for nothing.
         s.tick_computer_audit(100.0);
-        assert!(rx.try_recv().is_err(), "a closed panel never polls");
+        assert!(rx.try_recv().is_err(), "a closed Settings screen never polls");
 
-        // The İş tab (index 1) is not the Bot tab: decisions are listed
-        // only where the Bilgisayar section lives.
+        // The right panel's Bot tab no longer carries the Bilgisayar
+        // section, so it does not keep the audit poll alive either.
+        s.tab = RailTab::Chat;
         s.right_panel_open = true;
-        s.right_panel_tab = 1;
-        s.tick_computer_audit(100.0);
-        assert!(rx.try_recv().is_err(), "only the Bot tab lists decisions");
-
-        // Bot tab: one request, carrying the panel's reading budget.
         s.right_panel_tab = 0;
         s.tick_computer_audit(100.0);
-        match rx.try_recv().expect("the open Bot tab loads the list") {
+        assert!(
+            rx.try_recv().is_err(),
+            "the right panel's Bot tab no longer lists decisions"
+        );
+
+        // Another Settings pane: still nothing.
+        s.tab = RailTab::Settings;
+        s.settings_section = SettingsSection::Bot;
+        s.tick_computer_audit(100.0);
+        assert!(rx.try_recv().is_err(), "only the Bilgisayar pane polls");
+
+        // Bilgisayar pane: one request, carrying the list's reading budget.
+        s.settings_section = SettingsSection::Computer;
+        s.tick_computer_audit(100.0);
+        match rx.try_recv().expect("the open Bilgisayar pane loads the list") {
             UiCommand::LoadComputerAudit { bot_id, limit } => {
                 assert_eq!(bot_id, "bot-1");
                 assert_eq!(limit, COMPUTER_AUDIT_LIMIT);

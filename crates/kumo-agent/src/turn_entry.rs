@@ -5,7 +5,7 @@ use super::control::{apply_route_overlay, route_is_stale};
 use super::support::estimate_tokens;
 use super::{ActiveTurnGuard, AgentError, AgentLoop, AgentResult, CancelToken, TurnContext};
 use kumo_proto::{BotProfile, EventKind, MessageRole, SendMessageResponse};
-use kumo_store::{NewMessage, StoreError};
+use kumo_store::{NewCheckpoint, NewMessage, StoreError};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
@@ -282,6 +282,16 @@ impl AgentLoop {
         }
 
         let turn_id = format!("turn_{}", Uuid::new_v4().simple());
+        // Every turn gets a checkpoint row right after its user message exists;
+        // the workspace snapshot is captured lazily before the first mutating tool.
+        self.inner
+            .db
+            .create_checkpoint(NewCheckpoint {
+                id: turn_id.clone(),
+                bot_id: bot_id.to_string(),
+                user_message_id: user_msg.id.clone(),
+            })
+            .await?;
         let cancel = CancelToken::default();
         if let Ok(mut guard) = self.inner.active_cancels.lock() {
             if let Some((_, prev)) =

@@ -2,8 +2,8 @@
 //! §4/§5/§7): the connection block and — only when a session snapshot
 //! exists — the session, driver, control and frame rows. The stored
 //! settings (mod / permission level / browser profile) are NOT echoed
-//! here: they are editable in the Bot tab and their summary rides on
-//! that expander's header. The frame area is absent, not empty, without a live
+//! here: they are editable in Ayarlar > Bilgisayar and their summary rides
+//! on that expander's header. The frame area is absent, not empty, without a live
 //! session: no preview placeholder, no live dot. Every visible word
 //! comes from `computer_labels` (the one dictionary); every button
 //! calls a real `state/computer.rs` action. The card is status only:
@@ -48,10 +48,10 @@ pub(crate) fn frame_height_for_panel(panel_w: f32, src_w: u32, src_h: u32) -> f3
     (inner_w * aspect).clamp(96.0, 260.0)
 }
 
-/// One small action button in the card's dense-row language (assistant
-/// prompt rows in right_panel.rs): keyed, labelled for assistive tech,
-/// focus-ringed, at least the dense hit height. Visible text is the
-/// dictionary label; the handler is a plain state method.
+/// One small action button in the card's dense-row language (the panel's
+/// compact rows): keyed, labelled for assistive tech, focus-ringed, at
+/// least the dense hit height. Visible text is the dictionary label; the
+/// handler is a plain state method.
 fn action_button(
     key: &str,
     label: &str,
@@ -167,8 +167,8 @@ pub(crate) fn computer_card(
         .child(kv("Daemon", facts.daemon.to_string(), theme));
     // The profile is still read (its mode gates the driver row and the
     // session-missing note below), but its settings are not echoed as
-    // rows: Mod / İzin seviyesi / Profil live in the Bot tab, with the
-    // security summary on that expander's header.
+    // rows: Mod / İzin seviyesi / Profil live in Ayarlar > Bilgisayar,
+    // with the security summary on that expander's header.
     let profile_mode = profile.map(|p| p.computer.mode);
     // Mode on but no snapshot yet: say so instead of drawing nothing
     // (the error line below stays visible outside the session block).

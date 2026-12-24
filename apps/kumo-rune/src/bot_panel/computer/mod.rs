@@ -1,10 +1,10 @@
-//! "Bilgisayar" section of the bot tab: computer-use mode, flight
-//! (execution), permission level, approval timeout, browser profile,
-//! CAPTCHA policy, the MCP-server allowlist and the audit list
-//! (`ComputerConfig`, committed whole through
-//! `AppState::update_computer_config`). Chips and switches commit
-//! immediately (the provider_config selector pattern); there is no
-//! text field here, so nothing debounces.
+//! "Bilgisayar" section (mounted by Settings > Bilgisayar since the right
+//! panel's Bot tab was slimmed): computer-use mode, flight (execution),
+//! permission level, approval timeout, browser profile, CAPTCHA policy,
+//! the MCP-server allowlist and the audit list (`ComputerConfig`,
+//! committed whole through `AppState::update_computer_config`). Chips and
+//! switches commit immediately (the provider_config selector pattern);
+//! there is no text field here, so nothing debounces.
 //! The section reads the BotEditState draft, not the profile: a server
 //! echo cannot rewind a pending pick. `vm_placement` has no picker yet
 //! (Faz D), so the VM mode shows it as one read-only line instead of
@@ -42,7 +42,7 @@ pub(super) fn note_line(key: &str, body: &str, theme: &UiTheme) -> El {
         .wrap()
 }
 
-pub(super) fn computer_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
+pub(crate) fn computer_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     let cfg = s.computer_config_draft();
     let open = s.bot_edit.computer_open;
     // The mode + permission summary stays on the closed header: the
@@ -110,24 +110,19 @@ pub(super) fn computer_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
 mod testkit {
     //! Shared render + hit-test helpers for the section's test modules:
     //! every child module renders its own block at the top of the window
-    //! (the Bot tab is a long settings column, so a control that sits
-    //! below the scroll viewport cannot be hit-tested).
+    //! (the Bilgisayar section is a long settings column, so a control
+    //! that sits below the scroll viewport cannot be hit-tested).
     use super::*;
 
-    use crate::bot_panel;
     use rune::{Cx, ElementInfo, Runtime};
 
     pub(super) fn theme_for(s: &AppState, cx: &mut Cx<AppState>) -> UiTheme {
         UiTheme::new(s.theme_pref.is_dark(cx.system_dark()))
     }
 
-    pub(super) fn bot_panel_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
-        let theme = theme_for(s, cx);
-        let kit = std::sync::Arc::new(theme.kit());
-        bot_panel::render(s, &kit, &theme)
-    }
-
-    /// The whole Bilgisayar section alone, at the top of the window.
+    /// The whole Bilgisayar section alone, at the top of the window (the
+    /// section lives in Settings > Bilgisayar; the Bot tab no longer
+    /// carries it).
     pub(super) fn computer_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         let theme = theme_for(s, cx);
         let kit = std::sync::Arc::new(theme.kit());
@@ -183,7 +178,7 @@ mod tests {
         let cfg_of = |s: &AppState| s.computer_config_draft();
         let mut s = panel_state();
         s.bot_edit.computer_open = false;
-        let mut rt = Runtime::new(s, bot_panel_view, (1280.0, 800.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(s, computer_view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(1.0 / 60.0);
         let cfg = cfg_of(&rt.state);
         let expected = format!(
@@ -216,6 +211,43 @@ mod tests {
                 )
                 .as_str()
             )
+        );
+    }
+
+    #[test]
+    fn first_expand_opens_the_privacy_sheet_once_per_version() {
+        // The section lives in Settings now, but its first-expand privacy
+        // sheet contract is unchanged: opening the expander while the
+        // current sheet version is unacknowledged opens the sheet; a
+        // second expand afterwards does not reopen it.
+        let mut s = panel_state();
+        s.bot_edit.computer_open = false;
+        let mut rt = Runtime::new(s, computer_view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.privacy_sheet_open, "nothing opens at startup");
+        assert!(rt.state.privacy_ack_pending());
+        let toggle = centre(&find(&rt, "bot-computer-toggle"));
+        click(&mut rt, toggle);
+        assert!(rt.state.bot_edit.computer_open, "the press opens the section");
+        assert!(
+            rt.state.privacy_sheet_open,
+            "first expand shows the privacy sheet"
+        );
+        assert!(
+            !rt.state.privacy_ack_pending(),
+            "opening the sheet records the shown-once ack"
+        );
+
+        rt.state.close_privacy_sheet();
+        rt.state.bot_edit.computer_open = false;
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        let toggle = centre(&find(&rt, "bot-computer-toggle"));
+        click(&mut rt, toggle);
+        assert!(rt.state.bot_edit.computer_open, "the press reopens the section");
+        assert!(
+            !rt.state.privacy_sheet_open,
+            "the sheet is shown once per version, not on every expand"
         );
     }
 }

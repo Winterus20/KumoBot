@@ -88,6 +88,15 @@ pub static REFRESH: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M13.5 4V7H10.5M12.3 9.5A4.5 4.5 0 1 1 11.2 4.8L13.5 7" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>"#,
 };
+/// `rewind` — counter-clockwise arrow around a clock hand ("Buraya geri
+/// dön"). Authored locally (16 grid, same stroke language as
+/// `refresh-cw`): feather rotate-ccw geometry scaled into the 2.5..12.5
+/// drawing box with a short clock hand at the centre.
+pub static REWIND: Icon = Icon {
+    name: "rewind",
+    view: 16.0,
+    body: r#"<path d="M3.76 9.5A4.5 4.5 0 1 0 4.82 4.82L2.5 7M2.5 4V7H5.5M8 5.5V8L9.9 9.3" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>"#,
+};
 /// `arrow-up` — composer send. Authored locally (16 grid, same stroke
 /// language as `plus`).
 pub static ARROW_UP: Icon = Icon {

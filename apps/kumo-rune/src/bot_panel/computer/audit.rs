@@ -202,9 +202,10 @@ mod tests {
     use crate::state::{ClientEvent, UiCommand};
     use rune::{Cx, Env, Runtime};
 
-    /// The audit block alone at the top of the window: the Bot tab is a long
-    /// settings column, so an interaction test renders its own block instead
-    /// of hit-testing a control that sits below the scroll viewport.
+    /// The audit block alone at the top of the window: the Bilgisayar
+    /// section is a long settings column, so an interaction test renders
+    /// its own block instead of hit-testing a control that sits below the
+    /// scroll viewport.
     fn audit_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         let theme = theme_for(s, cx);
         let kit = std::sync::Arc::new(theme.kit());
@@ -244,7 +245,7 @@ mod tests {
             audit_entry("aud_2", "auto_allow", "open_mode", None),
         ];
         s.computer_audit_bot = Some("bot-1".to_string());
-        let mut rt = Runtime::new(s, bot_panel_view, (1280.0, 800.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(s, computer_view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(1.0 / 60.0);
 
         assert!(has_key(&rt, "bot-computer-audit"), "the list block renders");
@@ -293,7 +294,7 @@ mod tests {
         let mut s = panel_state();
         s.bot_edit.computer_open = true;
         s.computer_audit_loading = true;
-        let mut rt = Runtime::new(s, bot_panel_view, (1280.0, 800.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(s, computer_view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(1.0 / 60.0);
         assert!(has_key(&rt, "bot-computer-audit-loading"));
         assert!(!has_key(&rt, "bot-computer-audit-empty"));
@@ -301,7 +302,7 @@ mod tests {
         // Empty: the honest line points at what fills it.
         let mut s = panel_state();
         s.bot_edit.computer_open = true;
-        let mut rt = Runtime::new(s, bot_panel_view, (1280.0, 800.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(s, computer_view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(1.0 / 60.0);
         assert!(has_key(&rt, "bot-computer-audit-empty"));
         assert_eq!(
@@ -315,7 +316,7 @@ mod tests {
         s.computer_audit = vec![audit_entry("aud_1", "auto_allow", "open_mode", None)];
         s.computer_audit_bot = Some("bot-1".to_string());
         s.computer_audit_error = Some("liste alınamadı".to_string());
-        let mut rt = Runtime::new(s, bot_panel_view, (1280.0, 800.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(s, computer_view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(1.0 / 60.0);
         assert!(has_key(&rt, "bot-computer-audit-error"));
         assert!(has_key(&rt, "bot-computer-audit-0"), "the old rows stay");

@@ -118,7 +118,20 @@ impl AppState {
             ClientEvent::UploadFinished { local_id, result } => {
                 self.apply_upload_finished(&local_id, result);
             }
-            ClientEvent::TurnStarted { bot_id, turn_id } => {
+            ClientEvent::TurnStarted {
+                bot_id,
+                turn_id,
+                user_message_id,
+            } => {
+                // The optimistic send row is minted client-side as `local-N`
+                // until the daemon answers; TurnStarted carries the persisted
+                // `user_message_id`, so rename that row before binding busy:
+                // the rewind button (hidden on `local-` ids) appears and any
+                // request names the real message. Failed rows keep their
+                // `local-N` id: SendFailed never renames.
+                if !user_message_id.is_empty() {
+                    self.adopt_turn_user_message(&bot_id, &user_message_id);
+                }
                 self.stamp_busy_since_for_turn(&bot_id, &turn_id);
                 self.busy_bot = Some(bot_id);
                 self.busy_turn = Some(turn_id);
@@ -615,6 +628,30 @@ impl AppState {
                     }
                 }
             }
+            // A finished rewind: success closes the dialog, puts the prompt
+            // back into the composer and queues the history reload; failure
+            // keeps the dialog open with the error line. The composer focus
+            // hand-off rides `focus_composer_pending`: event application has
+            // no Tx, so the root view's on_mount node asks the runtime
+            // (`tx.focus_when_shown("composer-input", false)`).
+            ClientEvent::RewindFinished {
+                bot_id,
+                message_id,
+                mode,
+                result,
+            } => {
+                self.apply_rewind_finished(&bot_id, &message_id, mode, result);
+            }
+            // Dry-run preview for the open rewind dialog: stored only when
+            // the answer matches the dialog's bot + message; a stale answer
+            // (dismissed or retargeted dialog) is dropped.
+            ClientEvent::RewindPreviewReady {
+                bot_id,
+                message_id,
+                result,
+            } => {
+                self.apply_rewind_preview_ready(&bot_id, &message_id, result);
+            }
             ClientEvent::PluginsLoaded(list) => {
                 self.plugins = list;
                 self.plugins_loading = false;
@@ -995,6 +1032,39 @@ impl AppState {
         // A delivered envelope proves the transport: return to Live
         // here instead of waiting for a WsStatus transition.
         self.note_transport_success();
+    }
+
+    /// Renames the optimistic user row of a just-started turn (`local-N`)
+    /// to the server's `user_message_id`. Only the newest local user row of
+    /// that bot without a send error is adopted: a failed send stays
+    /// `local-N` (retried rows clear their error first, so a retried send
+    /// that succeeds is adopted too), and a server id that already names a
+    /// row is never duplicated (timeline keys are `msg:{id}`). Id-keyed UI
+    /// state that pointed at the local id follows the rename.
+    fn adopt_turn_user_message(&mut self, bot_id: &str, server_id: &str) {
+        if self.messages.iter().any(|m| m.id == server_id) {
+            return;
+        }
+        let Some(idx) = self.messages.iter().rposition(|m| {
+            m.bot_id == bot_id
+                && m.role == MessageRole::User
+                && m.id.starts_with("local-")
+                && m.send_error.is_none()
+        }) else {
+            return;
+        };
+        let local_id = std::mem::replace(&mut self.messages[idx].id, server_id.to_string());
+        if self.copied_msg.as_deref() == Some(local_id.as_str()) {
+            self.copied_msg = Some(server_id.to_string());
+        }
+        for failed in &mut self.failed_sends {
+            if failed.message_id.as_deref() == Some(local_id.as_str()) {
+                failed.message_id = Some(server_id.to_string());
+            }
+        }
+        if self.selected_bot.as_deref() == Some(bot_id) {
+            self.rebuild_timeline();
+        }
     }
 
     /// A successful envelope or snapshot landed: the connection is

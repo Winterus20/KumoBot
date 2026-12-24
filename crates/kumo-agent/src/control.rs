@@ -45,6 +45,8 @@ impl AgentLoop {
                 event_tx,
                 workspace_root: workspace_root.into(),
                 config,
+                checkpoint_root: RwLock::new(None),
+                checkpoint_snapshot_lock: tokio::sync::Mutex::new(()),
                 external_tools: RwLock::new(None),
                 computer_control: RwLock::new(None),
                 computer_lifecycle: RwLock::new(None),

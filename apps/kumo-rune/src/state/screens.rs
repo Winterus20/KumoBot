@@ -101,16 +101,23 @@ impl AppState {
     /// Select a Settings pane. The İzinler pane lists the selected bot's
     /// durable grants, so entering it (and only it) fires the fetch; an
     /// already-loaded list for the same bot is not refetched. Entering
-    /// Sağlayıcılar likewise kicks the one-shot catalog load (the same
-    /// ensure the Providers tab used), so an offline first opening
-    /// queues `LoadProviders` instead of sitting on the loading pane.
+    /// Sağlayıcılar or Bot likewise kicks the one-shot catalog load (the
+    /// Bot pane mounts the provider picker, whose catalogue rows come
+    /// from the same list), so an offline first opening queues
+    /// `LoadProviders` instead of sitting on the loading pane. Entering
+    /// Bilgisayar asks for the selected bot's audit list (the list lives
+    /// in that pane's Bilgisayar section; the tick keeps it fresh while
+    /// the pane is open).
     pub fn open_settings_section(&mut self, section: SettingsSection) {
         self.settings_section = section;
         if section == SettingsSection::Permissions {
             self.request_tool_policies_load(false);
         }
-        if section == SettingsSection::Providers {
+        if section == SettingsSection::Providers || section == SettingsSection::Bot {
             self.ensure_providers_loaded();
+        }
+        if section == SettingsSection::Computer {
+            self.request_computer_audit_load(false);
         }
     }
 
