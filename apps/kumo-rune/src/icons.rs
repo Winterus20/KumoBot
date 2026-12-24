@@ -62,6 +62,13 @@ pub static PLUS: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M8 2.5V8M8 8V13.5M8 8H2.5M8 8H13.5" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>"#,
 };
+/// `close` — dialog/panel dismiss cross. Authored locally (16 grid, same
+/// round-cap stroke language as `plus`).
+pub static CLOSE: Icon = Icon {
+    name: "close",
+    view: 16.0,
+    body: r#"<path d="M4 4L12 12M12 4L4 12" stroke-linecap="round" stroke="currentColor"/>"#,
+};
 /// `waveform` — dictation.
 pub static WAVEFORM: Icon = Icon {
     name: "waveform",

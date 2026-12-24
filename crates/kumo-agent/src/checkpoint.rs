@@ -10,7 +10,7 @@
 use super::{AgentError, AgentLoop, AgentResult, TurnContext};
 use kumo_proto::{MessageDto, MessageRole, RewindMode};
 use kumo_store::{CheckpointRecord, RewindMessagesResult, StoreError};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
@@ -863,6 +863,11 @@ fn restore_workspace_tree(
         .iter()
         .map(|file| file.rel.as_str())
         .collect();
+    let current_files: HashMap<&str, &PathBuf> = current
+        .files
+        .iter()
+        .map(|file| (file.rel.as_str(), &file.abs))
+        .collect();
 
     let mut deleted_files = 0u32;
     for file in &current.files {
@@ -882,6 +887,14 @@ fn restore_workspace_tree(
     }
     let mut restored_files = 0u32;
     for file in &snapshot.files {
+        // Only files that actually differ from the snapshot are rewritten and
+        // counted: the count then matches the preview's "Geri getirilecek
+        // dosyalar" list instead of counting untouched copies.
+        if let Some(current_abs) = current_files.get(file.rel.as_str()) {
+            if !files_differ(&file.abs, current_abs)? {
+                continue;
+            }
+        }
         let dst = workspace_root.join(&file.rel);
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
@@ -925,7 +938,7 @@ fn diff_workspace_tree(
     for file in &snapshot.files {
         let restored = match current_files.get(file.rel.as_str()) {
             None => true,
-            Some(current_path) => files_differ(&file.abs, *current_path)?,
+            Some(current_path) => files_differ(&file.abs, current_path)?,
         };
         if restored {
             restored_files.push(file.rel.clone());
@@ -1272,7 +1285,7 @@ mod tests {
             .await
             .expect("attachment");
         env.db
-            .bind_attachments(&[attachment.id.clone()], &env.bot_id, &msg2.id)
+            .bind_attachments(std::slice::from_ref(&attachment.id), &env.bot_id, &msg2.id)
             .await
             .expect("bind attachment");
         let attachment_path = env.workspace.join(rel_path);
@@ -1468,7 +1481,8 @@ mod tests {
         assert!(outcome.warning.is_none(), "warning: {:?}", outcome.warning);
         assert_eq!(outcome.prompt, "go");
         assert_eq!(outcome.removed_messages, 1);
-        assert_eq!(outcome.restored_files, 2);
+        // Only notes.txt changed; src/lib.rs already matches the snapshot.
+        assert_eq!(outcome.restored_files, 1);
         assert_eq!(outcome.deleted_files, 1);
         assert_eq!(
             fs::read_to_string(env.workspace.join("notes.txt")).expect("notes"),
