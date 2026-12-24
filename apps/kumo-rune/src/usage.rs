@@ -52,7 +52,7 @@ pub fn render(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme) -> El {
                 .border_sides([0.0, 0.0, 1.0, 0.0], with_alpha(theme.danger, 0.28))
                 .center_y()
                 .child(
-                    text("Çevrimdışı: gösterilen veriler son başarılı yenilemeden kalma.")
+                    text("Son yenilemeden kalan veriler.")
                         .font(ts::LABEL)
                         .color(theme.text)
                         .wrap(),
@@ -89,13 +89,7 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .gap(4.0)
-                .child(text("Kullanım").font(ts::DOC).color(theme.text))
-                .child(
-                    text("Kota pencereleri ve telemetri özeti. Kota yüzdeleri paraya çevrilmez; bilinmeyen yüzde 0 gibi gösterilmez.")
-                        .font(ts::LABEL)
-                        .color(theme.text_secondary)
-                        .wrap(),
-                ),
+                .child(text("Kullanım").font(ts::DOC).color(theme.text)),
         )
         .child(
             Button::new(label)
@@ -175,18 +169,21 @@ fn centered(key: &str, theme: &UiTheme, inner: El) -> El {
         .fill(theme.surface)
 }
 
-fn panel_texts(theme: &UiTheme, title: &str, title_color: rune::Color, body: &str) -> El {
-    col()
+fn panel_texts(theme: &UiTheme, title: &str, title_color: rune::Color, body: Option<&str>) -> El {
+    let mut out = col()
         .w_full()
         .gap(10.0)
         .center()
-        .child(text(title.to_string()).font(ts::TITLE).color(title_color))
-        .child(
+        .child(text(title).font(ts::TITLE).color(title_color));
+    if let Some(body) = body.filter(|b| !b.is_empty()) {
+        out = out.child(
             text(body.to_string())
                 .font(ts::BODY)
                 .color(theme.text_secondary)
                 .wrap(),
-        )
+        );
+    }
+    out
 }
 
 fn loading_panel(kit: &Kit, theme: &UiTheme) -> El {
@@ -198,14 +195,9 @@ fn loading_panel(kit: &Kit, theme: &UiTheme) -> El {
             .center()
             .child(Spinner::new().color(theme.accent).build(kit))
             .child(
-                text("Kullanım verisi yükleniyor…")
+                text("Yükleniyor…")
                     .font(ts::LABEL)
                     .color(theme.text_secondary),
-            )
-            .child(
-                text("Kota pencereleri ve telemetri özeti getiriliyor.")
-                    .font(ts::CAPTION)
-                    .color(theme.text_faint),
             ),
     )
 }
@@ -221,7 +213,7 @@ fn error_panel(err: &str, kit: &Kit, theme: &UiTheme) -> El {
                 theme,
                 "Kullanım verisi yüklenemedi",
                 theme.danger,
-                err,
+                Some(err),
             ))
             .child(
                 Button::new("Tekrar dene")
@@ -239,12 +231,7 @@ fn offline_panel(kit: &Kit, theme: &UiTheme) -> El {
         col()
             .gap(10.0)
             .center()
-            .child(panel_texts(
-                theme,
-                "Çevrimdışı",
-                theme.danger,
-                "Bağlantı kapalıyken kullanım verisi çekilemez. Bağlantı dönünce Yenile düğmesini kullanın.",
-            ))
+            .child(panel_texts(theme, "Çevrimdışı", theme.danger, None))
             .child(
                 row()
                     .gap(8.0)
@@ -275,12 +262,7 @@ fn not_loaded_panel(kit: &Kit, theme: &UiTheme) -> El {
         col()
             .gap(10.0)
             .center()
-            .child(panel_texts(
-                theme,
-                "Henüz yüklenmedi",
-                theme.text,
-                "Kullanım verisi açılışta otomatik çekilir. Hâlâ boşsa Yenile düğmesini kullanın.",
-            ))
+            .child(panel_texts(theme, "Henüz yüklenmedi", theme.text, None))
             .child(
                 Button::new("Yenile")
                     .variant(ButtonVariant::Submit)
@@ -297,12 +279,7 @@ fn empty_panel(kit: &Kit, theme: &UiTheme) -> El {
         col()
             .gap(10.0)
             .center()
-            .child(panel_texts(
-                theme,
-                "Henüz telemetri kaydı yok",
-                theme.text,
-                "Botlar kullanıldıkça token, maliyet ve kota gözlemleri burada belirir. Yenile düğmesi kumod'dan güncel özeti çeker.",
-            ))
+            .child(panel_texts(theme, "Henüz telemetri kaydı yok", theme.text, None))
             .child(
                 Button::new("Yenile")
                     .variant(ButtonVariant::Ghost)
@@ -330,7 +307,7 @@ fn stale_banner(err: &str, theme: &UiTheme) -> El {
                 .springs(mot::pair(mot::settle())),
         )
         .child(
-            text(format!("Son yenileme başarısız oldu: {}", err))
+            text(format!("Yenileme başarısız: {}", err))
                 .font(ts::LABEL)
                 .color(theme.text)
                 .wrap(),
@@ -399,7 +376,7 @@ fn summary_section(t: &TelemetrySummary, theme: &UiTheme) -> El {
             notes = notes.child(note(
                 theme,
                 &format!(
-                    "{} kayıtta doğrulanmış fiyat yok; toplam maliyet alt sınırdır.",
+                    "{} kayıtta fiyat yok; toplam alt sınır.",
                     fmt_int(t.cost_unknown_records)
                 ),
             ));
@@ -408,7 +385,7 @@ fn summary_section(t: &TelemetrySummary, theme: &UiTheme) -> El {
             notes = notes.child(note(
                 theme,
                 &format!(
-                    "{} kayıt yerel tahmindir; sağlayıcı bildirimi değildir.",
+                    "{} kayıt yerel tahmin; sağlayıcı bildirimi değil.",
                     fmt_int(t.estimated_usage_records)
                 ),
             ));

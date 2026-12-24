@@ -71,7 +71,8 @@ Toplam 112 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En 
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 227 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 228 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-24** — [Arayüz metni sadeleştirmesi — "AI slop" temizliği (2026-12-24)](log/2026-12-24-arayuz-metin-sadelestirmesi.md)
 - **2026-12-24** — [2026-12-24 — Kopyalama, iki kapsamlı rewind (+ önizleme) ve sağ panel sadeleştirmesi](log/2026-12-24-copy-rewind-sag-panel.md)
 - **2026-12-24** — [2026-12-24 — Uygulama Kapanınca Backend de Kapansın (Kısayol Kapsamı)](log/2026-12-24-uygulama-kapaninca-kumod-dursun.md)
 - **2026-12-24** — [2026-12-24 — Masaüstü Tek Tık Kısayolu (kumod + kumo-rune)](log/2026-12-24-masaustu-tek-tik-kisayolu.md)
@@ -86,7 +87,6 @@ Toplam 227 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-14** — [Kilo CLI güncelleme düzeltmesi (2026-12-14)](log/2026-12-14-kilo-cli-guncelleme-duzeltme.md)
 - **2026-12-14** — [2026-12-14 — Konuşma temizleme: harici (ACP) oturumu da sıfırlanıyor](log/2026-12-14-konusma-silme-acp-oturum.md)
 - **2026-12-14** — [2026-12-14 — Ayarlar > Sağlayıcılar Gömme (sağ bölmede açılış)](log/2026-12-14-ayarlar-saglayici-gomme.md)
-- **2026-12-14** — [2026-12-14 — Sağ panel sadeleştirme (Bot/İş)](log/2026-12-14-sag-panel-sadelestirme.md)
 <!-- END GENERATED:log -->
 
 ---

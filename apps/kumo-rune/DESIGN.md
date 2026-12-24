@@ -36,6 +36,12 @@ Not: design/tokens.md Faz 1 önerisidir. Dalga 1 sonrası güncel sayısal kayna
   üzerinde, geçici yüzeyler (menü, palet) yükseltilmiş dolgu ve gölgeyle.
 - Referans ürünlerden desen dili alınır; kod, varlık ve marka kopyalanmaz.
 
+### Metin
+
+- Ekranda okunan her metnin kuralı [COPY.md](COPY.md) dosyasındadır: kontrol yalnız adını
+  taşır, aynı bilgi iki kez yazılmaz, arayüz kendini anlatmaz. Bu bölümün "az sayıda metin
+  öğesi" ilkesi orada kelime kelime uygulanır.
+
 ## 2. Malzeme bölgeleri
 
 Malzeme üç bölgede kullanılır, her yerde değil:

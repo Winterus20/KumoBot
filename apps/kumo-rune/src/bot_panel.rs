@@ -234,23 +234,26 @@ fn switch_row(
     on_toggle: impl Fn(&mut AppState) + 'static,
 ) -> El {
     let SwitchRowState { checked, disabled } = state;
+    // An empty description draws no second line: a control that needs no
+    // sentence carries none (COPY R1).
+    let mut label_col = col()
+        .grow(1.0)
+        .gap(2.0)
+        .child(text(label.to_string()).font(ts::LABEL).color(theme.text));
+    if !desc.is_empty() {
+        label_col = label_col.child(
+            text(desc.to_string())
+                .font(ts::LABEL)
+                .color(theme.text_secondary)
+                .wrap(),
+        );
+    }
     row()
         .key(key.to_string())
         .w_full()
         .gap(12.0)
         .center_y()
-        .child(
-            col()
-                .grow(1.0)
-                .gap(2.0)
-                .child(text(label.to_string()).font(ts::LABEL).color(theme.text))
-                .child(
-                    text(desc.to_string())
-                        .font(ts::LABEL)
-                        .color(theme.text_secondary)
-                        .wrap(),
-                ),
-        )
+        .child(label_col)
         .child(
             Switch::new(checked)
                 .label(label.to_string())
@@ -391,7 +394,7 @@ fn profile_section(
         .w_full()
         .gap(14.0)
         .child(section_header("Profil", None, theme))
-        .child(text_field(s, kit, theme, bot_id, "name", "Ad", "Bot adı"));
+        .child(text_field(s, kit, theme, bot_id, "name", "Ad", ""));
 
     // Role segment (BotRole is the roster role, distinct from is_primary).
     let mut role_row = row().key("bot-role-row").w_full().gap(6.0);
@@ -421,16 +424,13 @@ fn profile_section(
     }
 
     // Primary switch: locked on the primary bot itself; turning it on
-    // routes through bot_edit_commit("primary") -> SetPrimaryBot.
+    // routes through bot_edit_commit("primary") -> SetPrimaryBot. The
+    // switch's own name is enough: the locked state says why by itself.
     let is_primary = profile.is_primary;
     out = out.child(switch_row(
         "bot-primary",
         "Birincil bot",
-        if is_primary {
-            "Bu bot birincil; anahtar kilitli."
-        } else {
-            "Bu botu birincil yapar."
-        },
+        "",
         SwitchRowState {
             checked: is_primary,
             disabled: is_primary,

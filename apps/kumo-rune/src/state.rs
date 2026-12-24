@@ -60,6 +60,7 @@ mod tick;
 mod types;
 
 pub use header::{PickerRow, PickerStateKind};
+#[cfg(test)]
 pub use computer::COMPUTER_AUDIT_LIMIT;
 pub use helpers::{
     avatar_done_pulse, day_label, fold_tr, human_model_label, human_model_name,
@@ -248,7 +249,7 @@ pub struct AppState {
     /// Open "Buraya geri dön" confirmation dialog for one user message
     /// (state/rewind.rs); None when closed.
     pub rewind_dialog: Option<RewindDialog>,
-    /// Outcome line of the last successful rewind ("Geri dönüldü: …"),
+    /// Outcome line of the last successful rewind ("{n} mesaj silindi."),
     /// shown as a dismissible strip at the top of the chat column.
     pub rewind_notice: Option<String>,
     /// Id of the message whose copy button last ran: its action row swaps
@@ -508,7 +509,7 @@ pub struct AppState {
     pub tool_policies_loading: bool,
     pub tool_policies_error: Option<String>,
     /// Transient success/info line of the last revoke ("İzin geri alındı."
-    /// / "İzin zaten kaldırılmıştı.").
+    /// / "İzin zaten kaldırılmış.").
     pub tool_policies_note: Option<String>,
     /// Row key of the revoke request in flight (single-flight like the
     /// vault delete confirm so double presses cannot duplicate the call).

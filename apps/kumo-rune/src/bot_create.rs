@@ -95,7 +95,6 @@ fn prompt_area(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .rows(4)
         .auto_grow(4, 10)
         .label("Sistem promptu")
-        .placeholder("Bu bot için sistem promptu…")
         .return_inserts_newline(true)
         .invalid(s.bot_create.field_errors.contains_key(field))
         .on_change(move |st: &mut AppState, _tx: &mut rune::Tx| {
@@ -167,16 +166,7 @@ pub fn view(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .child(
             col()
                 .gap(4.0)
-                .child(text("Yeni bot").font(ts::DOC).color(theme.text))
-                .child(
-                    text(
-                        "Bir isim verin, sağlayıcı ve model seçin. API anahtarını \
-                         botu oluşturduktan sonra Ayarlar > Sağlayıcılar bölümünden ekleyebilirsiniz.",
-                    )
-                    .font(ts::LABEL)
-                    .color(theme.text_secondary)
-                    .wrap(),
-                ),
+                .child(text("Yeni bot").font(ts::DOC).color(theme.text)),
         )
         .child(text_field(
             s,

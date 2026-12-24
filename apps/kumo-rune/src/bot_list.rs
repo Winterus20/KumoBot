@@ -215,9 +215,7 @@ fn clear_confirm(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .shadow(0.0, 16.0, theme.shadow_color())
         .child(text("Konuşmayı temizle").font(ts::TITLE).color(theme.text))
         .child(
-            text(format!(
-                "{name} konuşması arşivlenecek; botun hafızası korunur. Emin misiniz?"
-            ))
+            text(format!("{name} konuşması arşivlenecek."))
                 .font(ts::LABEL)
                 .color(theme.text_secondary)
                 .wrap(),

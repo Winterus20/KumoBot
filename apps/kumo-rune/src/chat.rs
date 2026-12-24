@@ -763,7 +763,7 @@ fn picker_row_el(
         }
         PickerRow::Overflow { key, hidden } => {
             row().key(key.clone()).w_full().h(28.0).center_y().child(
-                text(format!("+{hidden} daha — aramayı daralt"))
+                text(format!("+{hidden} daha"))
                     .font(ts::CAPTION)
                     .color(theme.text_secondary),
             )
@@ -1304,8 +1304,8 @@ pub fn model_menu_overlay(
             |st: &mut AppState| st.refresh_providers(),
         )
     } else if !s.header_effective_model_query().trim().is_empty() && total_models == 0 {
-        // A query that matches nothing is a filter story, not a setup one: it
-        // says what was searched and offers the way back to the rows.
+        // A query that matches nothing is a filter story, not a setup one: the
+        // heading names the state and the button offers the way back to the rows.
         col()
             .key("header-model-empty")
             .w_full()
@@ -1315,15 +1315,6 @@ pub fn model_menu_overlay(
             .gap(8.0)
             .child(icon(&icons::MAGNIFYING_GLASS, 20.0).color(theme.text_secondary))
             .child(text("Eşleşen model yok").font(ts::TITLE).color(theme.text))
-            .child(
-                text(format!(
-                    "«{}» aramasıyla eşleşen model yok.",
-                    s.header_effective_model_query().trim()
-                ))
-                .font(ts::CAPTION)
-                .color(theme.text_secondary)
-                .wrap(),
-            )
             .child(
                 Button::new("Aramayı temizle")
                     .variant(ButtonVariant::Outline)
@@ -1673,17 +1664,7 @@ pub fn model_menu_overlay(
             .child(model_menu_kbd_hint(theme, "Alt+P", "sabitle"))
             .child(model_menu_kbd_hint(theme, "↵", "seç"))
             .child(model_menu_kbd_hint(theme, "esc", "kapat"))
-            .child(el().grow(1.0))
-            .child(
-                text(if bot_name.is_empty() {
-                    "Seçim bu bot için".to_string()
-                } else {
-                    bot_name.clone()
-                })
-                .font(ts::CAPTION)
-                .color(theme.text_secondary)
-                .truncate(),
-            ),
+            .child(el().grow(1.0)),
     );
 
     // Full-window scrim: a tap outside the card closes (and clears any

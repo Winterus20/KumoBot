@@ -256,7 +256,7 @@ impl AppState {
                     self.panel_error = Some(
                         response
                             .message
-                            .unwrap_or_else(|| "Panel eylemi başarısız oldu.".to_string()),
+                            .unwrap_or_else(|| "Panel eylemi başarısız.".to_string()),
                     );
                 }
             }
@@ -507,7 +507,7 @@ impl AppState {
                 // of being discarded behind the Offline flip. The
                 // next successful envelope/snapshot clears it and
                 // returns the connection to Live (note_transport_success).
-                self.bench_note = Some(format!("Hata: {message} — Yeniden bağlanmayı deneyin."));
+                self.bench_note = Some(format!("Hata: {message} — yeniden bağlan."));
                 // A failed decide call surfaces only as this generic
                 // failure: roll its optimistic card back to Pending
                 // (and the approval mode it flipped) so the decision
@@ -618,7 +618,7 @@ impl AppState {
                         self.tool_policies_note = Some(if removed > 0 {
                             "İzin geri alındı.".to_string()
                         } else {
-                            "İzin zaten kaldırılmıştı.".to_string()
+                            "İzin zaten kaldırılmış.".to_string()
                         });
                         self.tool_policies_error = None;
                     }

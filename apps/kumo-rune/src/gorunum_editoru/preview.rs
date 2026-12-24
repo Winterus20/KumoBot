@@ -545,11 +545,7 @@ pub(super) fn custom_color_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> 
     col()
         .key("appearance-custom")
         .gap(6.0)
-        .child(section_title(
-            theme,
-            "Özel renk",
-            "Boş bırakırsanız ton veya galeri rengi kullanılır; doluysa hepsini ezer (örn. #ff6a1a).",
-        ))
+        .child(section_title(theme, "Özel renk", "Doluysa tonu ezer."))
         .child(
             row()
                 .key("appearance-custom-row")

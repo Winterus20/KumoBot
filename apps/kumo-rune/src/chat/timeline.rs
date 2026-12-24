@@ -148,7 +148,7 @@ fn empty_state(s: &AppState, theme: &UiTheme) -> El {
         // column with no reveal layer.
         inner = inner.child(crate::empty_state::hero(
             &format!("Merhaba, ben {}", p.name),
-            "Bir görev verin…",
+            "Bir görev ver…",
             theme,
             s.avatar_motion_off(),
         ));
@@ -208,7 +208,7 @@ fn turn_presence(s: &AppState, theme: &UiTheme) -> Option<El> {
         .filter(|e| *e >= BUSY_VISIBLE_AFTER_SECS);
     // Offline, the busy triple is stale display only: it is never
     // silently cleared here, but the presence row says the turn
-    // state is unknown and points at Stop (the composer keeps it
+    // state is unknown and points at Durdur (the composer keeps it
     // while busy) instead of claiming the bot is thinking.
     let offline = s.connection == ConnectionStatus::Offline;
     let phase = if offline {
@@ -218,7 +218,7 @@ fn turn_presence(s: &AppState, theme: &UiTheme) -> Option<El> {
     };
     let mut label = format!("Çalışıyor: {phase}");
     if offline {
-        label.push_str(" — durdurmak için Stop düğmesine basın");
+        label.push_str(" — durdurmak için Durdur");
     }
     if let Some(e) = elapsed {
         label.push_str(&format!(" ({})", format_elapsed_secs(e)));
@@ -240,7 +240,7 @@ fn turn_presence(s: &AppState, theme: &UiTheme) -> Option<El> {
         );
     if offline {
         row_el = row_el.child(
-            text("Stop ile durdurabilirsiniz")
+            text("Durdurmak için Durdur")
                 .key("turn-presence-stop-hint")
                 .font(ts::CAPTION)
                 .color(theme.danger),
@@ -314,9 +314,9 @@ fn orphan_send_errors(s: &AppState, theme: &UiTheme, content_w: f32) -> El {
         };
         let preview: String = failed.content.chars().take(60).collect();
         let line = if preview.trim().is_empty() {
-            format!("Gönderilemedi: {err_text} — tekrar göndermeyi deneyin.")
+            format!("Gönderilemedi: {err_text}")
         } else {
-            format!("“{preview}” gönderilemedi: {err_text} — tekrar göndermeyi deneyin.")
+            format!("“{preview}” gönderilemedi: {err_text}")
         };
         out = out.child(
             row()
@@ -722,7 +722,7 @@ fn user_row(
     } else {
         err.clone()
     };
-    let line = format!("Gönderilmedi: {err_text} — tekrar göndermeyi deneyin.");
+    let line = format!("Gönderilemedi: {err_text}");
     let retry_id = m.id.clone();
     col()
         .key(format!("send-failed-{id}", id = m.id))

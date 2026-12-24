@@ -1,11 +1,11 @@
 //! Bilgisayar section > Denetim kaydı: the selected bot's newest durable
 //! computer-action decisions. The list is evidence, so it is honest about
-//! every state it can be in: loading, empty, failed, bounded by
-//! [`COMPUTER_AUDIT_LIMIT`] (and it says when it is bounded). Every field
-//! is the stored one — the list never re-derives a verdict.
+//! every state it can be in: loading, empty, failed and bounded by the
+//! panel's reading budget (the count line carries that bound, once).
+//! Every field is the stored one — the list never re-derives a verdict.
 
 use super::*;
-use crate::{computer_audit, computer_labels, state::COMPUTER_AUDIT_LIMIT};
+use crate::{computer_audit, computer_labels};
 use kumo_client::ComputerAuditEntry;
 
 use crate::theme::with_alpha;
@@ -161,7 +161,7 @@ pub(super) fn audit_block(s: &AppState, kit: &Kit, theme: &UiTheme) -> Vec<El> {
     if s.selected_bot.is_none() {
         out = out.child(note_line(
             "bot-computer-audit-no-bot",
-            "Denetim kaydı bot bazındadır. Önce soldan bir bot seç.",
+            "Önce soldan bir bot seç.",
             theme,
         ));
     } else if s.computer_audit_loading && s.computer_audit.is_empty() {
@@ -177,18 +177,11 @@ pub(super) fn audit_block(s: &AppState, kit: &Kit, theme: &UiTheme) -> Vec<El> {
             theme,
         ));
     } else {
+        // The count line above already says "Son {n} karar": at the budget
+        // that is the whole bounded story, so no second note repeats the
+        // number (COPY R2).
         for (idx, entry) in s.computer_audit.iter().enumerate() {
             out = out.child(audit_row(idx, entry, theme));
-        }
-        if s.computer_audit.len() >= COMPUTER_AUDIT_LIMIT as usize {
-            out = out.child(note_line(
-                "bot-computer-audit-limited",
-                &computer_labels::AUDIT_LIMITED_LINE.replace(
-                    "{count}",
-                    &s.computer_audit.len().to_string(),
-                ),
-                theme,
-            ));
         }
     }
     vec![out]
@@ -199,7 +192,7 @@ mod tests {
     use super::super::testkit::*;
     use super::*;
 
-    use crate::state::{ClientEvent, UiCommand};
+    use crate::state::{ClientEvent, COMPUTER_AUDIT_LIMIT, UiCommand};
     use rune::{Cx, Env, Runtime};
 
     /// The audit block alone at the top of the window: the Bilgisayar
@@ -284,7 +277,7 @@ mod tests {
         );
         assert!(
             !has_key(&rt, "bot-computer-audit-limited"),
-            "two rows are not a truncated list"
+            "the list never draws a second truncation note (the count is the bound)"
         );
     }
 
@@ -345,12 +338,13 @@ mod tests {
         let mut rt = Runtime::new(s, audit_view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(1.0 / 60.0);
         assert!(
-            has_key(&rt, "bot-computer-audit-limited"),
-            "a list at its budget says it was bounded"
+            !has_key(&rt, "bot-computer-audit-limited"),
+            "the count line is the one place the bound is stated; no second note repeats it"
         );
         assert_eq!(
             find(&rt, "bot-computer-audit-count").text.as_deref(),
-            Some(format!("Son {COMPUTER_AUDIT_LIMIT} karar").as_str())
+            Some(format!("Son {COMPUTER_AUDIT_LIMIT} karar").as_str()),
+            "a list at its budget says it was bounded"
         );
 
         // Yenile goes through the one request seam, with the panel's

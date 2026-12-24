@@ -268,7 +268,7 @@ fn plugin_card(s: &AppState, kit: &Kit, theme: &UiTheme, p: &PluginSummary) -> E
     }
     if log_active {
         actions = actions.child(
-            Button::new("Günlük filtresini kaldır")
+            Button::new("Filtreyi kaldır")
                 .variant(ButtonVariant::Ghost)
                 .on_press(move |st: &mut AppState| st.plugin_log_plugin = None)
                 .build(kit),
@@ -443,20 +443,14 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                     .color(theme.text_secondary),
             );
         } else if s.plugins_error.is_none() {
-            // Keyed so the identity of these two rows is the empty list, not
-            // "child #0 / #1": unkeyed siblings re-enter as fresh nodes whenever
-            // the branch above them changes (gate: `plugin-list/#0`, `#1` pop-in).
+            // Keyed so the identity of this row is the empty list, not
+            // "child #0": an unkeyed sibling re-enters as a fresh node whenever
+            // the branch above it changes (gate: `plugin-list/#0`, `#1` pop-in).
             list_col = list_col.child(
                 col()
                     .key("plugin-list-empty")
                     .gap(10.0)
-                    .child(text("Eklenti bulunamadı.").font(ts::BODY).color(theme.text))
-                    .child(
-                        text("Daemon bir eklenti bildirmediyse liste boş kalır; Yenile ile yeniden sorulabilir.")
-                            .font(ts::LABEL)
-                            .color(theme.text_secondary)
-                            .wrap(),
-                    ),
+                    .child(text("Eklenti bulunamadı.").font(ts::BODY).color(theme.text)),
             );
         }
     } else if filtered.is_empty() {

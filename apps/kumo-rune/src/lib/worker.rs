@@ -30,14 +30,14 @@ fn rewind_error_text(err: &kumo_client::ClientError) -> String {
         || lower.contains("turn is running")
         || lower.contains("turn is active")
     {
-        return "Bot şu anda çalışıyor; geri almak için önce yanıtı durdurun.".to_string();
+        return "Bot çalışıyor; önce yanıtı durdur.".to_string();
     }
     if status == Some(404) || lower.contains("not found") {
-        return "Mesaj bulunamadı; sohbeti yenileyip tekrar deneyin.".to_string();
+        return "Mesaj bulunamadı; sohbeti yenileyip dene.".to_string();
     }
     let trimmed = message.trim();
     if trimmed.is_empty() {
-        "Geri alınamadı — tekrar deneyin.".to_string()
+        "Geri alınamadı; tekrar dene.".to_string()
     } else {
         trimmed.to_string()
     }
@@ -588,7 +588,7 @@ pub(crate) async fn client_worker_loop(
                                 .upload_file(&filename, content_type.as_deref(), bytes)
                                 .await
                                 .map_err(|e| e.to_string()),
-                            Err(e) => Err(format!("dosya okunamadı: {e}")),
+                            Err(e) => Err(format!("Dosya okunamadı: {e}")),
                         };
                         let _ = ev_tx.send(ClientEvent::UploadFinished { local_id, result });
                     }
@@ -1204,9 +1204,7 @@ pub(crate) async fn client_worker_loop(
                                 // the key still present.
                                 let _ = ev_tx.send(ClientEvent::ProviderActionFailed {
                                     rail_id: Some(rail_id),
-                                    message: format!(
-                                        "Vault anahtarı silinemedi: '{key_name}' bulunamadı."
-                                    ),
+                                    message: format!("Anahtar bulunamadı: {key_name}."),
                                 });
                                 if let Ok(list) = api.list_providers().await {
                                     let _ =
@@ -1290,7 +1288,7 @@ pub(crate) async fn client_worker_loop(
                         match api.delete_vault_key(&key_name).await {
                             Ok(resp) if !resp.deleted => {
                                 let _ = ev_tx.send(ClientEvent::VaultKeyDeleted(Err(
-                                    format!("'{key_name}' bulunamadı, silinemedi."),
+                                    format!("Anahtar bulunamadı: {key_name}."),
                                 )));
                             }
                             Ok(_) => {
@@ -1503,7 +1501,7 @@ mod tests {
         ));
         assert_eq!(
             rewind_error_text(&busy),
-            "Bot şu anda çalışıyor; geri almak için önce yanıtı durdurun."
+            "Bot çalışıyor; önce yanıtı durdur."
         );
         // TurnActive wording without a status still maps to the same line.
         let turn_active = kumo_client::ClientError::Http(kumo_client::ApiError::new(
@@ -1513,7 +1511,7 @@ mod tests {
         ));
         assert_eq!(
             rewind_error_text(&turn_active),
-            "Bot şu anda çalışıyor; geri almak için önce yanıtı durdurun."
+            "Bot çalışıyor; önce yanıtı durdur."
         );
         let missing = kumo_client::ClientError::Http(kumo_client::ApiError::new(
             404,
@@ -1522,7 +1520,7 @@ mod tests {
         ));
         assert_eq!(
             rewind_error_text(&missing),
-            "Mesaj bulunamadı; sohbeti yenileyip tekrar deneyin."
+            "Mesaj bulunamadı; sohbeti yenileyip dene."
         );
         // Any other daemon message stays verbatim (never swallowed).
         let other = kumo_client::ClientError::Http(kumo_client::ApiError::new(
@@ -1533,7 +1531,7 @@ mod tests {
         assert_eq!(rewind_error_text(&other), "disk full");
         // An empty message falls back to the plain retry line.
         let empty = kumo_client::ClientError::Http(kumo_client::ApiError::new(500, "  ", "{}"));
-        assert_eq!(rewind_error_text(&empty), "Geri alınamadı — tekrar deneyin.");
+        assert_eq!(rewind_error_text(&empty), "Geri alınamadı; tekrar dene.");
     }
 
     #[test]

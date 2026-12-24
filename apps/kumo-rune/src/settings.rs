@@ -71,30 +71,33 @@ fn section_icon_tile(ic: &'static rune::Icon, theme: &UiTheme) -> El {
 }
 
 /// Card header with a leading icon tile (the one header every
-/// section uses since Wave-2A folded the plain header away).
+/// section uses since Wave-2A folded the plain header away). An empty
+/// `desc` is the title-only header (COPY R3: a title names its surface,
+/// it does not list what is inside).
 fn section_header_with_icon(
     ic: &'static rune::Icon,
     title: &str,
     desc: &str,
     theme: &UiTheme,
 ) -> El {
+    let mut head = col()
+        .grow(1.0)
+        .gap(2.0)
+        .child(text(title.to_string()).font(ts::TITLE).color(theme.text));
+    if !desc.is_empty() {
+        head = head.child(
+            text(desc.to_string())
+                .font(ts::LABEL)
+                .color(theme.text_secondary)
+                .wrap(),
+        );
+    }
     row()
         .w_full()
         .gap(10.0)
         .center_y()
         .child(section_icon_tile(ic, theme))
-        .child(
-            col()
-                .grow(1.0)
-                .gap(2.0)
-                .child(text(title.to_string()).font(ts::TITLE).color(theme.text))
-                .child(
-                    text(desc.to_string())
-                        .font(ts::LABEL)
-                        .color(theme.text_secondary)
-                        .wrap(),
-                ),
-        )
+        .child(head)
 }
 
 /// Hairline rule between a card's header block and its body rows.
@@ -157,24 +160,25 @@ fn switch_row(
     theme: &UiTheme,
     on_toggle: fn(&mut AppState),
 ) -> El {
+    let mut text_col = col()
+        .grow(1.0)
+        .gap(2.0)
+        .child(text(label.to_string()).font(ts::LABEL).color(theme.text));
+    if !desc.is_empty() {
+        text_col = text_col.child(
+            text(desc.to_string())
+                .font(ts::LABEL)
+                .color(theme.text_secondary)
+                .wrap(),
+        );
+    }
     row()
         .key(key.to_string())
         .w_full()
         .py(2.0)
         .gap(12.0)
         .center_y()
-        .child(
-            col()
-                .grow(1.0)
-                .gap(2.0)
-                .child(text(label.to_string()).font(ts::LABEL).color(theme.text))
-                .child(
-                    text(desc.to_string())
-                        .font(ts::LABEL)
-                        .color(theme.text_secondary)
-                        .wrap(),
-                ),
-        )
+        .child(text_col)
         .child(
             Switch::new(checked)
                 .label(label.to_string())
@@ -266,7 +270,7 @@ fn appearance_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .child(section_header_with_icon(
             &icons::APPEARANCE,
             "Görünüm",
-            "Tema ve davranış tercihleri bu cihazda saklanır.",
+            "",
             theme,
         ))
         .child(card_divider("settings-appearance-header-divider", theme))
@@ -280,13 +284,7 @@ fn appearance_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                     col()
                         .grow(1.0)
                         .gap(2.0)
-                        .child(text("Tema").font(ts::LABEL).color(theme.text))
-                        .child(
-                            text("Sistem tercihi açık/koyu görünümü izler.")
-                                .font(ts::LABEL)
-                                .color(theme.text_secondary)
-                                .wrap(),
-                        ),
+                        .child(text("Tema").font(ts::LABEL).color(theme.text)),
                 )
                 .child(theme_segment(s, theme)),
         )
@@ -294,7 +292,7 @@ fn appearance_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .child(switch_row(
             "settings-avatar-motion",
             "Avatar hareketi",
-            "Kapalıyken avatarlar her yerde durağan görünür.",
+            "",
             s.avatar_motion_enabled,
             kit,
             theme,
@@ -309,7 +307,7 @@ fn appearance_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .child(switch_row(
                     "settings-pref-thinking",
                     "Düşünme blokları varsayılan açık",
-                    "Yeni düşünme blokları açık başlar; elle kapatılan blok kapalı kalır.",
+                    "",
                     s.rune_prefs.default_open_thinking,
                     kit,
                     theme,
@@ -322,7 +320,7 @@ fn appearance_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .child(switch_row(
                     "settings-pref-approval",
                     "Onay detayı varsayılan açık",
-                    "Yeni onay kartlarının detayı açık başlar.",
+                    "",
                     s.rune_prefs.default_open_approval,
                     kit,
                     theme,
@@ -335,7 +333,7 @@ fn appearance_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .child(switch_row(
                     "settings-pref-avatar-gaze",
                     "Avatar bakış takibi",
-                    "İmleç avatarın üstündeyken bakışı izler; sol panel satırlarında ve önizlemede.",
+                    "",
                     s.rune_prefs.avatar_gaze_enabled,
                     kit,
                     theme,
@@ -348,7 +346,7 @@ fn appearance_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .child(switch_row(
                     "settings-pref-stick-bottom",
                     "Sohbeta yapışık kaydırma (stick-bottom)",
-                    "Yeni iletiler gelince sohbet dibe yapışık kalır; yukarı kaydırınca bırakır.",
+                    "",
                     s.rune_prefs.chat_stick_bottom,
                     kit,
                     theme,
@@ -361,7 +359,7 @@ fn appearance_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .child(switch_row(
                     "settings-pref-send-shortcut",
                     "Gönder: Ctrl+Enter",
-                    "Açıkken Ctrl+Enter gönderir ve Enter satır atlar; kapalıyken Enter gönderir.",
+                    "",
                     s.rune_prefs.send_shortcut_ctrl_enter,
                     kit,
                     theme,
@@ -443,7 +441,7 @@ fn daemon_section(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El 
         .child(section_header_with_icon(
             &icons::SERVER,
             "Daemon bağlantısı",
-            "Base URL, sağlık durumu ve event cursor konumu.",
+            "",
             theme,
         ))
         .child(card_divider("settings-daemon-header-divider", theme))
@@ -647,7 +645,7 @@ fn shortcuts_section(s: &AppState, theme: &UiTheme) -> El {
         .child(section_header_with_icon(
             &icons::BULLET_LIST,
             "Klavye kısayolları",
-            "Komut paletinde de listelenen kısayollar. Kısayollar sabittir; yeniden bağlama yoktur.",
+            "",
             theme,
         ))
         .child(card_divider("settings-shortcuts-divider", theme))
@@ -898,6 +896,22 @@ fn settings_search_block(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         }
         for (idx, (section, label)) in hits.iter().enumerate() {
             let section = *section;
+            // R2: a section-title hit already names the section, so the
+            // trailing caption would repeat the row's own label.
+            let mut hit_row = row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(col().grow(1.0).child(
+                    text(label.to_string()).font(ts::LABEL).color(theme.text),
+                ));
+            if *label != section.label() {
+                hit_row = hit_row.child(
+                    text(section.label())
+                        .font(ts::CAPTION)
+                        .color(theme.text_faint),
+                );
+            }
             results =
                 results.child(
                     el().key(format!("settings-search-hit-{idx}"))
@@ -919,20 +933,7 @@ fn settings_search_block(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                             st.settings_search_edit = Default::default();
                             st.settings_search_query.clear();
                         })
-                        .child(
-                            row()
-                                .w_full()
-                                .gap(10.0)
-                                .center_y()
-                                .child(col().grow(1.0).child(
-                                    text(label.to_string()).font(ts::LABEL).color(theme.text),
-                                ))
-                                .child(
-                                    text(section.label())
-                                        .font(ts::CAPTION)
-                                        .color(theme.text_faint),
-                                ),
-                        ),
+                        .child(hit_row),
                 );
         }
         out = out.child(results);
@@ -997,13 +998,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El {
             col()
                 .grow(1.0)
                 .gap(2.0)
-                .child(text("Ayarlar").font(ts::DOC).color(theme.text))
-                .child(
-                    text("Görünüm, kısayollar, sağlayıcılar, bot, bilgisayar, bağlantı, MCP, vault, izinler ve arşiv.")
-                        .font(ts::LABEL)
-                        .color(theme.text_secondary)
-                        .wrap(),
-                ),
+                .child(text("Ayarlar").font(ts::DOC).color(theme.text)),
         );
     if narrow {
         // Narrow drawer toggle (DESIGN §6): the section list opens

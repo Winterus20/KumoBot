@@ -16,7 +16,7 @@ pub(super) fn system_prompt_section(s: &AppState, kit: &Kit, theme: &UiTheme, bo
         .rows(4)
         .auto_grow(4, 10)
         .label("Sistem promptu")
-        .placeholder("Sistem promptu…")
+        .placeholder("")
         .return_inserts_newline(true)
         .invalid(s.bot_edit.field_errors.contains_key(field))
         .on_change(move |st: &mut AppState, _tx: &mut rune::Tx| {
@@ -41,8 +41,10 @@ pub(super) fn system_prompt_section(s: &AppState, kit: &Kit, theme: &UiTheme, bo
     out
 }
 
-/// Header summary of the closed Eklentiler expander: how many of the
-/// loaded plugins this bot has on, or "yok" while the list is empty.
+/// Header summary of the **closed** Eklentiler expander: how many of the
+/// loaded plugins this bot has on, or "yok" while the list is empty. While
+/// the expander is open the body states that fact once, so the header
+/// drops its summary (COPY R2: one fact, one place).
 fn plugins_summary(s: &AppState) -> String {
     if s.plugins.is_empty() {
         return "yok".to_string();
@@ -64,7 +66,7 @@ pub(super) fn plugins_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .child(expander_header(
             "bot-plugins-toggle",
             "Eklentiler",
-            Some(plugins_summary(s)),
+            (!open).then(|| plugins_summary(s)),
             open,
             theme,
             |st: &mut AppState| {
@@ -80,9 +82,9 @@ pub(super) fn plugins_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     if s.plugins.is_empty() {
         out = out.child(
             text(if s.plugins_loading {
-                "Eklenti listesi yükleniyor…"
+                "Yükleniyor…"
             } else {
-                "Kurulu eklenti yok."
+                "Eklenti yok."
             })
             .font(ts::LABEL)
             .color(theme.text_secondary),

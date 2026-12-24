@@ -124,7 +124,7 @@ fn mcp_row(server: &McpServerSummary, s: &AppState, theme: &UiTheme) -> El {
         }
         if server.tools.is_empty() {
             detail = detail.child(
-                text("Araç yok (tools/list boş).")
+                text("Araç yok.")
                     .font(ts::LABEL)
                     .color(theme.text_secondary),
             );
@@ -184,7 +184,7 @@ pub(super) fn mcp_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .child(col().grow(1.0).min_w(0.0).child(section_header_with_icon(
                     &icons::PLUGINS,
                     "MCP sunucuları",
-                    "Stdio JSON-RPC 2.0 · tools/list ile keşfedilen araçlar.",
+                    "",
                     theme,
                 )))
                 .child(
@@ -200,21 +200,13 @@ pub(super) fn mcp_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         )
         .child(card_divider("settings-mcp-divider", theme));
     if s.mcp_loading && s.mcp_servers.is_empty() {
-        out = out.child(empty_note(
-            "mcp-loading-note",
-            "MCP sunucuları yükleniyor…",
-            theme,
-        ));
+        out = out.child(empty_note("mcp-loading-note", "Yükleniyor…", theme));
     }
     if let Some(e) = &s.mcp_error {
         out = out.child(text(e.clone()).font(ts::LABEL).color(theme.danger).wrap());
     }
     if !s.mcp_loading && s.mcp_error.is_none() && s.mcp_servers.is_empty() {
-        out = out.child(empty_note(
-            "mcp-empty-note",
-            "Kayıtlı MCP sunucusu yok.",
-            theme,
-        ));
+        out = out.child(empty_note("mcp-empty-note", "Sunucu yok.", theme));
     }
     for server in &s.mcp_servers {
         out = out.child(mcp_row(server, s, theme));

@@ -192,9 +192,9 @@ pub(crate) fn provider_step_hint(group: ProviderGroup) -> &'static str {
     match group {
         ProviderGroup::Installing => "adım sürüyor",
         ProviderGroup::Ready => "",
-        ProviderGroup::NeedsInstall => "önce CLI kurun",
-        ProviderGroup::NeedsLogin => "önce giriş yapın",
-        ProviderGroup::NeedsKey => "önce anahtar girin",
+        ProviderGroup::NeedsInstall => "CLI kur",
+        ProviderGroup::NeedsLogin => "giriş yap",
+        ProviderGroup::NeedsKey => "anahtar gir",
         ProviderGroup::Unavailable => "kullanılamıyor",
     }
 }
@@ -495,7 +495,7 @@ fn provider_code_input_block(
         .child(
             TextInput::new(&s.provider_code_edit)
                 .width(None)
-                .placeholder("Kodu veya callback adresini yapıştırın")
+                .placeholder("Kod ya da callback adresi")
                 .label("Yetkilendirme kodu")
                 .secure()
                 .revealed(s.provider_code_visible)
@@ -629,9 +629,9 @@ fn pending_login(
         if session.authorization_url.is_some() {
             out = out.child(
                 text(if entry.setup_step == ProviderSetupStep::PasteOAuthCode {
-                    "Sayfayı açıp giriş yapın; Google'ın gösterdiği yetkilendirme kodunu (ya da tüm callback adresini) yapıştırıp gönderin."
+                    "Kod ya da callback adresi yapıştır."
                 } else {
-                    "Sayfayı açın, kodu yapıştırıp onaylayın; giriş tamamlanınca burası otomatik güncellenir."
+                    "Tarayıcıda onayla."
                 })
                 .font(ts::LABEL)
                 .color(theme.text_secondary)
@@ -738,7 +738,7 @@ fn vault_key_controls(
         form = form.child(
             TextInput::new(&s.provider_token_edit)
                 .width(None)
-                .placeholder("sk-… ile başlayan anahtarı yapıştırın")
+                .placeholder("Anahtarı yapıştır")
                 .label("API anahtarı")
                 .secure()
                 .revealed(s.provider_token_visible)
@@ -1008,7 +1008,7 @@ fn setup_section(
                 }
                 Some(ProviderInstallKind::ManualOnly) => {
                     out = out.child(
-                        text("Bu komutu terminalde çalıştırın:")
+                        text("Terminalde çalıştır.")
                             .font(ts::LABEL)
                             .color(theme.text_secondary)
                             .wrap(),
@@ -1055,18 +1055,6 @@ fn setup_section(
                             }
                         })
                         .build(kit),
-                );
-                out = out.child(
-                    text(
-                        if entry.setup_step == ProviderSetupStep::PasteOAuthCode {
-                            "Girişi başlatın; tarayıcı adresi ve yetkilendirme kodu alanı burada belirir."
-                        } else {
-                            "Sonraki adımda tarayıcı adresi ve tek kullanımlık kod burada belirir; onayınız otomatik algılanır."
-                        },
-                    )
-                    .font(ts::LABEL)
-                    .color(theme.text_secondary)
-                    .wrap(),
                 );
             }
                     out
@@ -1124,7 +1112,7 @@ fn provider_tile_glyph(entry: &ProviderCatalogEntry, color: rune::Color) -> El {
 
 fn manual_model_reject(st: &mut AppState, entry: &str, value: &str, live: &[String]) {
     let msg = if live.iter().any(|id| id == value.trim()) {
-        "Bu model canlı listede zaten var."
+        "Model listede zaten var."
     } else {
         "Model eklenemedi."
     };
@@ -1243,7 +1231,7 @@ fn manual_models_block(
             .child(
                 TextInput::new(&s.manual_model_edit)
                     .width(None)
-                    .placeholder("Model kimliği (örn. my-model:latest)")
+                    .placeholder("örn. my-model:latest")
                     .label("Model kimliği")
                     .on_edit(|st: &mut AppState| &mut st.manual_model_edit)
                     .on_submit(move |st: &mut AppState, _tx: &mut rune::Tx| {
@@ -1257,12 +1245,6 @@ fn manual_models_block(
                     })
                     .build(kit)
                     .key(format!("manual-model-input-{entry_id}")),
-            )
-            .child(
-                text("Canlı listede yoksa buradan ekleyin.")
-                    .font(ts::CAPTION)
-                    .color(theme.text_secondary)
-                    .wrap(),
             );
         if let Some(err) = s.provider_errors.get(entry_id) {
             block = block.child(
@@ -1626,7 +1608,7 @@ fn detail_inner(
     if is_ready && (entry.auth_kind == ProviderAuthKind::ApiKey || is_opencode) && entry.vault_key_name.is_some() {
         if is_opencode {
             out = out.child(
-                text("Anahtar yokken ücretsiz modeller görünür; Zen/Go için anahtar ekleyin.")
+                text("Anahtar yokken ücretsiz modeller görünür.")
                     .font(ts::CAPTION)
                     .color(theme.text_faint)
                     .wrap(),
@@ -1701,7 +1683,7 @@ fn detail_inner(
             if let Some(count) = result.models_count { line.push_str(&format!(" · {count} model")); }
             status_strip(kit, theme, format!("provider-test-result-{}", entry.id), true, line, Some(subs.join("\n")))
         } else {
-            status_strip(kit, theme, format!("provider-test-result-{}", entry.id), false, "Bağlantı başarısız. Anahtarı kontrol edip tekrar deneyin.".to_string(), Some(subs.join("\n")))
+            status_strip(kit, theme, format!("provider-test-result-{}", entry.id), false, "Bağlantı başarısız; anahtarı kontrol edip dene.".to_string(), Some(subs.join("\n")))
         };
         out = out.child(strip);
     }
@@ -1990,7 +1972,7 @@ let header = row()
                     block = block.child(bulk);
                 }
                 block = block.child(
-                    text("İşaretli modeller sohbet model menüsünde görünür.")
+                    text("İşaretliler sohbet menüsünde görünür.")
                         .font(ts::CAPTION)
                         .color(theme.text_faint)
                         .wrap(),
@@ -2524,7 +2506,7 @@ pub(crate) fn content(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) ->
                             .wrap(),
                     )
                     .child(
-                        text("Servisin çalıştığını kontrol edip tekrar deneyin.")
+                        text("Servisi kontrol edip tekrar dene.")
                             .font(ts::CAPTION)
                             .color(theme.text_secondary)
                             .wrap(),
@@ -2549,7 +2531,7 @@ pub(crate) fn content(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) ->
                             .color(theme.text),
                     )
                     .child(
-                        text("Bağlı servis katalog döndüremedi. Tekrar dene ile yeniden yükleyin.")
+                        text("Servis boş katalog döndürdü.")
                             .font(ts::BODY)
                             .color(theme.text_secondary)
                             .wrap(),

@@ -142,7 +142,7 @@ impl AppState {
                 Some("Model boş olamaz.".to_string())
             }
             "base_url" if !Self::bot_base_url_is_valid(&self.bot_create.base_url) => {
-                Some("Base URL http:// veya https:// ile başlamalı ve host içermeli.".to_string())
+                Some("Base URL http(s):// ile başlamalı ve host içermeli.".to_string())
             }
             _ => None,
         }

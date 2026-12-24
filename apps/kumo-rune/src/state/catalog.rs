@@ -129,14 +129,14 @@ impl AppState {
             let code = self.provider_code_edit.text.trim().to_string();
             if code.is_empty() {
                 self.provider_errors
-                    .insert(rail_id.to_string(), "Devam etmek için kodu yapıştırın.".to_string());
+                    .insert(rail_id.to_string(), "Kodu yapıştır.".to_string());
                 return;
             }
             Some(code)
         } else {
             None
         };
-        if !self.begin_provider_action(rail_id, "Giriş işlemi sürüyor…") {
+        if !self.begin_provider_action(rail_id, "Giriş sürüyor…") {
             return;
         }
         self.send_command(UiCommand::ProviderLogin {
@@ -350,7 +350,7 @@ impl AppState {
         else {
             self.provider_errors.insert(
                 rail_id.to_string(),
-                "Bu sağlayıcı için vault anahtarı adı tanımlı değil.".to_string(),
+                "Vault anahtarı tanımlı değil.".to_string(),
             );
             return;
         };

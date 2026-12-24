@@ -281,9 +281,9 @@ impl ChatMsg {
     pub fn set_turn_error(&mut self, error: &str) {
         let trimmed = error.trim();
         self.send_error = Some(if trimmed.is_empty() {
-            "Yanıt alınamadı — tekrar göndermeyi deneyin.".to_string()
+            "Yanıt alınamadı; tekrar dene.".to_string()
         } else {
-            format!("{trimmed} — tekrar göndermeyi deneyin.")
+            format!("{trimmed} — tekrar dene.")
         });
         self.streaming = false;
     }

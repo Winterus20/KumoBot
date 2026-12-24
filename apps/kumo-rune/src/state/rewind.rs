@@ -48,7 +48,7 @@ impl AppState {
         dialog.preview = match result {
             Ok(preview) => RewindPreviewState::Ready(preview),
             Err(message) => RewindPreviewState::Failed(if message.trim().is_empty() {
-                "Dosya önizlemesi alınamadı — yine de geri alabilirsiniz.".to_string()
+                "Önizleme alınamadı; yine de geri alabilirsin.".to_string()
             } else {
                 message
             }),
@@ -156,7 +156,7 @@ impl AppState {
                     if dialog.bot_id == bot_id && dialog.message_id == message_id {
                         dialog.in_flight = false;
                         dialog.error = Some(if message.trim().is_empty() {
-                            "Geri alınamadı — tekrar deneyin.".to_string()
+                            "Geri alınamadı; tekrar dene.".to_string()
                         } else {
                             message
                         });
@@ -192,7 +192,7 @@ impl AppState {
 /// when the workspace was restored — files restored and (when > 0) files
 /// deleted, then the daemon's warning if it carried one.
 fn rewind_notice_text(resp: &RewindResponse) -> String {
-    let mut line = format!("Geri dönüldü: {} mesaj silindi.", resp.removed_messages);
+    let mut line = format!("{} mesaj silindi.", resp.removed_messages);
     if resp.workspace_restored {
         line.push_str(&format!(" · {} dosya geri getirildi", resp.restored_files));
         if resp.deleted_files > 0 {
@@ -403,7 +403,7 @@ mod tests {
         assert_eq!(
             s.rewind_dialog.as_ref().unwrap().preview,
             RewindPreviewState::Failed(
-                "Dosya önizlemesi alınamadı — yine de geri alabilirsiniz.".to_string()
+                "Önizleme alınamadı; yine de geri alabilirsin.".to_string()
             )
         );
 
@@ -455,12 +455,12 @@ mod tests {
         s.apply_client_event(ClientEvent::RewindPreviewReady {
             bot_id: "bot-1".to_string(),
             message_id: "m1".to_string(),
-            result: Err("Bot şu anda çalışıyor; geri almak için önce yanıtı durdurun.".to_string()),
+            result: Err("Bot çalışıyor; önce yanıtı durdur.".to_string()),
         });
         assert_eq!(
             s.rewind_dialog.as_ref().unwrap().preview,
             RewindPreviewState::Failed(
-                "Bot şu anda çalışıyor; geri almak için önce yanıtı durdurun.".to_string()
+                "Bot çalışıyor; önce yanıtı durdur.".to_string()
             )
         );
     }
@@ -503,7 +503,7 @@ mod tests {
         let notice = s.rewind_notice.clone().expect("notice set");
         assert_eq!(
             notice,
-            "Geri dönüldü: 3 mesaj silindi. · 2 dosya geri getirildi · 1 dosya silindi"
+            "3 mesaj silindi. · 2 dosya geri getirildi · 1 dosya silindi"
         );
         match rx.try_recv().expect("rewind command queued") {
             UiCommand::RewindMessage { mode, .. } => assert_eq!(mode, RewindMode::Everything),
@@ -530,7 +530,7 @@ mod tests {
             Ok(UiCommand::RewindMessage { .. })
         ));
 
-        let error = "Bot şu anda çalışıyor; geri almak için önce yanıtı durdurun.";
+        let error = "Bot çalışıyor; önce yanıtı durdur.";
         s.apply_rewind_finished(
             "bot-1",
             "m1",
@@ -571,7 +571,7 @@ mod tests {
         );
         assert_eq!(
             rewind_notice_text(&resp),
-            "Geri dönüldü: 1 mesaj silindi. · Çalışma alanı anlık görüntüsü bulunamadı; yalnızca konuşma geri alındı."
+            "1 mesaj silindi. · Çalışma alanı anlık görüntüsü bulunamadı; yalnızca konuşma geri alındı."
         );
 
         // A restored workspace with no deleted files names only the restore.
@@ -583,7 +583,7 @@ mod tests {
         restored.warning = None;
         assert_eq!(
             rewind_notice_text(&restored),
-            "Geri dönüldü: 2 mesaj silindi. · 4 dosya geri getirildi"
+            "2 mesaj silindi. · 4 dosya geri getirildi"
         );
     }
 
@@ -708,7 +708,7 @@ mod tests {
         s.open_rewind_dialog("bot-1", "does-not-exist");
         assert!(s.rewind_dialog_preview().is_none());
 
-        s.rewind_notice = Some("Geri dönüldü: 1 mesaj silindi.".to_string());
+        s.rewind_notice = Some("1 mesaj silindi.".to_string());
         s.dismiss_rewind_notice();
         assert!(s.rewind_notice.is_none());
 

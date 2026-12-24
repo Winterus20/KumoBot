@@ -184,7 +184,7 @@ impl AppState {
         let key_name = self.vault_name_edit.text.trim().to_string();
         let secret_value = self.vault_secret_edit.text.clone();
         if key_name.is_empty() || secret_value.is_empty() {
-            self.vault_error = Some("Anahtar adı ve gizli değer gerekli.".to_string());
+            self.vault_error = Some("Anahtar adı ve değer gerekli.".to_string());
             return;
         }
         self.vault_saving = true;

@@ -186,7 +186,7 @@ pub(super) fn log_panel(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     if s.plugin_logs.is_empty() {
         console = console.child(
             col().w_full().grow(1.0).center().child(
-                text("Günlük kaydı yok. Eklenti günlükleri oturum süresince canlı akar.")
+                text("Günlük yok.")
                     .font(ts::LABEL)
                     .color(theme.text_secondary)
                     .wrap(),
@@ -230,13 +230,10 @@ pub(super) fn log_panel(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             .gap(4.0);
         if total > 200 {
             list = list.child(
-                text(format!(
-                    "…{} eski kayıt gizli (en yeni 200 kayıt).",
-                    total - 200
-                ))
-                .font(ts::CAPTION)
-                .color(theme.text_faint)
-                .key("plugin-log-hidden-note"),
+                text(format!("…{} eski kayıt gizli.", total - 200))
+                    .font(ts::CAPTION)
+                    .color(theme.text_faint)
+                    .key("plugin-log-hidden-note"),
             );
         }
         for e in shown.iter() {

@@ -2239,16 +2239,18 @@ fn failed_send_shows_error_line_and_retry_chip() {
     let err = find(&rt, "send-error-text-local-1");
     let err_text = err.text.as_deref().unwrap_or_default();
     assert!(
-        err_text.contains("Gönderilmedi"),
+        err_text.contains("Gönderilemedi"),
         "problem word rendered: {err_text}"
     );
     assert!(
         err_text.contains("daemon kapalı"),
         "cause rendered: {err_text}"
     );
-    assert!(
-        err_text.contains("tekrar göndermeyi deneyin"),
-        "fix on same line: {err_text}"
+    let retry_chip = find(&rt, "send-retry-local-1");
+    assert_eq!(
+        retry_chip.label.as_deref(),
+        Some("Tekrar gönder"),
+        "fix rendered as the retry chip beside the line"
     );
 
     let retry = centre(&find(&rt, "send-retry-local-1"));
@@ -2385,7 +2387,7 @@ fn pre_delta_turn_error_renders_assistant_error_line() {
         "cause rendered: {err_text}"
     );
     assert!(
-        err_text.contains("tekrar göndermeyi deneyin"),
+        err_text.contains("tekrar dene"),
         "fix rendered: {err_text}"
     );
 }
@@ -3205,7 +3207,7 @@ fn turn_error_clears_busy_and_drains_queue() {
         .expect("turn error recorded on the row");
     assert!(err.contains("patladı"), "problem on the error line: {err}");
     assert!(
-        err.contains("tekrar göndermeyi deneyin"),
+        err.contains("tekrar dene"),
         "fix on the error line: {err}"
     );
     assert_eq!(m.text, "x", "error not pasted into the answer text");

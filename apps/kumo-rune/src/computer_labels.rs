@@ -70,15 +70,9 @@ pub(crate) const PERMISSION_LEVELS: [ComputerPermissionLevel; 3] = [
 /// `kumo-agent/src/policy.rs` mode by mode.
 pub(crate) fn permission_description(level: ComputerPermissionLevel) -> &'static str {
     match level {
-        ComputerPermissionLevel::AskAll => {
-            "Değiştiren her eylemde sorar; okumalar sormaz."
-        }
-        ComputerPermissionLevel::Automatic => {
-            "Model risk beyan eder, düşükse geçer, yüksekse sorar; gönder/sil/öde gibi sert sınıflar her hâlükârda sorar."
-        }
-        ComputerPermissionLevel::Open => {
-            "Hiçbir şey sormaz; her karar kalıcı denetim kaydına yazılır. Risk sana aittir."
-        }
+        ComputerPermissionLevel::AskAll => "Değiştiren sorar, okuma sormaz.",
+        ComputerPermissionLevel::Automatic => "Riske göre geçer; gönder, sil, öde her zaman sorar.",
+        ComputerPermissionLevel::Open => "Sormaz; her karar denetime yazılır.",
     }
 }
 
@@ -92,23 +86,15 @@ pub(crate) fn permission_carries_risk(level: ComputerPermissionLevel) -> bool {
 /// Heading over the bot panel's decision list.
 pub(crate) const AUDIT_TITLE: &str = "Denetim kaydı";
 
-/// One-line scope note under the audit heading: whose decisions these are,
-/// which clock they carry, and why the list exists at all (an explicit
-/// decision never passes without a stored row).
-pub(crate) const AUDIT_SCOPE_NOTE: &str =
-    "Bu botun bilgisayar kararları; en yeni üstte. Saatler sunucu saatidir (UTC).";
+/// One-line scope note under the audit heading: the newest decision is on
+/// top (the stamps themselves carry the server's UTC clock).
+pub(crate) const AUDIT_SCOPE_NOTE: &str = "En yeni üstte.";
 
 /// Shown while the first answer for this bot has not landed yet.
-pub(crate) const AUDIT_LOADING_LINE: &str = "Denetim kaydı yükleniyor…";
+pub(crate) const AUDIT_LOADING_LINE: &str = "Yükleniyor…";
 
 /// The honest empty state: no decision has been stored for this bot yet.
-pub(crate) const AUDIT_EMPTY_LINE: &str =
-    "Bu bot için kayıtlı bilgisayar kararı yok. İlk bilgisayar aracı çağrısından sonra burada listelenir.";
-
-/// The list's truncation note; a bounded list must say it was bounded
-/// instead of passing for the whole history.
-pub(crate) const AUDIT_LIMITED_LINE: &str =
-    "En yeni {count} karar gösteriliyor; daha eskileri bu listede yok.";
+pub(crate) const AUDIT_EMPTY_LINE: &str = "Kayıtlı karar yok.";
 
 /// The mode token the gate stored (`ask_all` / `automatic` / `open`) as its
 /// pick text. An unknown token stays visible verbatim: a mode this build
@@ -255,16 +241,16 @@ pub(crate) fn flight_label(mode: ComputerFlightMode) -> &'static str {
 pub(crate) fn flight_description(mode: ComputerFlightMode) -> &'static str {
     match mode {
         ComputerFlightMode::Drive => {
-            "Arka plan çağrısı destekleniyorsa onu kullanır, gerekirse gerçek girişe döner; imleç görünür ve Esc×2 ile devralma açık kalır."
+            "Arka planı dener, gerekirse gerçek girişe döner; Esc×2 devralma açık."
         }
         ComputerFlightMode::Background => {
-            "İmleci ve odağı hiç ele almaz; ön plan gereken adımı sessizce çalmak yerine açık hatayla reddeder."
+            "İmleci ve odağı hiç ele almaz; ön plan adımını reddeder."
         }
         ComputerFlightMode::Guide => {
-            "Değiştiren aracı modelin elinden alır; bot yalnız bulur, bakar ve anlatır, eylemi sen yaparsın."
+            "Değiştiren aracı geri çeker; bot bulur, anlatır, eylemi sen yaparsın."
         }
         ComputerFlightMode::DryRun => {
-            "Değiştiren adım onay kapısından önce reddedilir; hiçbir şey çalışmaz ve soru sorulmaz, okumalar serbest kalır."
+            "Değiştiren adım reddedilir; hiçbir şey çalışmaz, soru sorulmaz."
         }
     }
 }
@@ -290,8 +276,7 @@ pub(crate) fn flight_summary(mode: ComputerFlightMode) -> String {
 /// Sheet title (page-level heading inside the overlay).
 pub(crate) const EGRESS_TITLE: &str = "Ekran gizliliği";
 /// What the sheet is, in one line under its title.
-pub(crate) const EGRESS_SCOPE_NOTE: &str =
-    "Bu botun bilgisayarından çıkabilecek her yol gerçek ayardan okunur; burada listelenmeyen bir hedef yoktur.";
+pub(crate) const EGRESS_SCOPE_NOTE: &str = "Liste ayarlardan okunur.";
 /// Row names, in the fixed order the sheet draws them: the channels the
 /// config proves, never a fabricated destination.
 pub(crate) const EGRESS_SCREEN: &str = "Ekran";
@@ -305,8 +290,7 @@ pub(crate) const EGRESS_ACTION: &str = "Sorulmadan eylem";
 /// through it" — the proto's own rule for a targetless row).
 pub(crate) const EGRESS_NO_TARGET: &str = "hedef yok";
 /// The sheet's honest empty state: the config proves no channel at all.
-pub(crate) const EGRESS_EMPTY_LINE: &str =
-    "Bu bot için açık bir ekran yolu yok: bilgisayar kapalı ve görsel girdi kapalı.";
+pub(crate) const EGRESS_EMPTY_LINE: &str = "Ekran yolu kapalı.";
 /// The header pill's words: how many destinations are live. Same count
 /// the sheet's summary line reports, so the two cannot disagree.
 pub(crate) fn egress_pill_text(enabled_targets: usize) -> String {
@@ -649,8 +633,7 @@ pub(crate) const SESSION_INFO_UNAVAILABLE_LINE: &str = "Oturum bilgisi alınamad
 
 /// Passive hint shown on the Bilgisayar card when computer mode is on
 /// and the session is idle/stopped (auto-starts on tool use).
-pub(crate) const AUTO_START_HINT: &str =
-    "Bot bilgisayar aracı kullandığında oturum otomatik başlar";
+pub(crate) const AUTO_START_HINT: &str = "Oturum, bilgisayar aracı çağrılınca başlar.";
 
 /// The line for a PATH-resolved driver whose identity was not verified
 /// (Faz C §1.4 / O-7): shown, never silently trusted.
@@ -897,7 +880,6 @@ mod tests {
         all.push(AUDIT_SCOPE_NOTE.to_string());
         all.push(AUDIT_LOADING_LINE.to_string());
         all.push(AUDIT_EMPTY_LINE.to_string());
-        all.push(AUDIT_LIMITED_LINE.replace("{count}", "20"));
         for label in &all {
             let lowered = label.to_lowercase();
             for banned in BANNED {
@@ -946,25 +928,29 @@ mod tests {
         }
         assert_eq!(
             permission_description(ComputerPermissionLevel::AskAll),
-            "Değiştiren her eylemde sorar; okumalar sormaz.",
+            "Değiştiren sorar, okuma sormaz.",
         );
         assert!(
             permission_description(ComputerPermissionLevel::Automatic)
-                .contains("gönder/sil/öde gibi sert sınıflar her hâlükârda sorar"),
+                .contains("gönder, sil, öde her zaman sorar"),
             "Otomatik promises the hard-class floor in the user's words"
         );
         assert!(
-            permission_description(ComputerPermissionLevel::Open).contains("Hiçbir şey sormaz"),
+            permission_description(ComputerPermissionLevel::Open).contains("Sormaz"),
             "Açık says plainly that nothing asks"
         );
         assert!(
-            permission_description(ComputerPermissionLevel::Open).contains("denetim kaydına"),
+            permission_description(ComputerPermissionLevel::Open).contains("denetime yazılır"),
             "Açık promises the audit trail it actually keeps"
         );
-        assert!(
-            permission_description(ComputerPermissionLevel::Open).contains("Risk sana aittir"),
-            "the one mode where nothing stops the bot names whose risk it is"
-        );
+        // One sentence per mode: a second sentence is a lesson, not a label.
+        for level in PERMISSION_LEVELS {
+            assert_eq!(
+                permission_description(level).matches('.').count(),
+                1,
+                "{level:?} must stay one sentence"
+            );
+        }
         // Only the never-asking mode is drawn as a warning.
         assert!(!permission_carries_risk(ComputerPermissionLevel::AskAll));
         assert!(!permission_carries_risk(ComputerPermissionLevel::Automatic));
@@ -1041,17 +1027,17 @@ mod tests {
     #[test]
     fn the_audit_section_notes_are_honest_and_distinct() {
         assert_eq!(AUDIT_TITLE, "Denetim kaydı");
-        assert!(AUDIT_SCOPE_NOTE.contains("en yeni üstte"));
+        assert_eq!(AUDIT_SCOPE_NOTE, "En yeni üstte.");
         assert!(
-            AUDIT_SCOPE_NOTE.contains("UTC"),
-            "the stored stamp is UTC; the list says so instead of implying local time"
+            !AUDIT_SCOPE_NOTE.contains("Saatler"),
+            "the clock rides a stamp as a suffix, never as a standalone sentence"
         );
-        assert!(AUDIT_EMPTY_LINE.contains("kayıtlı bilgisayar kararı yok"));
+        assert_eq!(AUDIT_EMPTY_LINE, "Kayıtlı karar yok.");
         assert!(
-            AUDIT_EMPTY_LINE.contains("İlk bilgisayar aracı çağrısından sonra"),
-            "the empty state points at what fills it"
+            !AUDIT_EMPTY_LINE.contains("İlk bilgisayar"),
+            "the empty state is one line, not a footnote about what fills it"
         );
-        assert!(AUDIT_LIMITED_LINE.contains("En yeni {count}"));
+        assert_eq!(AUDIT_LOADING_LINE, "Yükleniyor…");
         assert_ne!(AUDIT_LOADING_LINE, AUDIT_EMPTY_LINE);
     }
 

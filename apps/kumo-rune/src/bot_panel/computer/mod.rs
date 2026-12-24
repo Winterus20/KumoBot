@@ -45,16 +45,20 @@ pub(super) fn note_line(key: &str, body: &str, theme: &UiTheme) -> El {
 pub(crate) fn computer_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     let cfg = s.computer_config_draft();
     let open = s.bot_edit.computer_open;
-    // The mode + permission summary stays on the closed header: the
+    // The mode + permission summary stays on the **closed** header: the
     // security-relevant values are glanceable without opening the section.
     // The flight mode is one of them (DESIGN §6: critical settings such as
     // permissions and the mode stay visible while the section is closed).
-    let summary = format!(
-        "Mod: {} · İzin: {} · {}",
-        computer_labels::mode_label(cfg.mode),
-        computer_labels::permission_label(cfg.permission_level),
-        computer_labels::flight_summary(cfg.flight.unwrap_or_default().effective_mode()),
-    );
+    // Open, the chips under it already carry those same three words, so the
+    // header drops the summary instead of saying them twice (COPY R2).
+    let summary = (!open).then(|| {
+        format!(
+            "Mod: {} · İzin: {} · {}",
+            computer_labels::mode_label(cfg.mode),
+            computer_labels::permission_label(cfg.permission_level),
+            computer_labels::flight_summary(cfg.flight.unwrap_or_default().effective_mode()),
+        )
+    });
     let mut out = col()
         .key("bot-computer")
         .w_full()
@@ -62,7 +66,7 @@ pub(crate) fn computer_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .child(expander_header(
             "bot-computer-toggle",
             "Bilgisayar",
-            Some(summary),
+            summary,
             open,
             theme,
             |st: &mut AppState| {

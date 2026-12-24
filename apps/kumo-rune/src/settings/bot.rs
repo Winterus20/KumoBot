@@ -16,19 +16,18 @@ pub(super) fn bot_pane(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             .child(section_header_with_icon(
                 &icons::CUBE,
                 "Bot",
-                "Seçili botun sağlayıcı ve gelişmiş ayarları.",
+                "Sağlayıcı ve gelişmiş ayarlar.",
                 theme,
             ))
             .child(card_divider("settings-bot-header-divider", theme))
             .child(empty_note("settings-bot-empty", "Önce bir bot seç.", theme));
     };
     let bot_id = profile.id.clone();
-    let desc = format!("{} · Sağlayıcı, model ve gelişmiş alanlar", profile.name);
     card("settings-bot-pane", theme)
         .child(section_header_with_icon(
             &icons::CUBE,
             "Bot",
-            &desc,
+            &profile.name,
             theme,
         ))
         .child(card_divider("settings-bot-header-divider", theme))
@@ -53,18 +52,17 @@ pub(super) fn computer_pane(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             .child(section_header_with_icon(
                 &icons::MONITOR,
                 "Bilgisayar kullanımı",
-                "Seçili botun ekran, izin ve uçuş ayarları.",
+                "Ekran, izin ve uçuş ayarları.",
                 theme,
             ))
             .child(card_divider("settings-computer-header-divider", theme))
             .child(empty_note("settings-computer-empty", "Önce bir bot seç.", theme));
     };
-    let desc = format!("{} · Ekran, izin ve uçuş ayarları", profile.name);
     card("settings-computer-pane", theme)
         .child(section_header_with_icon(
             &icons::MONITOR,
             "Bilgisayar kullanımı",
-            &desc,
+            &profile.name,
             theme,
         ))
         .child(card_divider("settings-computer-header-divider", theme))

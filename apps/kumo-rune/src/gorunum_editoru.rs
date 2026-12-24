@@ -61,7 +61,7 @@ pub fn render_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
 
     if s.selected_bot_profile().is_none() {
         root = root.child(
-            text("Önce botlar listesinden bir bot seçin; görünüm seçili bot için düzenlenir.")
+            text("Önce bir bot seç.")
                 .font(ts::BODY)
                 .color(theme.text_secondary)
                 .wrap(),
@@ -143,11 +143,7 @@ pub fn render_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
 
     let mut photo = col()
         .gap(6.0)
-        .child(section_title(
-            theme,
-            "Fotoğraf",
-            "data:image/ data URL yapıştırın; üretilen gövdenin yerine geçer.",
-        ))
+        .child(section_title(theme, "Fotoğraf", ""))
         .child(
             row()
                 .key("appearance-image-row")
@@ -195,7 +191,7 @@ pub fn render_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         )
         .child(
             text(format!(
-                "{} / {} karakter · boş bırakırsanız fotoğraf kullanılmaz",
+                "{} / {} karakter",
                 image_len, APPEARANCE_IMAGE_MAX_CHARS
             ))
             .font(ts::CAPTION)

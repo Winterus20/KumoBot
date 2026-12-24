@@ -84,13 +84,13 @@ impl AppState {
         let img = self.appearance_image_edit.text.trim();
         if img.len() > APPEARANCE_IMAGE_MAX_CHARS {
             return Some(format!(
-                "Fotoğraf çok büyük: {} karakter (üst sınır {}).",
+                "Fotoğraf çok uzun: {} / {} karakter.",
                 img.len(),
                 APPEARANCE_IMAGE_MAX_CHARS
             ));
         }
         if !img.is_empty() && !img.starts_with("data:image/") {
-            return Some("Fotoğraf data:image/… ile başlayan bir data URL olmalı.".to_string());
+            return Some("Fotoğraf data:image/ ile başlamalı.".to_string());
         }
         let custom = self.appearance_custom_edit.text.trim();
         if !custom.is_empty()
@@ -98,7 +98,7 @@ impl AppState {
                 && custom.starts_with('#')
                 && custom[1..].chars().all(|c| c.is_ascii_hexdigit()))
         {
-            return Some("Özel renk #rrggbb biçiminde olmalı (ör. #ff6a1a).".to_string());
+            return Some("Özel renk #rrggbb olmalı.".to_string());
         }
         None
     }
@@ -214,7 +214,7 @@ impl AppState {
             .map(|s| s > crate::avatar::photo::MAX_PICK_BYTES as u64)
             .unwrap_or(false)
         {
-            self.appearance_error = Some("Fotoğraf çok büyük (en fazla 32 MiB).".to_string());
+            self.appearance_error = Some("Fotoğraf 32 MiB sınırını aşıyor.".to_string());
             self.appearance_saved_note = None;
             return;
         }
@@ -230,12 +230,12 @@ impl AppState {
                 }
                 None => {
                     self.appearance_error =
-                        Some("Fotoğraf işlenemedi: desteklenmeyen veya bozuk görsel.".to_string());
+                        Some("Fotoğraf işlenemedi; başka görsel dene.".to_string());
                     self.appearance_saved_note = None;
                 }
             },
             Err(_) => {
-                self.appearance_error = Some("Fotoğraf dosyası okunamadı.".to_string());
+                self.appearance_error = Some("Fotoğraf okunamadı.".to_string());
                 self.appearance_saved_note = None;
             }
         }

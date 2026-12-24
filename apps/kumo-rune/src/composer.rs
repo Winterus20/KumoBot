@@ -456,8 +456,8 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_botto
         .child(icon(send_glyph, 18.0).color(send_ink));
 
     let composer_placeholder = match s.selected_bot_profile() {
-        Some(b) if !b.name.is_empty() => format!("{} için mesaj yazın…", b.name),
-        _ => "Mesaj yazın…".to_string(),
+        Some(b) if !b.name.is_empty() => format!("{} için yaz…", b.name),
+        _ => "Mesaj yaz…".to_string(),
     };
     let attach = el()
         .key("composer-attach")

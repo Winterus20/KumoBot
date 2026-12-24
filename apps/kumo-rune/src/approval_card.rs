@@ -627,14 +627,7 @@ fn pending_card(
                 .wrap(),
         );
     }
-    card.child(actions).child(
-        // Wrapped: without it the sentence took its unwrapped intrinsic
-        // width and clipped at the card's right edge on narrow windows.
-        text("Onay beklerken sohbet açık kalır; bota mesaj yazmaya devam edebilirsiniz.")
-            .font(ts::CAPTION)
-            .color(theme.text_faint)
-            .wrap(),
-    )
+    card.child(actions)
 }
 
 #[cfg(test)]

@@ -167,7 +167,7 @@ pub(super) fn tool_policies_section(s: &AppState, kit: &Kit, theme: &UiTheme) ->
         .child(section_header_with_icon(
             &icons::APPROVALS,
             "İzinler",
-            "Onay kartındaki \"Her zaman izin ver\" ile kaydedilen kalıcı izinler. Geri alınan izin bir sonraki çağrıda yeniden sorulur.",
+            "",
             theme,
         ))
         .child(card_divider("settings-tool-policies-divider", theme));
@@ -228,19 +228,19 @@ pub(super) fn tool_policies_section(s: &AppState, kit: &Kit, theme: &UiTheme) ->
     if s.selected_bot.is_none() {
         out = out.child(empty_note(
             "tool-policies-no-bot",
-            "İzinler bot bazında listelenir. Önce soldan bir bot seç.",
+            "Önce soldan bir bot seç.",
             theme,
         ));
     } else if s.tool_policies_loading && s.tool_policies.is_empty() {
         out = out.child(empty_note(
             "tool-policies-loading",
-            "İzinler yükleniyor…",
+            "Yükleniyor…",
             theme,
         ));
     } else if !s.tool_policies_loading && s.tool_policies.is_empty() {
         out = out.child(empty_note(
             "tool-policies-empty",
-            "Bu bot için kalıcı izin yok. Onay kartında \"Her zaman izin ver\" seçilirse burada listelenir.",
+            "Kalıcı izin yok.",
             theme,
         ));
     } else {
@@ -509,7 +509,7 @@ mod tests {
         s.apply_client_event(ClientEvent::ToolPolicyRevoked(Ok(0)));
         assert_eq!(
             s.tool_policies_note.as_deref(),
-            Some("İzin zaten kaldırılmıştı.")
+            Some("İzin zaten kaldırılmış.")
         );
 
         s.apply_client_event(ClientEvent::ToolPoliciesLoaded {

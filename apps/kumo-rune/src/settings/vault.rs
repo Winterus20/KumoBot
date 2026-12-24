@@ -106,7 +106,7 @@ pub(super) fn vault_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .child(section_header_with_icon(
             &icons::APPROVALS,
             "Vault anahtarları",
-            "Şifreli kasada saklanır; değer yalnızca ağ sınırında enjekte edilir.",
+            "Değer yalnızca ağ sınırında enjekte edilir.",
             theme,
         ))
         .child(card_divider("settings-vault-header-divider", theme))
@@ -148,7 +148,6 @@ pub(super) fn vault_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                                 TextInput::new(&s.vault_secret_edit)
                                     .width(None)
                                     .plain()
-                                    .placeholder("Gizli değer")
                                     .label("Gizli değer")
                                     .secure()
                                     .revealed(s.vault_secret_visible)
@@ -234,18 +233,10 @@ pub(super) fn vault_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 ),
         );
     if s.vault_loading && s.vault_keys.is_empty() {
-        out = out.child(empty_note(
-            "vault-loading-note",
-            "Vault anahtarları yükleniyor…",
-            theme,
-        ));
+        out = out.child(empty_note("vault-loading-note", "Yükleniyor…", theme));
     }
     if !s.vault_loading && s.vault_keys.is_empty() {
-        out = out.child(empty_note(
-            "vault-empty-note",
-            "Henüz kayıtlı anahtar yok.",
-            theme,
-        ));
+        out = out.child(empty_note("vault-empty-note", "Kayıtlı anahtar yok.", theme));
     }
     // Name search over the saved list (key name + provider hint, the
     // only meta the server sends — there is no bot-usage field).
@@ -254,7 +245,6 @@ pub(super) fn vault_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             .key("vault-search-field")
             .w_full()
             .gap(6.0)
-            .child(field_label("Kayıtlı anahtarlarda ara", theme))
             .child(field_shell(
                 "vault-search-shell",
                 theme,
@@ -289,7 +279,7 @@ pub(super) fn vault_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     if !query.is_empty() && !s.vault_keys.is_empty() && visible == 0 {
         out = out.child(empty_note(
             "vault-search-empty",
-            "Aramayla eşleşen anahtar yok.",
+            "Eşleşen anahtar yok.",
             theme,
         ));
     }

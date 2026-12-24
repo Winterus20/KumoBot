@@ -40,7 +40,7 @@ pub(super) fn profile_block(s: &AppState, theme: &UiTheme) -> Vec<El> {
         // instead of describing a behaviour the bot does not have.
         out.push(note_line(
             "bot-computer-browser-note",
-            "Seçim hemen kaydedilir; tarayıcı profili izolasyonu sonraki fazda devreye girer.",
+            "Tarayıcı profili izolasyonu sonraki fazda devreye girer.",
             theme,
         ));
     }

@@ -105,7 +105,7 @@ pub(super) fn archive_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                         .child(section_header_with_icon(
                             &icons::CHAT,
                             "Arşiv",
-                            "Silinen botlar burada saklanır; kalıcı silme botu ve arşivlenmiş geçmişini siler.",
+                            "Kalıcı silme botu ve arşivlenmiş geçmişini siler.",
                             theme,
                         )),
                 )

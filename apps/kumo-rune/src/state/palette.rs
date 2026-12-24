@@ -147,12 +147,12 @@ impl AppState {
             if let Some(p) = self.selected_bot_profile() {
                 items.push(PaletteItem {
                     label: format!("Botu düzenle: {}", p.name),
-                    hint: "Sağ panel".to_string(),
+                    hint: String::new(),
                     action: PaletteAction::OpenBotPanel,
                 });
                 items.push(PaletteItem {
                     label: format!("Konuşmayı temizle: {}", p.name),
-                    hint: "Onay ister".to_string(),
+                    hint: String::new(),
                     action: PaletteAction::ClearChat(id),
                 });
             }
@@ -165,7 +165,7 @@ impl AppState {
             }
             items.push(PaletteItem {
                 label: format!("Sekme: {}", tab.label()),
-                hint: "Faz 3".to_string(),
+                hint: String::new(),
                 action: PaletteAction::GoTab(tab),
             });
         }

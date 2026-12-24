@@ -286,7 +286,7 @@ pub(crate) fn provider_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id:
             }
             Some(_) => {
                 out = out.child(
-                    text("Model bulunamadı; yukarıda serbest metin kullanın.")
+                    text("Model bulunamadı.")
                         .font(ts::LABEL)
                         .color(theme.text_secondary)
                         .wrap(),
@@ -294,7 +294,7 @@ pub(crate) fn provider_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id:
             }
             None if !busy => {
                 out = out.child(
-                    text("Model listesi yüklenemedi; yukarıda serbest metin kullanın.")
+                    text("Model listesi yüklenemedi.")
                         .font(ts::LABEL)
                         .color(theme.text_secondary)
                         .wrap(),
@@ -626,7 +626,7 @@ pub(crate) fn advanced_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id:
 
     if !any {
         out = out.child(
-            text("Bu sağlayıcı için gelişmiş alan yok.")
+            text("Gelişmiş alan yok.")
                 .font(ts::LABEL)
                 .color(theme.text_secondary),
         );

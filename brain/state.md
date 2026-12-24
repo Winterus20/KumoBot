@@ -2,9 +2,11 @@
 
 > **Canlı snapshot.** Bu dosya yalnız güncel durumu taşır; bütçe **≤20 KB**. Tarihli kayıtlar [archive/state-history-2026-12.md](archive/state-history-2026-12.md) ve [log/](log/) altındadır; buraya changelog maddesi eklenmez. Ayrıntı ilgili günlüğe yazılır, buradaki satır güncellenir.
 
-**Son güncelleme:** 2026-12-24 (Kopyalama, iki kapsamlı rewind + önizleme, sağ panel sadeleştirmesi ve rewind diyalog redesign tamamlandı)
+**Son güncelleme:** 2026-12-24 (Arayüz metni sadeleştirmesi: "AI slop" temizliği, COPY.md standardı)
 
 ## Aktif Faz
+
+- **Arayüz metni sadeleştirmesi (`main`, 2026-12-24):** Kullanıcı şikâyeti ("front-end'de her yerde çok yazı, AI slop gibi") üzerine yalnız **görünür arayüz metni** agresif sadeleştirildi (kod yorumları kapsam dışı, kullanıcı kararı). Yeni tek kural kaynağı `apps/kumo-rune/COPY.md` (R1–R8 + 5 yasak desen + "geri alınamaz işlem" istisnası + değişmezler); `DESIGN.md`'ye işaretçi eklendi. 8 paralel yazma paketi + 4 kişilik ikinci tur (rewind, sağ panel+bot formu, bilgisayar etiketleri, ayarlar, sağlayıcılar+kullanım, sohbet+composer+onay, rail/eklenti/SDUI, durum katmanı+gizlilik+görünüm), 43 dosya. **Doğrulama:** clippy 0 uyarı, nextest **513/513**, `kumo-rune --bins` PASS; gerçek binary headless ölçüm: görünür metin **204 satır/4.137 karakter → 186/3.012 (−%27)**, Ayarlar›Görünüm **−%69**, Bilgisayar −%43, rewind kartı −%20 (krom −%35); diff'ten çıkan 43 metnin ekranda kaçağı 0; geniş düzen görselleri `scratch/copy-{before,after}/`. Verifier kullanıcı kararıyla atlandı. Bkz. [günlük](log/2026-12-24-arayuz-metin-sadelestirmesi.md).
 
 - **Kopyalama + Rewind + Sağ panel (`main`, 2026-12-24):** Kullanıcı ve asistan mesajlarının altında Kopyala; her kullanıcı mesajının altında "Buraya geri dön" diyaloğu: **Sadece sohbeti geri al** (mesajları siler, tıklanan mesajı yazı alanına geri koyar, dosyalara dokunmaz) ve **Her şeyi geri al** (çalışma alanı + bot hafızası + mesajlar). Diyalog "Neler değişecek?" özetini (silinecek mesajlar, geri getirilecek/silinecek dosyalar) `/rewind/preview` uç noktasından gösterir. `kumo-store` şema **v24** `turn_checkpoints`; `kumo-agent::checkpoint` lazy workspace snapshot/restore/diff; `POST /api/bots/{id}/messages/{message_id}/rewind` + `/rewind/preview`; Rune'da optimistic `local-N` satırı `TurnStarted { user_message_id }` ile gerçek kimliğe bağlanır. Sağ panel Bot sekmesi yalnız Profil/Sistem promptu/Eklentiler/Sil; Sağlayıcı, Gelişmiş ve Bilgisayar Ayarlar'daki yeni **Bot** ve **Bilgisayar** sekmelerinde; İş sekmesi yalnız canlı Bilgisayar kartı + kompakt Aktivite. **Doğrulama:** clippy tam workspace PASS, nextest **2367/2367 PASS**, wasm32 PASS, headless gerçek binary ile kopyala/rewind (iki kapsam)/panel görsel doğrulandı (`scratch/live/`). Verifier kullanıcı kararıyla atlandı. Bkz. [günlük](log/2026-12-24-copy-rewind-sag-panel.md).
 
@@ -38,6 +40,7 @@
 
 ## Son Oturum Bağlantısı
 
+- [2026-12-24 — Arayüz metni sadeleştirmesi](log/2026-12-24-arayuz-metin-sadelestirmesi.md): görünür metin −%27 (Ayarlar›Görünüm −%69); `COPY.md` standardı + 8 paralel paket + 4 kişilik ikinci tur; clippy 0, nextest 513/513, headless önce/sonra ölçümü.
 - [2026-12-24 — Uygulama kapanınca backend de kapansın](log/2026-12-24-uygulama-kapaninca-kumod-dursun.md): kısayolun başlattığı kumod için gizli bekçi; Rune kapanınca ~3 sn'de durur, hazır daemon etkilenmez; izole fixture'da canlı doğrulandı.
 - [2026-12-24 — Masaüstü tek tık kısayolu](log/2026-12-24-masaustu-tek-tik-kisayolu.md): `scripts/start.ps1` + `KumoBot.lnk`; kumod gerekirse arka planda başlar, taze derlemede daemon yenilenir, Rune açılır; kısayolla soğuk başlangıç 1,7 sn, görünür pencere doğrulandı.
 - [2026-12-16 — Computer Engine v2 Faz 1–3](log/2026-12-16-computer-engine-v2-faz-1-3.md): 4 semantik araç, Decider + replay cache (v23), uçuş modları, uyarlanabilir settle, Rune uçuş çipleri + gizlilik sheet; `GATE: PASS` (nextest 2303/2303, clippy 16/16).

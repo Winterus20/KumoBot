@@ -289,11 +289,6 @@ fn empty_body(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         inner = inner
             .child(text("Henüz panel yok.").font(ts::BODY).color(theme.text))
             .child(
-                text("Eklentiler panel kaydettiğinde burada görünür.")
-                    .font(ts::LABEL)
-                    .color(theme.text_secondary),
-            )
-            .child(
                 Button::new("Yeniden yükle")
                     .variant(ButtonVariant::Ghost)
                     .on_press(|st: &mut AppState| st.request_panels_load())

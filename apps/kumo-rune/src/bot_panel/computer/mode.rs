@@ -86,7 +86,7 @@ pub(super) fn mode_block(s: &AppState, theme: &UiTheme) -> Vec<El> {
         out.push(note_line(
             "bot-computer-vm-placement",
             &format!(
-                "Yerleşim: {} (bu fazda değiştirilemez)",
+                "Yerleşim: {}",
                 computer_labels::vm_placement_label(cfg.vm_placement)
             ),
             theme,
@@ -179,11 +179,12 @@ pub(super) fn permission_block(s: &AppState, theme: &UiTheme) -> Vec<El> {
     }
     out.push(timeout_seg);
     // One secondary hint line where the picks are made: the timeout
-    // consequence (indefinite waits; an expired window denies) and the
-    // audit trail, in two short sentences instead of a paragraph.
+    // consequence (süresiz waits, an expired window denies), shortened to
+    // one sentence. The audit list below already says every decision is
+    // stored, so the hint does not repeat it (COPY R2).
     out.push(note_line(
         "bot-computer-permission-note",
-        "Süresiz seçimde onay sen karar verene kadar bekler; süre dolunca işlem reddedilir. Her karar denetim kaydına yazılır.",
+        "Süresiz seçimde onay bekler; süre dolunca işlem reddedilir.",
         theme,
     ));
     out

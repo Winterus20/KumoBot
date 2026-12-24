@@ -9,7 +9,7 @@ pub(super) fn providers_section(t: &TelemetrySummary, kit: &Kit, theme: &UiTheme
     );
     if t.providers.is_empty() {
         return out.child(
-            text("Sağlayıcı kırılımı yok; toplamlar yukarıdadır.")
+            text("Sağlayıcı kırılımı yok.")
                 .font(ts::LABEL)
                 .color(theme.text_secondary),
         );
@@ -90,7 +90,7 @@ fn provider_section(p: &ProviderUsageSummary, kit: &Kit, theme: &UiTheme) -> El 
         .child(head);
     if p.windows.is_empty() {
         card = card.child(
-            text("Kota penceresi gözlemi yok.")
+            text("Kota gözlemi yok.")
                 .font(ts::LABEL)
                 .color(theme.text_secondary),
         );
@@ -122,10 +122,7 @@ fn provider_section(p: &ProviderUsageSummary, kit: &Kit, theme: &UiTheme) -> El 
             )),
     );
     if p.estimated_cost_usd.is_none() {
-        card = card.child(note(
-            theme,
-            "Doğrulanmış fiyat yok; maliyet 0 $ demek değildir.",
-        ));
+        card = card.child(note(theme, "Maliyet 0 $ değil."));
     }
     if let Some(obs) = p.observed_at.as_deref().filter(|o| !o.is_empty()) {
         card = card.child(note(theme, &format!("Son kota gözlemi: {}", obs)));

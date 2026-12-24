@@ -463,7 +463,7 @@ fn rewind_file_section(
         .min_w(0.0)
         .gap(2.0)
         .child(
-            text(format!("{title} ({})", paths.len()))
+            text(title.to_string())
                 .key(format!("{key_prefix}-title"))
                 .font(ts::CAPTION)
                 .color(theme.text_secondary),
@@ -493,8 +493,8 @@ fn rewind_file_section(
 }
 
 /// The "Neler değişecek?" summary of the rewind dialog, on the sheet
-/// surface with hairlines only (no nested dark boxes): a quiet eyebrow, a
-/// wrapping row of fact chips (messages always; file chips once the preview
+/// surface with hairlines only (no nested dark boxes): a wrapping row of
+/// fact chips (messages always; file chips once the preview
 /// lands with a usable snapshot), one quiet status line for the loading /
 /// failed / no-snapshot / clean states, and a hairline-separated detail list
 /// of up to three message snippets and the file paths. Only the detail
@@ -520,13 +520,7 @@ fn rewind_preview_box(
         .key("rewind-preview-box")
         .w_full()
         .min_w(0.0)
-        .gap(8.0)
-        .child(
-            text("Neler değişecek?")
-                .key("rewind-preview-heading")
-                .font(ts::MICRO)
-                .color(theme.text_faint),
-        );
+        .gap(8.0);
 
     // Summary chips: the deleted-message count is known from the loaded
     // transcript at once; the file chips appear only when the preview has
@@ -598,7 +592,7 @@ fn rewind_preview_box(
                             .shrink_by(0.0),
                     )
                     .child(
-                        text("Dosyalar hesaplanıyor…")
+                        text("Hesaplanıyor…")
                             .key("rewind-preview-loading")
                             .font(ts::CAPTION)
                             .color(theme.text_secondary),
@@ -621,7 +615,7 @@ fn rewind_preview_box(
                     .as_deref()
                     .map(str::trim)
                     .filter(|w| !w.is_empty())
-                    .unwrap_or("Dosya anlık görüntüsü yok; dosyalar değişmez.");
+                    .unwrap_or("Anlık görüntü yok; dosyalar değişmez.");
                 out = out.child(rewind_status_line(
                     &icons::WARNING,
                     theme.warning,
@@ -635,7 +629,7 @@ fn rewind_preview_box(
                     theme.text_faint,
                     "rewind-preview-clean",
                     theme.text_secondary,
-                    "Dosyalarda değişiklik yok.".to_string(),
+                    "Dosya değişmiyor.".to_string(),
                 ));
             }
         }
@@ -655,7 +649,7 @@ fn rewind_preview_box(
         .min_w(0.0)
         .gap(4.0)
         .child(
-            text(format!("Silinecek mesajlar: {removed_count}"))
+            text("Mesajlar")
                 .key("rewind-preview-messages")
                 .font(ts::MICRO)
                 .color(theme.text_faint),
@@ -704,7 +698,7 @@ fn rewind_preview_box(
                     .child(rewind_file_section(
                         theme,
                         "rewind-preview-restored",
-                        "Geri getirilecek dosyalar",
+                        "Geri getirilecek",
                         &p.restored_files,
                     ));
             }
@@ -719,7 +713,7 @@ fn rewind_preview_box(
                     .child(rewind_file_section(
                         theme,
                         "rewind-preview-deleted",
-                        "Silinecek dosyalar",
+                        "Silinecek",
                         &p.deleted_files,
                     ));
             }
@@ -760,8 +754,8 @@ fn rewind_dialog_overlay(s: &AppState, theme: &UiTheme, win_w: f32, win_h: f32) 
     let detail_max_h = (win_h - 560.0).clamp(56.0, 280.0);
     let card_w = (win_w - 32.0).clamp(0.0, 520.0);
 
-    // Header: identity-tinted rewind tile, title + one concise line, and the
-    // icon close button in the sheet's top-right corner.
+    // Header: identity-tinted rewind tile, the title, and the icon close
+    // button in the sheet's top-right corner.
     let close_disabled = in_flight;
     let close = el()
         .key("rewind-close")
@@ -806,12 +800,6 @@ fn rewind_dialog_overlay(s: &AppState, theme: &UiTheme, win_w: f32, win_h: f32) 
                         .key("rewind-title")
                         .font(ts::DOC)
                         .color(theme.text),
-                )
-                .child(
-                    text("Bu mesajdan sonrasını geri al.")
-                        .key("rewind-desc")
-                        .font(ts::LABEL)
-                        .color(theme.text_secondary),
                 ),
         )
         .child(close);
@@ -838,7 +826,7 @@ fn rewind_dialog_overlay(s: &AppState, theme: &UiTheme, win_w: f32, win_h: f32) 
         .child(header);
 
     // Lightweight quote of the clicked message: an identity hairline on the
-    // left with a micro label and the folded text (about two lines) — no box.
+    // left with the folded text (about two lines) — no box, no label.
     if !preview.is_empty() {
         card = card.child(
             row()
@@ -853,12 +841,6 @@ fn rewind_dialog_overlay(s: &AppState, theme: &UiTheme, win_w: f32, win_h: f32) 
                         .grow(1.0)
                         .min_w(0.0)
                         .gap(2.0)
-                        .child(
-                            text("Seçilen mesaj")
-                                .key("rewind-quote-label")
-                                .font(ts::MICRO)
-                                .color(theme.text_faint),
-                        )
                         .child(
                             text(preview)
                                 .key("rewind-preview-text")
@@ -900,7 +882,7 @@ fn rewind_dialog_overlay(s: &AppState, theme: &UiTheme, win_w: f32, win_h: f32) 
                 identity,
                 "rewind-scope-everything",
                 "Her şeyi geri al",
-                "Dosyalar da bu mesajdan önceki hâline döner.",
+                "Dosyalar da geri döner.",
                 true,
                 in_flight,
             )),
@@ -992,7 +974,7 @@ fn rewind_dialog_overlay(s: &AppState, theme: &UiTheme, win_w: f32, win_h: f32) 
                                 .shrink_by(0.0),
                         )
                         .child(
-                            text("Ekran tıklamaları ve dış işlemler geri alınamaz.")
+                            text("Ekran ve dış işlemler geri alınamaz.")
                                 .key("rewind-note")
                                 .font(ts::CAPTION)
                                 .color(theme.text_faint)
@@ -1405,7 +1387,7 @@ mod tests {
         assert!(dialog_has_key(&rt, "rewind-preview-box"));
         assert_eq!(
             dialog_find(&rt, "rewind-preview-messages").text.as_deref(),
-            Some("Silinecek mesajlar: 1")
+            Some("Mesajlar")
         );
         assert_eq!(
             dialog_find(&rt, "rewind-preview-snippet-0").text.as_deref(),
@@ -1413,26 +1395,20 @@ mod tests {
         );
         assert_eq!(
             dialog_find(&rt, "rewind-preview-loading").text.as_deref(),
-            Some("Dosyalar hesaplanıyor…")
+            Some("Hesaplanıyor…")
         );
-        // Sheet header: title, concise line, and the icon close button.
+        // Sheet header: the title and the icon close button (no second line).
         assert_eq!(
             dialog_find(&rt, "rewind-title").text.as_deref(),
             Some("Buraya geri dön")
         );
-        assert_eq!(
-            dialog_find(&rt, "rewind-desc").text.as_deref(),
-            Some("Bu mesajdan sonrasını geri al.")
-        );
+        assert!(!dialog_has_key(&rt, "rewind-desc"));
         let close = dialog_find(&rt, "rewind-close");
         assert_eq!(close.role, "button");
         assert_eq!(close.label.as_deref(), Some("Kapat"));
         assert!(close.focusable, "an idle close button is a tab stop");
         // Summary chips are present from the first frame.
-        assert_eq!(
-            dialog_find(&rt, "rewind-preview-heading").text.as_deref(),
-            Some("Neler değişecek?")
-        );
+        assert!(!dialog_has_key(&rt, "rewind-preview-heading"));
         assert_eq!(
             dialog_find(&rt, "rewind-chip-messages").text.as_deref(),
             Some("1 mesaj silinecek")
@@ -1449,7 +1425,7 @@ mod tests {
         assert_eq!(all.role, "button");
         assert_eq!(
             all.label.as_deref(),
-            Some("Her şeyi geri al. Dosyalar da bu mesajdan önceki hâline döner.")
+            Some("Her şeyi geri al. Dosyalar da geri döner.")
         );
         let cancel = dialog_find(&rt, "rewind-cancel");
         assert_eq!(cancel.role, "button");
@@ -1499,7 +1475,7 @@ mod tests {
             if let Some(d) = s.rewind_dialog.as_mut() {
                 d.in_flight = false;
                 d.error =
-                    Some("Bot şu anda çalışıyor; geri almak için önce yanıtı durdurun.".to_string());
+                    Some("Bot çalışıyor; önce yanıtı durdur.".to_string());
             }
         });
         rt.frame(1.0 / 60.0);
@@ -1563,7 +1539,7 @@ mod tests {
         assert!(dialog_has_key(&rt, "rewind-preview-box"));
         assert_eq!(
             dialog_find(&rt, "rewind-preview-messages").text.as_deref(),
-            Some("Silinecek mesajlar: 4")
+            Some("Mesajlar")
         );
         // Three one-line snippets in order: the clicked user message, the
         // assistant reply (no bot roster in this fixture -> "Bot"), then the
@@ -1585,10 +1561,10 @@ mod tests {
             "at most three snippets"
         );
 
-        // Restored list: heading with count, four paths, overflow line.
+        // Restored list: heading, four paths, overflow line.
         assert_eq!(
             dialog_find(&rt, "rewind-preview-restored-title").text.as_deref(),
-            Some("Geri getirilecek dosyalar (5)")
+            Some("Geri getirilecek")
         );
         for (i, path) in ["src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs"]
             .iter()
@@ -1609,7 +1585,7 @@ mod tests {
         // Deleted list: two paths, no overflow line.
         assert_eq!(
             dialog_find(&rt, "rewind-preview-deleted-title").text.as_deref(),
-            Some("Silinecek dosyalar (2)")
+            Some("Silinecek")
         );
         assert_eq!(
             dialog_find(&rt, "rewind-preview-deleted-0").text.as_deref(),
@@ -1655,11 +1631,11 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(
             dialog_find(&rt, "rewind-preview-messages").text.as_deref(),
-            Some("Silinecek mesajlar: 4")
+            Some("Mesajlar")
         );
         assert_eq!(
             dialog_find(&rt, "rewind-preview-loading").text.as_deref(),
-            Some("Dosyalar hesaplanıyor…")
+            Some("Hesaplanıyor…")
         );
         assert!(dialog_has_key(&rt, "rewind-preview-loading-row"));
         assert_eq!(
@@ -1684,7 +1660,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(
             dialog_find(&rt, "rewind-preview-clean").text.as_deref(),
-            Some("Dosyalarda değişiklik yok.")
+            Some("Dosya değişmiyor.")
         );
         assert!(!dialog_has_key(&rt, "rewind-preview-restored-title"));
         assert!(!dialog_has_key(&rt, "rewind-preview-deleted-title"));
@@ -1731,19 +1707,19 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(
             dialog_find(&rt, "rewind-preview-no-snapshot").text.as_deref(),
-            Some("Dosya anlık görüntüsü yok; dosyalar değişmez.")
+            Some("Anlık görüntü yok; dosyalar değişmez.")
         );
 
         // Failed preview: the error line stands in for the files block and
         // the scope rows stay usable.
         let s = preview_state(RewindPreviewState::Failed(
-            "Bot şu anda çalışıyor; geri almak için önce yanıtı durdurun.".to_string(),
+            "Bot çalışıyor; önce yanıtı durdur.".to_string(),
         ));
         let mut rt = Runtime::new(s, rewind_view, (1000.0, 800.0), Env::new(true, 1.0));
         rt.frame(1.0 / 60.0);
         assert_eq!(
             dialog_find(&rt, "rewind-preview-failed").text.as_deref(),
-            Some("Bot şu anda çalışıyor; geri almak için önce yanıtı durdurun.")
+            Some("Bot çalışıyor; önce yanıtı durdur.")
         );
         assert!(!dialog_has_key(&rt, "rewind-preview-loading"));
         assert!(dialog_find(&rt, "rewind-scope-conversation").focusable);
@@ -1773,7 +1749,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(
             dialog_find(&rt, "rewind-preview-messages").text.as_deref(),
-            Some("Silinecek mesajlar: 7")
+            Some("Mesajlar")
         );
         assert_eq!(
             dialog_find(&rt, "rewind-chip-messages").text.as_deref(),
@@ -1862,7 +1838,7 @@ mod tests {
         );
         assert_eq!(
             dialog_find(&rt, "rewind-preview-clean").text.as_deref(),
-            Some("Dosyalarda değişiklik yok.")
+            Some("Dosya değişmiyor.")
         );
     }
 
@@ -1935,17 +1911,14 @@ mod tests {
             dialog_find(&rt, "rewind-title").text.as_deref(),
             Some("Buraya geri dön")
         );
-        assert_eq!(
-            dialog_find(&rt, "rewind-quote-label").text.as_deref(),
-            Some("Seçilen mesaj")
-        );
+        assert!(!dialog_has_key(&rt, "rewind-quote-label"));
         assert_eq!(
             dialog_find(&rt, "rewind-preview-text").text.as_deref(),
             Some("Dosyaları düzenle ve sonucu özetle")
         );
         assert_eq!(
             dialog_find(&rt, "rewind-note").text.as_deref(),
-            Some("Ekran tıklamaları ve dış işlemler geri alınamaz.")
+            Some("Ekran ve dış işlemler geri alınamaz.")
         );
         assert!(dialog_has_key(&rt, "rewind-header"));
         assert!(dialog_has_key(&rt, "rewind-footer-divider"));

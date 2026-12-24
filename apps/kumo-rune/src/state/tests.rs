@@ -1505,7 +1505,7 @@ fn pre_delta_turn_error_mints_assistant_error_row() {
         "problem on the line: {err}"
     );
     assert!(
-        err.contains("tekrar göndermeyi deneyin"),
+        err.contains("tekrar dene"),
         "fix on the same line: {err}"
     );
     assert_eq!(s.busy_bot, None, "terminal error cleared the busy triple");
@@ -1530,7 +1530,7 @@ fn pre_delta_turn_error_mints_assistant_error_row() {
         .expect("blank-error row minted");
     assert_eq!(
         m.send_error.as_deref(),
-        Some("Yanıt alınamadı — tekrar göndermeyi deneyin.")
+        Some("Yanıt alınamadı; tekrar dene.")
     );
 }
 

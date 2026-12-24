@@ -16,8 +16,7 @@ const MCP_TITLE: &str = "Bilgisayar MCP sunucuları";
 /// One-line scope note under the heading (always visible, not only when
 /// the list is empty -- the user needs the split before wondering where
 /// the other servers went).
-const MCP_SCOPE_NOTE: &str =
-    "Bu liste yalnız botun bilgisayarını besler; genel MCP sunucuları Ayarlar → MCP'den yönetilir.";
+const MCP_SCOPE_NOTE: &str = "Bu liste yalnız botun bilgisayarını besler; genel sunucular Ayarlar → MCP'de.";
 
 /// Rows this section may show: computer-surface servers only. General
 /// servers are managed globally in Settings -> MCP; listing them here
@@ -67,7 +66,7 @@ pub(super) fn mcp_block(s: &AppState, kit: &Kit, theme: &UiTheme) -> Vec<El> {
     if s.mcp_loading && s.mcp_servers.is_empty() {
         out.push(note_line(
             "bot-computer-mcp-loading",
-            "MCP sunucuları yükleniyor…",
+            "Yükleniyor…",
             theme,
         ));
     }
@@ -83,7 +82,7 @@ pub(super) fn mcp_block(s: &AppState, kit: &Kit, theme: &UiTheme) -> Vec<El> {
     if !s.mcp_loading && s.mcp_error.is_none() && shown.is_empty() {
         out.push(note_line(
             "bot-computer-mcp-empty",
-            "Bilgisayar MCP sunucusu yok.",
+            "Sunucu yok.",
             theme,
         ));
     }
