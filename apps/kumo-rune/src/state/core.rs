@@ -15,6 +15,10 @@ static REDUCED_MOTION_SEEN: std::sync::atomic::AtomicBool =
 static REDUCED_MOTION_VALUE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Minimum age of a busy stamp before an idle daemon may clear it: a
+/// younger stamp is a turn that may still be starting, not a missed one.
+const BUSY_RECONCILE_MIN_SECS: f64 = 3.0;
+
 /// On-disk shape of the avatar-motion pref (the header-prefs pattern: a
 /// `serde_json::Value` object written verbatim to
 /// cursor_dir/avatar-motion-prefs.json).
@@ -584,6 +588,36 @@ impl AppState {
         self.busy_bot = None;
         self.busy_turn = None;
         let _ = self.clear_busy_since(bot_id, Some(turn_id));
+        true
+    }
+
+    /// Idle-daemon reconciliation: the daemon reports no live turn (its
+    /// `active_bots` counter counts turns holding a cancellation token), so
+    /// a busy triple the UI still shows is a missed terminal — a completion
+    /// frame dropped while the socket was down, or a resume cursor that
+    /// silenced persisted events. The stamp must have run at least
+    /// `BUSY_RECONCILE_MIN_SECS` so a just-sent message (whose health sample
+    /// predates the send) is never mistaken for a stuck one. Returns whether
+    /// the busy triple was cleared.
+    pub(super) fn reconcile_idle_busy(&mut self, health: &HealthResponse) -> bool {
+        if health.status != "ok" || health.active_bots != 0 || self.busy_bot.is_none() {
+            return false;
+        }
+        let stamp_age = match &self.busy_since {
+            Some((_, _, since)) => (self.last_poll_secs - *since).max(0.0),
+            None => 0.0,
+        };
+        if stamp_age < BUSY_RECONCILE_MIN_SECS {
+            return false;
+        }
+        let bot = self.busy_bot.clone();
+        self.busy_bot = None;
+        self.busy_turn = None;
+        self.busy_since = None;
+        self.rebuild_timeline();
+        if let Some(bot_id) = bot {
+            self.drain_queue(&bot_id);
+        }
         true
     }
 

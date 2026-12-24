@@ -331,6 +331,27 @@ async fn mock_server_search_messages_skips_blank_query() {
 }
 
 #[tokio::test]
+async fn mock_server_event_head_reads_the_health_field() {
+    let (base, captured, handle) = serve_once("200 OK", r#"{"status":"ok","event_head":42}"#).await;
+    let client = KumoApiClient::new(&base);
+    let head = client.event_head().await.unwrap();
+    handle.await.unwrap();
+    assert_eq!(request_line(&captured), "GET /api/health HTTP/1.1");
+    assert_eq!(head, Some(42));
+}
+
+#[tokio::test]
+async fn mock_server_event_head_absent_on_older_daemons() {
+    let (base, captured, handle) =
+        serve_once("200 OK", r#"{"status":"ok","active_bots":0}"#).await;
+    let client = KumoApiClient::new(&base);
+    let head = client.event_head().await.unwrap();
+    handle.await.unwrap();
+    assert_eq!(request_line(&captured), "GET /api/health HTTP/1.1");
+    assert_eq!(head, None);
+}
+
+#[tokio::test]
 async fn mock_server_undecodable_success_body_is_decode_error() {
     let (base, _captured, handle) = serve_once("200 OK", "not-json").await;
     let client = KumoApiClient::new(&base);

@@ -71,7 +71,8 @@ Toplam 113 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En 
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 229 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 230 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-25** — [2026-12-25 — "Cevap geldi ama tur kapanmıyor" — olay imleci onarımı](log/2026-12-25-tur-kapanmiyor-imlec-onarimi.md)
 - **2026-12-24** — [2026-12-24 — Sohbette arama (Ctrl+F)](log/2026-12-24-sohbette-arama.md)
 - **2026-12-24** — [Arayüz metni sadeleştirmesi — "AI slop" temizliği (2026-12-24)](log/2026-12-24-arayuz-metin-sadelestirmesi.md)
 - **2026-12-24** — [2026-12-24 — Kopyalama, iki kapsamlı rewind (+ önizleme) ve sağ panel sadeleştirmesi](log/2026-12-24-copy-rewind-sag-panel.md)
@@ -86,7 +87,6 @@ Toplam 229 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-15** — [2026-12-15 — Computer Use hız paketi: ölçüm, chunk, tek yürüyüş, gölge karar katmanı](log/2026-12-15-computer-use-hiz-paketi.md)
 - **2026-12-14** — [2026-12-14 — Computer Use: decision model araştırması (kod değişikliği yok)](log/2026-12-14-computer-use-decision-model-arastirmasi.md)
 - **2026-12-14** — [Kilo CLI güncelleme düzeltmesi (2026-12-14)](log/2026-12-14-kilo-cli-guncelleme-duzeltme.md)
-- **2026-12-14** — [2026-12-14 — Konuşma temizleme: harici (ACP) oturumu da sıfırlanıyor](log/2026-12-14-konusma-silme-acp-oturum.md)
 <!-- END GENERATED:log -->
 
 ---

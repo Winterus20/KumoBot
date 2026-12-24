@@ -40,6 +40,19 @@ fn should_forward(event_id: i64, last_sent_id: i64) -> bool {
     event_id > last_sent_id
 }
 
+/// Resume point this socket actually uses. A client cursor greater than the
+/// newest persisted id names events the daemon no longer has: the store was
+/// replaced, restored or rebuilt and ids restarted low, so the client's stored
+/// cursor now points past the head of the log. Trusting it would silence every
+/// persisted frame for the whole life of this socket — streaming deltas keep
+/// arriving because they bypass the cursor, while `turn_completed` never does,
+/// and the turn stays open forever. Clamping to the head keeps the live stream
+/// coherent, and clamping rather than zeroing still honours a cursor that is
+/// merely behind: a behind-cursor replays its gap as it always did.
+fn effective_resume(resume_from: i64, head: i64) -> i64 {
+    resume_from.clamp(0, head.max(0))
+}
+
 /// Advanced the cursor for persisted events only; ephemeral (`0`) frames leave it untouched.
 fn advance_cursor(last_sent_id: &mut i64, event_id: i64) {
     if event_id > 0 {
@@ -56,9 +69,24 @@ fn is_persisted_event(event_id: i64) -> bool {
 async fn handle_socket(mut socket: WebSocket, state: AppState, resume_from: i64) {
     // Subscribe BEFORE querying SQLite so live events emitted concurrently are never lost.
     let mut rx = state.event_tx.subscribe();
-    let mut last_sent_id = resume_from;
+    let head = match state.db.latest_event_id().await {
+        Ok(head) => head,
+        Err(err) => {
+            warn!(error = %err, "failed to read the newest persisted event id for the WebSocket resume cursor");
+            resume_from
+        }
+    };
+    let resume = effective_resume(resume_from, head);
+    if resume != resume_from {
+        warn!(
+            resume_from,
+            head,
+            "client resume cursor is ahead of the event log; resuming from head"
+        );
+    }
+    let mut last_sent_id = resume;
 
-    match state.db.events_since(resume_from, None).await {
+    match state.db.events_since(resume, None).await {
         Ok(missed) => {
             for ev in missed {
                 // Defensive: replay is a SQLite path, so `0` never shows up here. Skipping it
@@ -147,7 +175,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, resume_from: i64)
 
 #[cfg(test)]
 mod tests {
-    use super::{advance_cursor, is_persisted_event, should_forward};
+    use super::{advance_cursor, effective_resume, is_persisted_event, should_forward};
 
     #[test]
     fn ephemeral_events_are_forwarded_without_touching_the_cursor() {
@@ -187,5 +215,23 @@ mod tests {
         assert!(!is_persisted_event(0));
         assert!(!is_persisted_event(-1));
         assert!(is_persisted_event(1));
+    }
+
+    #[test]
+    fn impossible_resume_is_clamped_to_the_event_head() {
+        assert_eq!(
+            effective_resume(10406, 99),
+            99,
+            "a stored cursor ahead of the log must not silence the stream"
+        );
+        // A cursor sitting exactly on the head is legitimate: it just waits for new events.
+        assert_eq!(effective_resume(5, 5), 5);
+        // A cursor behind the head keeps its place so the replay still covers the gap.
+        assert_eq!(effective_resume(3, 9), 3);
+        assert_eq!(effective_resume(0, 0), 0);
+        // Negative cursors collapse to the start instead of replaying from a nonsense id.
+        assert_eq!(effective_resume(-7, 4), 0);
+        // An empty log (head 0) offers nothing to resume from.
+        assert_eq!(effective_resume(10, 0), 0);
     }
 }

@@ -1757,6 +1757,182 @@ fn daemon_health_event_stores_health() {
     assert_eq!(s.daemon_health_error, None);
 }
 
+#[test]
+fn replayed_turn_completed_for_a_known_message_id_adds_no_duplicate() {
+    let mut s = AppState::new();
+    s.load_demo();
+    s.messages.clear();
+    s.timeline.clear();
+    // The HTTP message snapshot already delivered this row; history rows
+    // carry no turn id, so the completion takes the replayed path.
+    s.messages.push(ChatMsg {
+        id: "msg_1".to_string(),
+        bot_id: "bot-1".to_string(),
+        role: MessageRole::Assistant,
+        text: "cevap".to_string(),
+        segments: vec![MsgSegment::Text("cevap".to_string())],
+        streaming: false,
+        turn_id: None,
+        tools: Vec::new(),
+        worked_secs: None,
+        summary: None,
+        attachments: Vec::new(),
+        created_at: "2026-12-12T09:00:00".to_string(),
+        send_error: None,
+    });
+    s.last_poll_secs = 15.0;
+    s.busy_bot = Some("bot-1".to_string());
+    s.busy_turn = Some("turn-restored".to_string());
+    s.busy_since = Some((
+        "bot-1".to_string(),
+        Some("turn-restored".to_string()),
+        10.0,
+    ));
+
+    s.apply_envelope(EventEnvelope {
+        event_id: 3,
+        bot_id: Some("bot-1".to_string()),
+        kind: EventKind::TurnCompleted {
+            turn_id: "turn-restored".to_string(),
+            message: MessageDto {
+                id: "msg_1".to_string(),
+                bot_id: "bot-1".to_string(),
+                role: MessageRole::Assistant,
+                content_text: "cevap".to_string(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                token_count: 0,
+                is_pruned: false,
+                raw_artifact_path: None,
+                attachments: Vec::new(),
+                created_at: "2026-12-12T09:00:00".to_string(),
+            },
+            usage: None,
+        },
+        created_at: "2026-12-12T09:00:00".to_string(),
+    });
+
+    assert_eq!(
+        s.messages.iter().filter(|m| m.id == "msg_1").count(),
+        1,
+        "a replayed completion must not mint a second copy of the row"
+    );
+    // The terminal gate still ran: the restored turn's busy triple is gone.
+    assert_eq!(s.busy_bot, None);
+    assert_eq!(s.busy_turn, None);
+    assert_eq!(s.busy_since, None);
+}
+
+#[test]
+fn idle_daemon_health_clears_a_stuck_busy_turn() {
+    let mut s = AppState::new();
+    s.load_demo();
+    s.messages.clear();
+    s.timeline.clear();
+    // The completion frame never landed: the busy triple is 5s old while
+    // the daemon reports no live turn at all.
+    s.last_poll_secs = 50.0;
+    s.busy_bot = Some("bot-1".to_string());
+    s.busy_turn = Some("turn-lost".to_string());
+    s.busy_since = Some((
+        "bot-1".to_string(),
+        Some("turn-lost".to_string()),
+        45.0,
+    ));
+
+    s.apply_client_event(ClientEvent::DaemonHealth(HealthResponse {
+        status: "ok".to_string(),
+        version: "0.1.0".to_string(),
+        uptime_secs: 100,
+        active_bots: 0,
+        active_plugins: 0,
+    }));
+    assert_eq!(s.busy_bot, None);
+    assert_eq!(s.busy_turn, None);
+    assert_eq!(s.busy_since, None);
+
+    // Same stuck turn with one queued draft: clearing it starts the queue.
+    s.busy_bot = Some("bot-1".to_string());
+    s.busy_turn = Some("turn-lost".to_string());
+    s.busy_since = Some((
+        "bot-1".to_string(),
+        Some("turn-lost".to_string()),
+        45.0,
+    ));
+    s.queue.push(QueuedDraft {
+        text: "sıradaki".to_string(),
+        attachments: Vec::new(),
+    });
+    s.apply_client_event(ClientEvent::DaemonHealth(HealthResponse {
+        status: "ok".to_string(),
+        version: "0.1.0".to_string(),
+        uptime_secs: 101,
+        active_bots: 0,
+        active_plugins: 0,
+    }));
+    assert!(
+        s.queue.is_empty(),
+        "the stuck turn no longer strands the queue"
+    );
+    assert!(s.messages.iter().any(|m| m.text == "sıradaki"));
+    // The drained send re-binds busy for its own fresh turn.
+    assert_eq!(s.busy_bot.as_deref(), Some("bot-1"));
+    assert_eq!(s.busy_turn, None);
+}
+
+#[test]
+fn fresh_send_and_live_turn_are_never_cleared() {
+    let health = |status: &str, active: u32| HealthResponse {
+        status: status.to_string(),
+        version: "0.1.0".to_string(),
+        uptime_secs: 7,
+        active_bots: active,
+        active_plugins: 0,
+    };
+
+    // A just-sent message (0.5s stamp) is not a stuck turn: the health
+    // sample predates the send.
+    let mut s = AppState::new();
+    s.load_demo();
+    s.last_poll_secs = 10.5;
+    s.busy_bot = Some("bot-1".to_string());
+    s.busy_turn = None;
+    s.busy_since = Some(("bot-1".to_string(), None, 10.0));
+    s.apply_client_event(ClientEvent::DaemonHealth(health("ok", 0)));
+    assert_eq!(s.busy_bot.as_deref(), Some("bot-1"));
+    assert!(s.busy_since.is_some());
+
+    // A live turn (active_bots > 0) is never cleared, however old the stamp.
+    let mut s = AppState::new();
+    s.load_demo();
+    s.last_poll_secs = 50.0;
+    s.busy_bot = Some("bot-1".to_string());
+    s.busy_turn = Some("turn-live".to_string());
+    s.busy_since = Some((
+        "bot-1".to_string(),
+        Some("turn-live".to_string()),
+        45.0,
+    ));
+    s.apply_client_event(ClientEvent::DaemonHealth(health("ok", 1)));
+    assert_eq!(s.busy_bot.as_deref(), Some("bot-1"));
+    assert_eq!(s.busy_turn.as_deref(), Some("turn-live"));
+
+    // A degraded daemon makes no claim about live turns: keep the stamp.
+    let mut s = AppState::new();
+    s.load_demo();
+    s.last_poll_secs = 50.0;
+    s.busy_bot = Some("bot-1".to_string());
+    s.busy_turn = Some("turn-live".to_string());
+    s.busy_since = Some((
+        "bot-1".to_string(),
+        Some("turn-live".to_string()),
+        45.0,
+    ));
+    s.apply_client_event(ClientEvent::DaemonHealth(health("degraded", 0)));
+    assert_eq!(s.busy_bot.as_deref(), Some("bot-1"));
+    assert_eq!(s.busy_turn.as_deref(), Some("turn-live"));
+}
+
 fn avatar_test_state() -> AppState {
     let mut s = AppState::new();
     s.bots.push(demo_bot("bot-1", "Alpha", true));

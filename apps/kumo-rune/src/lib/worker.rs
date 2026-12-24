@@ -480,6 +480,25 @@ async fn load_snapshot(
     chosen
 }
 
+/// Repairs a resume cursor that outlived the daemon's event log. A stored
+/// cursor above the daemon's newest persisted event names events that no
+/// longer exist (the data dir was replaced, restored or rebuilt and the ids
+/// restarted low); the socket would then drop every persisted frame while
+/// ephemeral stream deltas kept arriving — the answer renders but the turn
+/// never completes. Returns true when the cursor was reset.
+async fn repair_cursor_ahead(api: &KumoApiClient, ws: &KumoWsClient) -> bool {
+    use kumo_client::CursorStore as _;
+    let Ok(Some(head)) = api.event_head().await else {
+        return false;
+    };
+    let stored = FileCursorStore::new(cursor_dir()).load(&api.base_url());
+    if stored <= head {
+        return false;
+    }
+    ws.reset_cursor();
+    true
+}
+
 /// Shared worker body: loads bots + selected bot messages, starts the
 /// stream, then serves UiCommands and forwards daemon events. Both targets
 /// run this exact loop; only how the future is hosted differs (see
@@ -492,6 +511,10 @@ pub(crate) async fn client_worker_loop(
     let api = KumoApiClient::new(&base_url);
     let store: Arc<FileCursorStore> = Arc::new(FileCursorStore::new(cursor_dir()));
     let ws = KumoWsClient::new(&base_url, store);
+    // A cursor from an older event log would silence every persisted frame
+    // on the very first connection: repair it before Start so the reset
+    // control sits ahead of Start in the FIFO control channel.
+    repair_cursor_ahead(&api, &ws).await;
     ws.start();
     let mut events_rx = ws.take_events();
     let mut status_rx = ws.status_receiver();
@@ -530,7 +553,13 @@ pub(crate) async fn client_worker_loop(
             // snapshot (roster/panels always; the chosen bot's
             // messages only when the choice changed).
             if current_status == WsStatus::Connected && !was_connected {
-                snapshot_bot = load_snapshot(&api, &ev_tx, snapshot_bot.as_deref()).await;
+                // A repaired cursor plays the log from the start;
+                // force the message snapshot too so the reload
+                // (which replaces the bot's rows) lands after the
+                // replay can no longer matter.
+                let repaired = repair_cursor_ahead(&api, &ws).await;
+                let prev = if repaired { None } else { snapshot_bot.as_deref() };
+                snapshot_bot = load_snapshot(&api, &ev_tx, prev).await;
             }
         }
         let env_fut = async {

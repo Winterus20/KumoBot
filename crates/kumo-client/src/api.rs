@@ -284,6 +284,27 @@ impl KumoApiClient {
         self.request(Method::GET, "/api/health", None, HEALTH_TIMEOUT)
             .await
     }
+
+    /// The daemon's newest persisted event id, read from the additive
+    /// `event_head` field of `/api/health`. `None` when the daemon does not
+    /// report it (an older daemon) — callers must then skip cursor repair
+    /// instead of inventing a head. A stored resume cursor above this value
+    /// names events that never existed (the store was replaced or restored
+    /// and ids restarted low): trusting it silences every persisted frame,
+    /// which is exactly the "answer arrived but the turn never ends" bug.
+    pub async fn event_head(&self) -> Result<Option<i64>, ClientError> {
+        // HealthResponse is a frozen proto DTO without the field, so the
+        // probe decodes only what it needs and tolerates older daemons.
+        #[derive(serde::Deserialize)]
+        struct EventHeadProbe {
+            #[serde(default)]
+            event_head: Option<i64>,
+        }
+        let probe: EventHeadProbe = self
+            .request(Method::GET, "/api/health", None, HEALTH_TIMEOUT)
+            .await?;
+        Ok(probe.event_head)
+    }
 }
 
 fn json_body<T: Serialize>(payload: &T) -> Result<serde_json::Value, ClientError> {

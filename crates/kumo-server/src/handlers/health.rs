@@ -46,6 +46,18 @@ pub async fn get_health(
     };
     let queued_turns = active_turns.saturating_sub(journal_running_turns);
 
+    // Newest persisted event id, so a client can detect a resume cursor
+    // that outlived the event log (the store was replaced or rebuilt and
+    // ids restarted low) instead of silently missing every persisted
+    // frame. Additive JSON: kumo-proto stays frozen.
+    let event_head = match state.db.latest_event_id().await {
+        Ok(head) => Some(head),
+        Err(err) => {
+            tracing::warn!(error = %err, "health: failed to read event head");
+            None
+        }
+    };
+
     Ok(Json(json!({
         "status": if journal_error.is_some() { "degraded" } else { "ok" },
         "journal_error": journal_error,
@@ -57,6 +69,7 @@ pub async fn get_health(
         "queued_turns": queued_turns,
         "journal_running_turns": journal_running_turns,
         "active_turn_semantics": ACTIVE_TURN_SEMANTICS,
+        "event_head": event_head,
     })))
 }
 

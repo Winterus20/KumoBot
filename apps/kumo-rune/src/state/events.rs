@@ -208,6 +208,12 @@ impl AppState {
                 }
             }
             ClientEvent::DaemonHealth(health) => {
+                // The health sample is also the idle-daemon safety net: a
+                // busy triple older than BUSY_RECONCILE_MIN_SECS while the
+                // daemon reports no live turn is a missed terminal, cleared
+                // before the value moves into state (HealthResponse derives
+                // Clone, not Default).
+                self.reconcile_idle_busy(&health);
                 self.daemon_health = Some(health);
                 self.daemon_health_error = None;
             }
@@ -955,7 +961,15 @@ impl AppState {
                     // gains the "(boş yanıt)" note instead of landing
                     // as a silent blank row.
                     msg.note_empty_response();
-                    self.messages.push(msg);
+                    // Event replay after a cursor repair walks the whole
+                    // log: a completion whose row the message snapshot
+                    // already delivered must not mint a second copy of
+                    // the same message (the id is the persisted row id
+                    // on both paths). The terminal gate below still runs
+                    // so the replay can close its busy triple.
+                    if !self.messages.iter().any(|m| m.id == msg.id) {
+                        self.messages.push(msg);
+                    }
                     // Same terminal gate as the live path: only a
                     // completion that really empties the busy triple
                     // (bot + turn match) drains. A replayed/stale
